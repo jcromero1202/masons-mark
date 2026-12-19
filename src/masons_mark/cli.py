@@ -21,7 +21,7 @@ commands:
   status                       list other sessions and the files they have open lines in
   claim <path>...              take ownership of unattributed lines (your own shell edits)
   install [--force]            write the git hook shims; print the Claude Code settings
-  uninstall                    remove the git hook shims (restoring any hook they replaced)
+  uninstall [--force]          remove the git hook shims (restoring any hook they replaced)
   hook                         agent hook entry: reads a Claude Code hook payload on stdin
   guard-staged                 pre-commit: refuse another live session's staged lines
   guard-amend [--parent-pid N] pre-commit: refuse amending a HEAD this session did not make
@@ -70,12 +70,12 @@ def _run(cmd: str, args: list[str]) -> int:
         return run(args)
     if cmd in ("install", "uninstall"):
         from .install import install, uninstall
-        unknown = [a for a in args if a != "--force" or cmd == "uninstall"]
+        unknown = [a for a in args if a != "--force"]
         if unknown:
             print(f"masons-mark {cmd}: unknown argument {unknown[0]}", file=sys.stderr)
             return 2
         if cmd == "uninstall":
-            return uninstall(Path.cwd())
+            return uninstall(Path.cwd(), force="--force" in args)
         return install(Path.cwd(), force="--force" in args)
     repo = _toplevel()
     if repo is None:

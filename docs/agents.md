@@ -53,7 +53,7 @@ installed, which is the safer choice when the agent's `PATH` may differ from you
   observation as unknown, and marks this session's edit of the file as open.
 - `PostToolUse` on `Edit|Write|MultiEdit` credits the new lines to the session. If
   another session's edit of the same file was open at the same time, both changes are
-  recorded as unknown instead. If the file also holds another live session's lines, the
+  marked uncertain instead, and neither session commits them without `--claim`. If the file also holds another live session's lines, the
   agent gets one note saying so (once per file and peer).
 - `PostToolUse` on `Bash` scans the dirty files and records any shell change as unknown.
   It never credits a shell change to the session that ran the command, because two
@@ -117,7 +117,7 @@ other than `Edit`, `Write`, `MultiEdit`, `apply_patch` and `Bash` only mark the 
 as live; they never attribute lines.
 
 If the agent cannot run hooks at all, have it run `masons-mark claim <path>` for the
-files it changed before it commits. A claim hands over every unknown line in the file,
+files it changed before it commits. A claim hands over every unknown or uncertain line in the file,
 so it is only accurate when no other session ran a script on the same file.
 
 ## What every agent should do at commit time
@@ -129,7 +129,10 @@ git push                                      # a separate step
 ```
 
 If the commit stops with exit 5, read the message. Most often another session changed
-lines right next to yours: wait for it to commit, then commit again.
+lines right next to yours. Its commit stops for the same reason, so waiting does not
+help: agree which of you commits both changes, and that session runs the commit with
+`MASONS_MARK_ADOPT=<the other's id prefix>`. If the message says lines are uncertain
+and you know they are yours, re-run with `--claim <path>`.
 
 ## Removing it
 

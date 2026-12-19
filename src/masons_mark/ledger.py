@@ -15,8 +15,9 @@ The model, in five rules:
   a plain ``git commit`` that would carry another live session's lines.
 * When the split cannot be sure what the result should be, it refuses instead of
   guessing: two sessions' changes inside one replacement, a missing final newline, a
-  binary or symlink, or a file someone staged by hand. Edits whose hook calls overlap in
-  time are recorded as unknown, not credited to whichever hook ran first.
+  binary or symlink, or a file someone staged by hand. A line that may be another live
+  session's (edits whose hook calls overlap, a line seen while another session's edit
+  is open, a damaged record) is contested, and a contested line is never free to commit.
 * ``git commit --amend`` is refused when HEAD is not this session's own unpushed
   commit, because a concurrent commit can land on top of yours seconds before you amend.
 
@@ -26,7 +27,7 @@ The explicit commit command is the opposite: when it cannot establish ownership 
 commits nothing. No file content is stored; line keys are truncated SHA-1 hashes.
 
 State lives in ``<git common dir>/masons-mark/`` (mode 0700), or in
-``$MASONS_MARK_STATE_DIR`` when set.
+``$MASONS_MARK_STATE_DIR/masons-mark/`` when that is set.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat as stat_mod
 import subprocess
 import sys
@@ -47,6 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 UNKNOWN = "?"
+CONTESTED = "!"   # prefix: "!a,b" = written while sessions a and b had edits open; "!" alone = damaged record
 DEFAULT_LIVE_TTL_SECS = 6 * 3600
 PENDING_TTL_SECS = 120          # an edit hook pair (before/after) is open at most this long
 EXIT_REFUSED = 1  # the ONLY code a caller treats as a block; anything else is fail-open
@@ -63,6 +66,10 @@ IDENTITY_VARS = ("MASONS_MARK_SESSION", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION
 
 class Unsplittable(Exception):
     """The split cannot know what the committed file should be, so it refuses."""
+
+
+class GitError(RuntimeError):
+    """A git read that an ownership decision depends on failed. Never read as "nothing"."""
 
 
 # ── configuration from the environment ───────────────────────────────────────
@@ -110,7 +117,17 @@ def adopt_list(env: Mapping[str, str]) -> list[str]:
 
 
 def claims_from_env(env: Mapping[str, str]) -> list[str]:
-    return _csv(env, "MASONS_MARK_CLAIM")
+    """Claimed paths: MASONS_MARK_CLAIM (comma-separated, for people) plus
+    MASONS_MARK_CLAIM_JSON (a JSON list, which the commit command uses so that any file
+    name survives)."""
+    claims = _csv(env, "MASONS_MARK_CLAIM")
+    try:
+        extra = json.loads(env.get("MASONS_MARK_CLAIM_JSON") or "[]")
+    except ValueError:
+        extra = []
+    if isinstance(extra, list):
+        claims += [c for c in extra if isinstance(c, str) and c]
+    return claims
 
 
 def _adopted(session: str, adopt: list[str]) -> bool:
@@ -143,6 +160,16 @@ def _git(repo: Path, *args: str, env: Mapping[str, str] | None = None, check: bo
     if binary:
         return out
     return subprocess.CompletedProcess(out.args, out.returncode, _dec(out.stdout), _dec(out.stderr))
+
+
+def _ok(out: subprocess.CompletedProcess, what: str, allowed: tuple[int, ...] = (0,)
+        ) -> subprocess.CompletedProcess:
+    """Raise GitError unless `out` exited with an expected status."""
+    if out.returncode not in allowed:
+        err = out.stderr if isinstance(out.stderr, str) else _dec(out.stderr)
+        first = (err.strip().splitlines() or [""])[0]
+        raise GitError(f"git {what} failed (exit {out.returncode}){': ' + first if first else ''}")
+    return out
 
 
 def _nul(text: str) -> list[str]:
@@ -200,7 +227,7 @@ def _tree_entry(repo: Path, rel: str, rev: str) -> tuple[str, str] | None:
     """(mode, sha) of `rel` in `rev`, or None when absent."""
     if rev == EMPTY_TREE:
         return None
-    out = _git(repo, "ls-tree", "-z", rev, "--", rel).stdout
+    out = _ok(_git(repo, "ls-tree", "-z", rev, "--", rel), "ls-tree").stdout
     for rec in _nul(out):
         meta, _, path = rec.partition("\t")
         if path == rel:
@@ -210,7 +237,7 @@ def _tree_entry(repo: Path, rel: str, rev: str) -> tuple[str, str] | None:
 
 
 def _in_head(repo: Path, rel: str, rev: str = "HEAD") -> bool:
-    return _git(repo, "cat-file", "-e", f"{rev}:{rel}").returncode == 0
+    return _tree_entry(repo, rel, rev) is not None
 
 
 def operation_in_progress(repo: Path) -> str:
@@ -230,13 +257,16 @@ def operation_in_progress(repo: Path) -> str:
 
 
 def state_root(repo: Path) -> Path:
-    """Where this repository's ownership records live. Never creates anything."""
+    """Where this repository's ownership records live. Never creates anything.
+
+    Always a directory of our own, `masons-mark/`: inside the git common dir, or inside
+    the directory named by MASONS_MARK_STATE_DIR (which is never modified itself)."""
     override = os.environ.get("MASONS_MARK_STATE_DIR")
-    return Path(override) if override else git_common_dir(repo) / "masons-mark"
+    return (Path(override) if override else git_common_dir(repo)) / "masons-mark"
 
 
 @functools.lru_cache(maxsize=64)
-def _ensure_root(root: str, is_override: bool) -> None:
+def _ensure_root(root: str) -> None:
     path = Path(root)
     if path.is_symlink():
         raise RuntimeError(f"state directory {root} is a symlink; refusing to use it")
@@ -244,10 +274,9 @@ def _ensure_root(root: str, is_override: bool) -> None:
         path.mkdir(parents=True, mode=0o700)
     elif not path.is_dir():
         raise RuntimeError(f"state directory {root} is not a directory")
-    elif not is_override:
-        os.chmod(path, 0o700)
     if path.stat().st_uid != os.getuid():
         raise RuntimeError(f"state directory {root} belongs to another user")
+    os.chmod(path, 0o700)
     for sub in ("files", "live", "commits", "warned"):
         child = path / sub
         if child.is_symlink():
@@ -256,10 +285,9 @@ def _ensure_root(root: str, is_override: bool) -> None:
 
 
 def state_dir(repo: Path) -> Path:
-    """The state directory, created on first use (mode 0700). An existing directory named
-    by MASONS_MARK_STATE_DIR is used as it is: its permissions are never changed."""
+    """The state directory, created on first use (mode 0700)."""
     root = state_root(repo)
-    _ensure_root(str(root), bool(os.environ.get("MASONS_MARK_STATE_DIR")))
+    _ensure_root(str(root))
     return root
 
 
@@ -336,8 +364,10 @@ class Hunk:
     new_no_eol: bool = False
 
 
-DIFF_FLAGS = ("-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-              "--ignore-submodules=none")
+# --inter-hunk-context=0 overrides a diff.interHunkContext setting, which would otherwise
+# merge nearby hunks and put unchanged context lines inside them.
+DIFF_FLAGS = ("-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv",
+              "--no-renames", "--ignore-submodules=none")
 
 
 def _parse_hunks(diff_text: str) -> tuple[list[Hunk], bool]:
@@ -366,10 +396,7 @@ def _parse_hunks(diff_text: str) -> tuple[list[Hunk], bool]:
                 new_left -= 1
                 last = "+"
                 continue
-            if raw.startswith(" "):
-                old_left, new_left, last = old_left - 1, new_left - 1, " "
-                continue
-            raise ValueError("unexpected line inside a diff hunk")
+            raise ValueError("unexpected line inside a zero-context diff hunk")
         if raw.startswith("Binary files ") or raw.startswith("GIT binary patch"):
             binary = True
             continue
@@ -422,14 +449,14 @@ def worktree_hunks(repo: Path, rel: str) -> tuple[list[Hunk], bool]:
         if not no_eol:
             lines.pop()
         return [Hunk(0, 0, [], lines, new_start=1, new_len=len(lines), new_no_eol=no_eol)], False
-    out = _git(repo, "diff", *DIFF_FLAGS, base, "--", rel)
+    out = _ok(_git(repo, "diff", *DIFF_FLAGS, base, "--", rel), "diff")
     return _parse_hunks(out.stdout)
 
 
 def staged_hunks(repo: Path, rel: str, env: Mapping[str, str] | None = None) -> tuple[list[Hunk], bool]:
     """Base-to-index hunks for one path, for the index named by `env` (GIT_INDEX_FILE)."""
     head = head_sha(repo, env=env) or EMPTY_TREE
-    out = _git(repo, "diff", "--cached", *DIFF_FLAGS, head, "--", rel, env=env)
+    out = _ok(_git(repo, "diff", "--cached", *DIFF_FLAGS, head, "--", rel, env=env), "diff --cached")
     return _parse_hunks(out.stdout)
 
 
@@ -443,16 +470,40 @@ def _keys(hunks: Iterable[Hunk]) -> Counter:
     return counts
 
 
+def _blob_key(sha: str) -> str:
+    return "~" + sha[:20]
+
+
 def _binary_key(repo: Path, rel: str) -> str:
+    """Key for a file with no lines (binary, symlink, submodule): its git object id, so
+    the working copy and a staged copy of the same content carry the same key. A
+    symlink is hashed as its target name; the file it points to is never read."""
     full = repo / rel
     try:
         if full.is_symlink():
-            return "~" + hashlib.sha1(_enc("link:" + os.readlink(full))).hexdigest()[:20]
-        if full.is_dir():
+            data = _enc(os.readlink(full))
+            out = _git(repo, "hash-object", "--stdin", "--no-filters", binary=True, input_bytes=data)
+        elif full.is_dir():
             return "~dir"
-        return "~" + hashlib.sha1(full.read_bytes()).hexdigest()[:20]
+        elif not full.exists():
+            return "~deleted"
+        else:
+            out = _git(repo, "hash-object", "--no-filters", "--", rel, binary=True)
     except OSError:
         return "~deleted"
+    _ok(out, "hash-object")
+    return _blob_key(_dec(out.stdout).strip())
+
+
+def _index_entry(repo: Path, rel: str, env: Mapping[str, str] | None = None) -> tuple[str, str] | None:
+    """(mode, sha) of `rel` in the index named by `env`, or None when absent."""
+    out = _ok(_git(repo, "ls-files", "-s", "-z", "--", rel, env=env), "ls-files")
+    for rec in _nul(out.stdout):
+        meta, _, path = rec.partition("\t")
+        if path == rel:
+            mode, sha, _stage = meta.split()
+            return mode, sha
+    return None
 
 
 def _worktree_keys(repo: Path, rel: str) -> Counter:
@@ -466,10 +517,15 @@ def _staged_keys(repo: Path, rel: str) -> Counter:
     """Keys staged in the SHARED index. A staged line stays owned even after its author
     restores the working file, so a plain commit cannot ship it unprotected."""
     env = shared_index_env(repo)
-    if _git(repo, "diff", "--cached", "--quiet", base_rev(repo), "--", rel, env=env).returncode != 1:
+    quiet = _ok(_git(repo, "diff", "--cached", "--quiet", base_rev(repo), "--", rel, env=env),
+                "diff --cached", (0, 1))
+    if quiet.returncode == 0:
         return Counter()
     hunks, binary = staged_hunks(repo, rel, env=env)
-    return Counter({"~staged": 1}) if binary else _keys(hunks)
+    if binary:
+        entry = _index_entry(repo, rel, env=env)
+        return Counter({_blob_key(entry[1]) if entry else "~deleted": 1})
+    return _keys(hunks)
 
 
 # ── observation ──────────────────────────────────────────────────────────────
@@ -531,15 +587,86 @@ def _stat_sig(full: Path) -> list[int] | None:
         return None
 
 
+def _contested(*sessions: str) -> str:
+    """An owner meaning "one of these sessions wrote it, and which cannot be known"."""
+    names: set[str] = set()
+    for s in sessions:
+        if s and s.startswith(CONTESTED):
+            names |= _participants(s)
+        elif s and s != UNKNOWN:
+            names.add(s)
+    return CONTESTED + ",".join(sorted(names))
+
+
+def _participants(owner: str) -> set[str]:
+    return {p for p in owner[1:].split(",") if p} if owner.startswith(CONTESTED) else set()
+
+
+def _is_session(owner: str) -> bool:
+    return bool(owner) and owner != UNKNOWN and not owner.startswith(CONTESTED)
+
+
+# Lines that vanished with a deleted file, kept briefly so that a rename or move hands
+# them to the session that wrote them instead of to whoever moved the file.
+def _orphans_path(repo: Path) -> Path:
+    return state_root(repo) / "orphans.json"
+
+
+class _Orphans:
+    def __init__(self, repo: Path) -> None:
+        self.repo = repo
+        self.path = _orphans_path(repo)
+        self._fh = None
+        self.data: dict[str, list[list]] = {}
+
+    def __enter__(self) -> _Orphans:
+        state_dir(self.repo)
+        self._fh = open(self.path.with_name("orphans.lock"), "a", encoding="utf-8")
+        fcntl.flock(self._fh, fcntl.LOCK_EX)
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.data = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            self.data = {}
+        return self
+
+    def save(self) -> None:
+        now = time.time()
+        ttl = live_ttl()
+        kept = {k: [e for e in v if isinstance(e, list) and len(e) == 2 and now - e[1] <= ttl]
+                for k, v in self.data.items()}
+        kept = {k: v for k, v in kept.items() if v}
+        tmp = self.path.with_name(f"orphans.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(kept, fh, separators=(",", ":"))
+        os.replace(tmp, self.path)
+
+    def __exit__(self, *exc: object) -> None:
+        if self._fh is not None:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+
+
+def has_orphans(repo: Path) -> bool:
+    try:
+        return _orphans_path(repo).stat().st_size > 2
+    except OSError:
+        return False
+
+
 def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str = ""
             ) -> dict[str, list[str]]:
     """Reconcile the recorded owners with the file's current diff; new lines go to `owner`.
 
     The diff is read while holding the record's lock, so a slower observer can never
-    overwrite a newer record with an older snapshot. `phase` is "pre" or "post" for an
-    edit tool's hook pair: a "post" whose edit overlapped another session's open edit of
-    the same file records its new lines as unknown, because either session may have
-    written them."""
+    overwrite a newer record with an older snapshot. If a git read fails, nothing is
+    saved. `phase` is "pre" or "post" for an edit tool's hook pair.
+
+    A line that appears while ANOTHER session has an edit of this file open may be that
+    session's, so it is recorded as contested (``!<sessions>``), never as unknown: an
+    unknown line is free to commit, a contested one is not. When that session's own
+    post-hook runs and nobody else's edit overlapped, the contested lines that name only
+    it become its own. A record that cannot be read makes every line contested."""
     with _FileState(repo, rel) as state:
         worktree = _worktree_keys(repo, rel)
         staged = _staged_keys(repo, rel)
@@ -547,20 +674,43 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         now = time.time()
         pending = {s: t for s, t in (state.data.get("pending") or {}).items()
                    if isinstance(t, (int, float)) and now - t < PENDING_TTL_SECS}
-        if phase == "post" and session:
-            if any(s != session for s in pending):
-                owner = UNKNOWN
-            pending.pop(session, None)
+        others_pending = {s for s in pending if s != session}
+        fill, staged_fill = owner, UNKNOWN
         if state.corrupt:
-            owner = UNKNOWN
+            fill = staged_fill = CONTESTED
+        elif others_pending:
+            fill = _contested(owner, *others_pending)
+        if phase == "post" and session:
+            pending.pop(session, None)
+            if not others_pending:
+                solo = _contested(session)
+                lines = {k: [session if o == solo else o for o in v] for k, v in lines.items()}
+        missing = _kind(repo / rel) == "missing"
         merged: dict[str, list[str]] = {}
+        dropped: dict[str, list[str]] = {}
+        moved_in: dict[str, list[str]] = {}
+        fresh_plus = {k: max(0, worktree[k] - len(lines.get(k, []))) for k in worktree
+                      if k.startswith("+")}
+        if any(fresh_plus.values()) and not state.corrupt and has_orphans(repo):
+            moved_in = _take_orphans(repo, fresh_plus, owner)
         for key in set(worktree) | set(staged):
             count = max(worktree[key], staged[key])
             owners = list(lines.get(key, []))[:count]
             fresh = max(0, worktree[key] - len(owners))   # new in the working file: the editor's
-            owners.extend([owner] * fresh)
-            owners.extend([UNKNOWN] * (count - len(owners)))  # seen only staged: nobody's yet
+            for came in moved_in.get(key, [])[:fresh]:
+                owners.append(came if fill == owner and owner == UNKNOWN
+                              else _contested(fill, came))
+            fresh = max(0, worktree[key] - len(owners))
+            owners.extend([fill] * fresh)
+            owners.extend([staged_fill] * (count - len(owners)))  # seen only staged
             merged[key] = owners
+        if missing:
+            for key, old in lines.items():
+                if key.startswith("+"):
+                    gone = old[len(merged.get(key, [])):]
+                    keep = [o for o in gone if _is_session(o) and o != owner]
+                    if keep:
+                        dropped[key] = keep
         if phase == "pre" and session:
             pending[session] = now
         state.data["lines"] = merged
@@ -568,20 +718,47 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         state.data["stat"] = _stat_sig(repo / rel)
         state.data["updated"] = now
         state.save()
-    if owner != UNKNOWN:
+    if dropped:
+        with _Orphans(repo) as orphans:
+            for key, owners_gone in dropped.items():
+                orphans.data.setdefault(key, []).extend([o, now] for o in owners_gone)
+            orphans.save()
+    if _is_session(owner):
         touch_live(repo, owner)
     return merged
 
 
+def _take_orphans(repo: Path, wanted: dict[str, int], owner: str) -> dict[str, list[str]]:
+    """Consume orphaned credits (lines whose file vanished) for lines appearing now."""
+    got: dict[str, list[str]] = {}
+    with _Orphans(repo) as orphans:
+        for key, n in wanted.items():
+            entries = orphans.data.get(key) or []
+            keep = []
+            for entry in entries:
+                who = entry[0] if isinstance(entry, list) and entry else ""
+                if n > 0 and who and who != owner and is_live(repo, who):
+                    got.setdefault(key, []).append(who)
+                    n -= 1
+                else:
+                    keep.append(entry)
+            if entries:
+                orphans.data[key] = keep
+        if got:
+            orphans.save()
+    return got
+
+
 def claim(repo: Path, rel: str, me: str) -> int:
-    """Hand every unattributed pending line of `rel` to `me`. Returns how many moved."""
+    """Hand every unattributed or contested pending line of `rel` to `me`. Returns how
+    many moved. Claiming a contested line is a decision: it may be another session's."""
     observe(repo, rel, UNKNOWN)
     moved = 0
     with _FileState(repo, rel) as state:
         lines: dict[str, list[str]] = state.data.get("lines") or {}
         for owners in lines.values():
             for i, owner in enumerate(owners):
-                if owner == UNKNOWN:
+                if owner == UNKNOWN or owner.startswith(CONTESTED):
                     owners[i] = me
                     moved += 1
         state.data["lines"] = lines
@@ -604,10 +781,8 @@ def has_state(repo: Path, rel: str) -> bool:
 def dirty_paths(repo: Path, cap: int | None = DIRTY_SCAN_CAP) -> tuple[list[str], bool]:
     """Dirty paths (files and symlinks; never submodule directories), those with an
     ownership record first. Returns (paths, truncated)."""
-    out = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-               "--ignore-submodules=all")
-    if out.returncode != 0:
-        return [], False
+    out = _ok(_git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                   "--ignore-submodules=all"), "status")
     entries = out.stdout.split("\0")
     paths: list[str] = []
     i = 0
@@ -617,12 +792,14 @@ def dirty_paths(repo: Path, cap: int | None = DIRTY_SCAN_CAP) -> tuple[list[str]
         if len(entry) < 4:
             continue
         status, rel = entry[:2], entry[3:]
-        if "R" in status or "C" in status:
-            i += 1  # the rename source follows as its own NUL field
-        if rel.endswith("/") or _kind(repo / rel) == "dir":
-            continue
-        paths.append(rel)
-    paths.sort(key=lambda p: not has_state(repo, p))
+        found = [rel]
+        if ("R" in status or "C" in status) and i < len(entries):
+            found.append(entries[i])  # the rename source follows as its own NUL field
+            i += 1
+        for one in found:
+            if one and not one.endswith("/") and _kind(repo / one) != "dir" and one not in paths:
+                paths.append(one)
+    paths.sort(key=lambda p: (not has_state(repo, p), _kind(repo / p) != "missing"))
     if cap is not None and len(paths) > cap:
         return paths[:cap], True
     return paths, False
@@ -631,7 +808,7 @@ def dirty_paths(repo: Path, cap: int | None = DIRTY_SCAN_CAP) -> tuple[list[str]
 def scan_after_shell(repo: Path, owner: str) -> list[str]:
     """After a shell call: attribute every dirty file whose bytes moved since last seen."""
     changed = []
-    for rel in dirty_paths(repo)[0]:
+    for rel in _observation_order(repo, dirty_paths(repo)[0]):
         if _stat_sig(repo / rel) != recorded_stat(repo, rel):
             observe(repo, rel, owner)
             changed.append(rel)
@@ -649,10 +826,12 @@ class Verdict:
     unknown: int                          # unattributed pending lines
     auto_adopted: dict[str, int]          # quiet sessions whose lines were adopted
     ambiguous: int = 0                    # my lines whose text also belongs to a live peer
+    contested: int = 0                    # lines that may be a live peer's: never free to commit
+    contested_by: set[str] = field(default_factory=set)  # the live peers they may belong to
 
     @property
     def shared(self) -> bool:
-        return bool(self.foreign)
+        return bool(self.foreign) or self.contested > 0
 
 
 def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
@@ -661,25 +840,42 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     adopt = adopt_list(env)
     lines = observe(repo, rel, UNKNOWN)  # refresh: anything unrecorded becomes unknown
     owners_all = {o for owners in lines.values() for o in owners}
-    live_foreign = {o for o in owners_all
-                    if o not in (me, UNKNOWN) and not _adopted(o, adopt) and is_live(repo, o, now)}
+    live_foreign = {o for o in owners_all if _is_session(o) and o != me
+                    and not _adopted(o, adopt) and is_live(repo, o, now)}
     claimed = rel in set(claims) or "any" in adopt
+
+    def blockers(owner: str) -> set[str] | None:
+        """The live peers a contested line may belong to; None when it is free to take."""
+        names = _participants(owner)
+        if not names:
+            return {"(a damaged ownership record)"}
+        live = {n for n in names - {me} if not _adopted(n, adopt) and is_live(repo, n, now)}
+        return live or None
+
+    contested_owners = {o: blockers(o) for o in owners_all if o.startswith(CONTESTED)}
+    contested_by = {n for b in contested_owners.values() if b for n in b}
     allowed: Counter = Counter()
     foreign: Counter = Counter()
     auto: Counter = Counter()
     unknown = 0
     ambiguous = 0
+    contested = 0
     for key, owners in lines.items():
         mine_here = 0
         for owner in owners:
-            if owner == me or (owner != UNKNOWN and _adopted(owner, adopt)):
+            if owner == me or (_is_session(owner) and _adopted(owner, adopt)):
                 allowed[key] += 1
                 mine_here += 1
             elif owner == UNKNOWN:
-                if not live_foreign or claimed:
+                if not (live_foreign or contested_by) or claimed:
                     allowed[key] += 1
                 else:
                     unknown += 1
+            elif owner.startswith(CONTESTED):
+                if claimed or not contested_owners.get(owner):
+                    allowed[key] += 1
+                else:
+                    contested += 1
             elif owner in live_foreign:
                 foreign[owner] += 1
             else:  # a session that has gone quiet: adopted, and said so
@@ -687,12 +883,17 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
                 auto[owner] += 1
         if mine_here and any(o in live_foreign for o in owners):
             ambiguous += mine_here
-    return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous)
+    return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
+                   contested_by)
 
 
 def _describe_foreign(repo: Path, v: Verdict) -> str:
-    return "; ".join(f"{n} line(s) from {session_label(s)} ({_age(repo, s)})"
-                     for s, n in v.foreign.items())
+    parts = [f"{n} line(s) from {session_label(s)} ({_age(repo, s)})" for s, n in v.foreign.items()]
+    if v.contested:
+        who = ", ".join(sorted(session_label(s) if not s.startswith("(") else s
+                               for s in v.contested_by))
+        parts.append(f"{v.contested} line(s) whose author is uncertain, possibly {who}")
+    return "; ".join(parts)
 
 
 # ── split staging (the commit lane) ──────────────────────────────────────────
@@ -710,9 +911,7 @@ def own_content(repo: Path, rel: str, allowed: Counter) -> bytes:
         if base != EMPTY_TREE else ""
     if head and not head.endswith("\n"):
         raise Unsplittable("its committed version has no final newline")
-    head_lines = head.split("\n")
-    if head:
-        head_lines.pop()
+    head_lines = head.split("\n")[:-1] if head else []  # an empty file has no lines
     hunks, binary = worktree_hunks(repo, rel)
     if binary:
         raise Unsplittable("it is binary, a symlink or a submodule")
@@ -765,9 +964,22 @@ def _staged_by_hand(repo: Path, rel: str) -> bool:
     """Does the shared index hold a version of `rel` that differs from both HEAD and the
     working file? (Staging the whole working file adds nothing the split would lose.)"""
     env = shared_index_env(repo)
-    if _git(repo, "diff", "--cached", "--quiet", base_rev(repo), "--", rel, env=env).returncode != 1:
+    if _ok(_git(repo, "diff", "--cached", "--quiet", base_rev(repo), "--", rel, env=env),
+           "diff --cached", (0, 1)).returncode == 0:
         return False
-    return _git(repo, "diff", "--quiet", "--", rel, env=env).returncode == 1
+    return _ok(_git(repo, "diff", "--quiet", "--", rel, env=env), "diff", (0, 1)).returncode == 1
+
+
+def _observation_order(repo: Path, rels: Iterable[str]) -> list[str]:
+    """Deleted files first, so that lines leaving with a moved file are recorded as
+    orphans before the file they moved to is observed."""
+    return sorted(set(rels), key=lambda r: (_kind(repo / r) != "missing", r))
+
+
+def _tracked(repo: Path, rel: str) -> bool:
+    """Should this path be evaluated? Paths with a record, and every path while lines
+    from a deleted file are waiting to be matched to where they moved."""
+    return has_state(repo, rel) or has_orphans(repo)
 
 
 def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[str],
@@ -785,8 +997,8 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
     refusals: list[str] = []
     notes: list[str] = []
     planned: list[tuple[str, Verdict, bytes]] = []
-    for rel in sorted(set(_nul(expanded.stdout))):
-        if not has_state(repo, rel):
+    for rel in _observation_order(repo, _nul(expanded.stdout)):
+        if not _tracked(repo, rel):
             continue
         v = evaluate(repo, rel, me, claims=claims, env=env)
         if v.auto_adopted:
@@ -803,6 +1015,11 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
             refusals.append(f"  {rel}: shared with {who}, and the shared index holds a staged "
                             "version of it (`git add -p` or similar) that a split would ignore. "
                             f"Unstage it with `git restore --staged -- {rel}` and retry.")
+            continue
+        if v.contested:
+            refusals.append(f"  {rel}: shared with {who}. Those lines appeared while another "
+                            "session's edit of this file was open, or their record was damaged, "
+                            f"so they may not be yours. If they are, re-run with --claim {rel}.")
             continue
         if v.unknown:
             refusals.append(f"  {rel}: shared with {who}; {v.unknown} line(s) have no recorded "
@@ -821,7 +1038,10 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
               "session's uncommitted lines and cannot be split safely:", file=sys.stderr)
         print("\n".join(refusals), file=sys.stderr)
         print("  To commit them together, take over that session's lines on purpose with\n"
-              "  MASONS_MARK_ADOPT=<id-prefix>. Or wait until it has committed.", file=sys.stderr)
+              "  MASONS_MARK_ADOPT=<id-prefix>, or wait until it has committed. When both of\n"
+              "  you changed neighbouring lines, waiting does not help (its commit refuses too):\n"
+              "  agree which session commits both changes, and that one adopts the other's.",
+              file=sys.stderr)
         return StageResult(5)
     added = _git(repo, "add", "-A", "--", *paths, env=genv)
     if added.returncode != 0:
@@ -842,58 +1062,196 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
     return result
 
 
+def _tree_map(repo: Path, rev: str, paths: list[str], env: Mapping[str, str]) -> dict[str, str]:
+    if rev == EMPTY_TREE:
+        return {}
+    got = {}
+    out = _ok(_git(repo, "ls-tree", "-r", "-z", rev, "--", *paths, env=env), "ls-tree")
+    for rec in _nul(out.stdout):
+        meta, _, path = rec.partition("\t")
+        mode, _kind, sha = meta.split()
+        got[path] = f"{mode} {sha}"
+    return got
+
+
+def intent_to_add(repo: Path, paths: list[str], env: Mapping[str, str] | None = None) -> set[str]:
+    """Paths whose index entry is only an intent to add (`git add -N`): no staged content,
+    although the entry carries the empty blob. `git status --porcelain=v2` reports such an
+    entry with an all-zero index mode and a worktree state of A."""
+    if not paths:
+        return set()
+    out = _ok(_git(repo, "status", "--porcelain=v2", "-z", "--untracked-files=no",
+                   "--ignore-submodules=all", "--", *paths, env=env), "status")
+    found = set()
+    for rec in _nul(out.stdout):
+        fields = rec.split(" ", 8)
+        if len(fields) == 9 and fields[0] == "1" and fields[1][1:] == "A" and fields[4] == "000000":
+            found.add(fields[8])
+    return found
+
+
+def _index_map(repo: Path, paths: list[str], env: Mapping[str, str]) -> dict[str, str]:
+    got = {}
+    out = _ok(_git(repo, "ls-files", "-s", "-z", "--", *paths, env=env), "ls-files")
+    for rec in _nul(out.stdout):
+        meta, _, path = rec.partition("\t")
+        mode, sha, _stage = meta.split()
+        got[path] = f"{mode} {sha}"
+    return got
+
+
 def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None = None) -> int:
     """After a private-index commit, move the SHARED index to the new HEAD for the
     committed paths, but only entries nobody staged (still at the old HEAD's blob).
 
     Skipping this leaves the shared index holding the old blobs, which is a staged
-    revert that the next plain `git commit` from any session would ship. The compare
-    and the update are separate git calls: a `git add` landing between them, within
-    milliseconds, can be overwritten (README, Known limits)."""
+    revert that the next plain `git commit` from any session would ship.
+
+    The compare and the update happen while holding git's own `index.lock`, on a copy
+    that then replaces the index atomically, the way git itself writes it. A `git add`
+    in that moment fails with "index.lock exists" instead of being silently lost. Any
+    failed git read leaves the shared index untouched and returns 1."""
     env = _no_index_env(env)
     old = old_head or EMPTY_TREE
-    paths = _nul(_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
-                      "--no-renames", old, "HEAD", env=env).stdout)
-    if not paths:
-        return 0
-
-    def tree(rev: str) -> dict[str, str]:
-        if rev == EMPTY_TREE:
-            return {}
-        got = {}
-        for rec in _nul(_git(repo, "ls-tree", "-r", "-z", rev, "--", *paths, env=env).stdout):
-            meta, _, path = rec.partition("\t")
-            mode, _kind, sha = meta.split()
-            got[path] = f"{mode} {sha}"
-        return got
-
-    done = None
-    for attempt in range(8):
-        index = {}
-        for rec in _nul(_git(repo, "ls-files", "-s", "-z", "--", *paths, env=env).stdout):
-            meta, _, path = rec.partition("\t")
-            mode, sha, _stage = meta.split()
-            index[path] = f"{mode} {sha}"
-        before, after = tree(old), tree("HEAD")
-        records = []
-        for p in paths:
-            if index.get(p) == after.get(p) or index.get(p) != before.get(p):
-                continue  # already current, or someone staged something of their own
-            if p in after:
-                mode, sha = after[p].split()
-                records.append(f"{mode} {sha}\t{p}")
-            else:
-                records.append(f"0 {'0' * 40}\t{p}")
-        if not records:
+    try:
+        paths = _nul(_ok(_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+                              "--no-renames", old, "HEAD", env=env), "diff-tree").stdout)
+        if not paths:
             return 0
-        done = _git(repo, "update-index", "-z", "--index-info", env=env,
-                    input_bytes=_enc("\0".join(records) + "\0"))
-        if done.returncode == 0:
+        before, after = _tree_map(repo, old, paths, env), _tree_map(repo, "HEAD", paths, env)
+    except GitError as exc:
+        print(f"masons-mark: {exc}", file=sys.stderr)
+        return 1
+    index_path = _shared_index_path(str(repo))
+    lock_path = index_path + ".lock"
+    for attempt in range(20):
+        try:
+            fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            time.sleep(0.1 * (attempt + 1))
+            continue
+        copy = f"{index_path}.masons-mark.{os.getpid()}"
+        replaced = False
+        try:
+            if os.path.exists(index_path):
+                shutil.copyfile(index_path, copy)
+            cenv = {**env, "GIT_INDEX_FILE": copy}
+            index = _index_map(repo, paths, cenv)
+            intent = intent_to_add(repo, paths, cenv)
+            records = []
+            for p in paths:
+                unstaged = index.get(p) == before.get(p) or p in intent  # `add -N` stages nothing
+                if index.get(p) == after.get(p) or not unstaged:
+                    continue  # already current, or someone staged something of their own
+                if p in after:
+                    mode, sha = after[p].split()
+                    records.append(f"{mode} {sha}\t{p}")
+                else:
+                    records.append(f"0 {'0' * 40}\t{p}")
+            if not records:
+                return 0
+            _ok(_git(repo, "update-index", "-z", "--index-info", env=cenv,
+                     input_bytes=_enc("\0".join(records) + "\0")), "update-index")
+            with open(copy, "rb") as fh:
+                os.write(fd, fh.read())
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            os.replace(lock_path, index_path)
+            replaced = True
             return 0
-        time.sleep(0.25 * (attempt + 1))
-    if done is not None:
-        sys.stderr.write(done.stderr)
+        except (GitError, OSError) as exc:
+            print(f"masons-mark: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if not replaced:
+                try:
+                    os.unlink(lock_path)
+                except OSError:
+                    pass
+            for leftover in (copy, copy + ".lock"):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+    print("masons-mark: the shared index stayed locked (index.lock) by another git command.",
+          file=sys.stderr)
     return 1
+
+
+# A commit made through the private index is finished only once the shared index has
+# moved too. Until then the shared index still holds the files as they were, and a plain
+# `git commit` by anyone would commit that older version: a silent revert. The commit
+# command writes this marker before committing and removes it after the resync.
+def _inflight_path(repo: Path) -> Path:
+    return state_root(repo) / "inflight.json"
+
+
+def begin_inflight(repo: Path, old_head: str, paths: list[str]) -> None:
+    path = _inflight_path(repo)
+    state_dir(repo)
+    tmp = path.with_name(f"inflight.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"pid": os.getpid(), "old": old_head or EMPTY_TREE,
+                               "paths": paths, "t": time.time()}), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def end_inflight(repo: Path) -> None:
+    try:
+        _inflight_path(repo).unlink()
+    except OSError:
+        pass
+
+
+def _pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def guard_reversal(repo: Path, env: Mapping[str, str] | None = None) -> int:
+    """pre-commit: refuse a commit whose index still holds the pre-commit version of
+    files that a masons-mark commit has just committed (and not yet re-synced)."""
+    env = os.environ if env is None else env
+    if is_off(env) or (env.get("MASONS_MARK_EXPECT_HEAD") or "").strip():
+        return 0
+    path = _inflight_path(repo)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        old, paths = str(data["old"]), [str(p) for p in data["paths"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    genv = dict(env)
+    head = head_sha(repo, env=genv) or EMPTY_TREE
+    if head == old or not paths:
+        return 0
+    try:
+        before = _tree_map(repo, old, paths, genv)
+        now = _tree_map(repo, head, paths, genv)
+        index = _index_map(repo, paths, genv)
+    except GitError:
+        return 0
+    undo = [p for p in paths if index.get(p) == before.get(p) and index.get(p) != now.get(p)]
+    if not undo:
+        if not _pid_alive(data.get("pid")):
+            end_inflight(repo)
+        return 0
+    shown = ", ".join(undo[:5]) + (f" (+{len(undo) - 5} more)" if len(undo) > 5 else "")
+    stalled = "" if _pid_alive(data.get("pid")) else (
+        " That commit command is no longer running, so the update was interrupted: run "
+        f"`git reset -q -- {' '.join(undo[:5])}` to clear the staged undo, then retry.")
+    print(f"masons-mark: this commit would undo the commit just made by `masons-mark commit` "
+          f"({head[:8]}): the index still holds the earlier version of {shown}. It is being "
+          f"updated right now; retry in a moment.{stalled}", file=sys.stderr)
+    return EXIT_REFUSED
 
 
 # ── git-native guards ────────────────────────────────────────────────────────
@@ -919,18 +1277,18 @@ def guard_head(repo: Path, env: Mapping[str, str] | None = None) -> int:
 def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> int:
     """pre-commit: refuse a commit whose index carries another LIVE session's lines."""
     env = dict(os.environ if env is None else env)
-    if guard_head(repo, env) == EXIT_REFUSED:
+    if guard_head(repo, env) == EXIT_REFUSED or guard_reversal(repo, env) == EXIT_REFUSED:
         return EXIT_REFUSED
     if not me or is_off(env):
         # An unidentified committer (a person at a terminal, a script, a scheduled job)
         # owns nothing, so EVERY line would read as foreign. Fail open, as guard_amend
         # does: only a positive finding about a known caller may block.
         return 0
-    names = _git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames",
-                 head_sha(repo, env=env) or EMPTY_TREE, env=env)
+    names = _ok(_git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                     head_sha(repo, env=env) or EMPTY_TREE, env=env), "diff --cached")
     problems: list[str] = []
-    for rel in _nul(names.stdout):
-        if not has_state(repo, rel):
+    for rel in _observation_order(repo, _nul(names.stdout)):
+        if not _tracked(repo, rel):
             continue
         v = evaluate(repo, rel, me, claims=claims_from_env(env), env=env)
         if not v.shared:
@@ -971,7 +1329,7 @@ def _debit(repo: Path, owners: list[str], n: int, me: str, now: float | None = N
     def rank(owner: str) -> int:
         if me and owner == me:
             return 0
-        if owner == UNKNOWN:
+        if owner == UNKNOWN or owner.startswith(CONTESTED):
             return 1
         return 2 if not is_live(repo, owner, now) else 3
     order = sorted(range(len(owners)), key=lambda i: (rank(owners[i]), i))
@@ -987,10 +1345,15 @@ def _parent(repo: Path, sha: str) -> str:
 def _commit_keys(repo: Path, sha: str) -> dict[str, Counter]:
     parent = _parent(repo, sha)
     keys: dict[str, Counter] = {}
-    for rel in _nul(_git(repo, "diff", "--name-only", "-z", "--no-renames", parent, sha).stdout):
-        out = _git(repo, "diff", *DIFF_FLAGS, parent, sha, "--", rel)
+    names = _ok(_git(repo, "diff", "--name-only", "-z", "--no-renames", parent, sha), "diff")
+    for rel in _nul(names.stdout):
+        out = _ok(_git(repo, "diff", *DIFF_FLAGS, parent, sha, "--", rel), "diff")
         hunks, binary = _parse_hunks(out.stdout)
-        keys[rel] = Counter({_binary_key(repo, rel): 1}) if binary else _keys(hunks)
+        if binary:
+            entry = _tree_entry(repo, rel, sha)
+            keys[rel] = Counter({_blob_key(entry[1]) if entry else "~deleted": 1})
+        else:
+            keys[rel] = _keys(hunks)
     return keys
 
 
@@ -1034,9 +1397,15 @@ def _committed_sha(repo: Path) -> str:
     tree = _git(repo, "write-tree").stdout.strip()
     if not tree:
         return head
-    for row in _git(repo, "log", "-n", "6", "--format=%H %T", head).stdout.split("\n"):
+    expect = (os.environ.get("MASONS_MARK_EXPECT_HEAD") or "").strip()
+    for row in _git(repo, "log", "-n", "6", "--format=%H %T %P", head).stdout.split("\n"):
         parts = row.split()
-        if len(parts) == 2 and parts[1] == tree:
+        if len(parts) < 2 or parts[1] != tree:
+            continue
+        # From the commit command the parent is known too, so a later commit with the
+        # same tree (an empty commit on top) is never mistaken for this one.
+        parent = parts[2] if len(parts) > 2 else "unborn"
+        if not expect or parent == expect:
             return parts[0]
     return head
 
@@ -1130,7 +1499,10 @@ def parent_is_amend(pid: int) -> bool:
     and the answer is a best effort."""
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        parts = raw.split(b"\0")
+        if parts and parts[-1] == b"":
+            parts.pop()  # the terminator; an empty argument such as `-m ''` is kept
+        args = [a.decode("utf-8", "replace") for a in parts]
     except OSError:
         try:
             out = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True,
@@ -1224,7 +1596,32 @@ def hook(payload: dict, env: Mapping[str, str] | None = None) -> str | None:
             touch_live(repo, me)  # any other tool call still counts as being alive
         return None
     notes = [n for raw in targets if (n := _hook_one(raw, cwd, me, tool, event))]
+    if event == "PostToolUse":
+        repo = repo_of(Path(cwd))
+        mismatch = _identity_mismatch(env, me, repo) if repo is not None else None
+        if mismatch:
+            notes.insert(0, mismatch)
     return "\n".join(notes) or None
+
+
+def _identity_mismatch(env: Mapping[str, str], me: str, repo: Path) -> str | None:
+    """The edit hook names this session `me` (from its payload), but the shell it runs
+    commands in exports a different id, so `masons-mark commit` would not see these
+    lines as its own (it refuses rather than mis-commit). Said once per pair."""
+    if (env.get("MASONS_MARK_SESSION") or "").strip():
+        return None
+    exported = next(((env.get(n) or "").strip() for n in IDENTITY_VARS[1:]
+                     if (env.get(n) or "").strip()), "")
+    if not exported or exported == me:
+        return None
+    marker = state_dir(repo) / "warned" / _digest("identity", me, exported)
+    if marker.exists():
+        return None
+    marker.touch()
+    return (f"masons-mark: your edit hook identifies this session as {me[:12]}, but its shell "
+            f"exports {exported[:12]} (an agent started from inside another agent?). Commits "
+            "made from that shell will not count these edits as yours. Set "
+            f"MASONS_MARK_SESSION={me} in this agent's environment.")
 
 
 def edited_paths(tool_input: dict) -> list[str]:
@@ -1298,14 +1695,21 @@ def status(repo: Path, me: str, now: float | None = None) -> str:
     ttl = live_ttl()
     seen = _live_sessions(repo)
     open_files: dict[str, list[str]] = {}
-    for rel in dirty_paths(repo, cap=None)[0]:
+    try:
+        dirty = dirty_paths(repo, cap=None)[0]
+    except GitError as exc:
+        return f"Could not read the working tree ({exc}); nothing can be said about other sessions."
+    for rel in dirty:
         try:
             lines = json.loads(_record_path(repo, rel).read_text(encoding="utf-8")).get("lines") or {}
         except (OSError, ValueError, AttributeError):
             continue
+        named: set[str] = set()
         for owner in {o for owners in lines.values() for o in owners}:
-            if owner and owner != UNKNOWN:
-                open_files.setdefault(owner, []).append(rel)
+            named |= _participants(owner) if owner.startswith(CONTESTED) else (
+                {owner} if _is_session(owner) else set())
+        for owner in named:
+            open_files.setdefault(owner, []).append(rel)
     others = sorted((set(seen) | set(open_files)) - {me}, key=lambda s: -(seen.get(s) or 0.0))
     rows = []
     for session in others:

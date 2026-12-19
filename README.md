@@ -47,7 +47,10 @@ duplicate, or you simply want to watch one tree. Mason's Mark is for that case.
    same or adjacent lines, a line-by-line split cannot know what your version of the
    file is. The commit stops and says so, rather than writing a file neither of you
    wrote. The same goes for a binary file, a missing final newline, or a file someone
-   staged by hand.
+   staged by hand. A line whose author cannot be known while another live session may
+   have written it (two edits at the same moment, an edit still in progress, a damaged
+   record) is marked uncertain, and an uncertain line is never committed until someone
+   claims it.
 5. **Guarding.** A git `pre-commit` hook refuses a plain commit whose staged lines
    belong to another live session, and refuses `--amend` when HEAD is not your own
    unpushed commit.
@@ -112,7 +115,8 @@ Then wire up your agent. For Claude Code, merge
 other agents, and for headless runs, see [docs/agents.md](docs/agents.md).
 
 To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
-hook they replaced. Then delete the `masons-mark hook` entries from your agent settings,
+hook they replaced. If the hooks live in a directory outside the repository (a shared
+`core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` entries from your agent settings,
 and, if you want the records gone too, the directory `uninstall` names.
 
 ## Daily use
@@ -152,14 +156,14 @@ All settings are environment variables.
 | Variable | Effect |
 |---|---|
 | `MASONS_MARK_SESSION` | This session's identity. Checked first everywhere, then the agent's hook-payload `session_id`, then `CODEX_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`. |
-| `MASONS_MARK_STATE_DIR` | Where ownership records live. Default `<git common dir>/masons-mark/` (per repository, mode 0700, never committed). |
+| `MASONS_MARK_STATE_DIR` | Where ownership records live. Default `<git common dir>/masons-mark/` (per repository, mode 0700, never committed). When set, records go in a `masons-mark/` directory inside it; the directory you name is never modified. |
 | `MASONS_MARK_ADOPT` | Comma-separated session-id prefixes (or `any`) whose lines you take over on purpose. |
 | `MASONS_MARK_CLAIM` | Comma-separated paths whose unattributed lines are yours, for one commit. |
 | `MASONS_MARK_ENFORCE` | `0` makes the staged-line guard report without blocking. |
 | `MASONS_MARK_ALLOW_AMEND` | `1` skips the amend guard for one command. |
 | `MASONS_MARK_LIVE_TTL` | Seconds a session stays live after its last tool call. Default 21600 (6 h). |
 | `MASONS_MARK_LABELS` | `0` turns off the lookup that labels a session as Claude Code or Codex. |
-| `MASONS_MARK_OFF` | `1` turns everything off: no recording, no guards, whole-file commits. The state directory named by `MASONS_MARK_STATE_DIR` is used as it is: an existing directory keeps its permissions, and a symlink is refused. |
+| `MASONS_MARK_OFF` | `1` turns everything off: no recording, no guards, whole-file commits. |
 
 ## Known limits
 
@@ -168,12 +172,16 @@ where it can.
 
 - **Adjacent changes stop the commit.** When your change and another live session's
   change replace the same or neighbouring lines, `git diff` shows them as one block and
-  nothing records which new line replaced which old one. The commit refuses (exit 5).
-  Wait for the other session to commit, or commit both together on purpose with
-  `MASONS_MARK_ADOPT=<their id prefix>`.
+  nothing records which new line replaced which old one. The commit refuses (exit 5),
+  and so does the other session's, so waiting does not help. Agree which session
+  commits both changes; that one takes over the other's lines with
+  `MASONS_MARK_ADOPT=<their id prefix>`. Or one of you undoes its change for a moment,
+  the other commits, and the change goes back in.
 - **Edits at the same moment have no author.** If two sessions' edit-tool calls on one
-  file overlap in time, both changes are recorded as unknown. In a shared file the
-  commit then asks for a `claim`.
+  file overlap in time, both changes are marked uncertain. Neither session can commit
+  them until one claims them on purpose (`--claim <path>`). A line that appears while
+  another session's edit of the file is still open is uncertain too, until that
+  session's edit hook finishes and credits it.
 - **The split matches lines by text.** If both you and another live session added an
   identical line (a blank line, a lone `}`), the split cannot tell which occurrence is
   yours and may commit theirs in place of yours. The commit command prints a `CHECK`
@@ -187,9 +195,13 @@ where it can.
 - **Shell edits have no author.** A change made by `sed`, a formatter or a script is
   recorded as unknown. In a file nobody else is editing that does not matter. In a
   shared file the commit stops (exit 5) until you claim it. `claim` hands over every
-  unknown line in the file, including one another session's script wrote.
+  unknown or uncertain line in the file, including one another session wrote.
 - **New, binary, deleted and symlinked files cannot be split.** If one is shared with a live
   session, the commit stops and says so.
+- **A moved file keeps its owners; a copied one does not.** Lines that disappear with a
+  deleted or renamed file are matched to where they reappear, for as long as the
+  session that wrote them is live. A copy (`cp`) leaves the original in place, so the
+  copied lines count as written by whoever made the copy.
 - **`--no-verify` skips both guards.** This is a coordination aid between cooperating
   agents. It does not stop anyone who wants to get around it. See [SECURITY.md](SECURITY.md).
 - **A session id identifies a session, not a subagent.** Subagents that share their
@@ -201,14 +213,25 @@ where it can.
   arguments with spaces, so there a commit message containing ` --amend` can be misread.
 - **"Already pushed" means "on a remote-tracking branch".** A commit pushed by URL,
   without updating `origin/...` locally, is not seen as published by the amend guard.
-- **Two narrow races remain.** After a commit, the shared index is moved to the new HEAD
-  in two git calls; a `git add` landing between them, within milliseconds, can be
-  overwritten. And if the pre-commit hook is not installed, a plain commit by someone
-  else in the moment before yours is not refused; the command then warns that your
+- **The moment around a commit.** After a commit, the shared index is moved to the new
+  HEAD while holding git's own `index.lock`, so a `git add` at that instant fails with
+  "index.lock exists" and has to be repeated; it is never silently lost. Until the index
+  has moved, the pre-commit hook refuses a plain commit that would undo the commit just
+  made. Without the pre-commit hook none of that is checked: a plain commit by someone
+  else in the moment before yours is not refused, and the command then warns that your
   commit may revert it and says how to check.
 - **No identity, no split.** A command run without a session identity owns nothing. Its
-  plain commits pass the guards (it might be you at a terminal), but `masons-mark
-  commit` refuses a file in which a live session has uncommitted lines.
+  plain commits pass the staged-line guard (it might be you at a terminal), but
+  `masons-mark commit` refuses a file in which a live session has uncommitted lines.
+  Two checks apply to everyone: amending a commit that is already on a remote-tracking
+  branch is refused, and so is a commit that would undo one `masons-mark commit` just
+  made.
+- **The edit hook and the shell must agree on who you are.** The edit hook takes the
+  session id from its payload; the commit command, run from the agent's shell, takes it
+  from the environment. If they differ (for example an agent started from inside
+  another agent's shell, which inherits the outer id), the hook says so once and names
+  the `MASONS_MARK_SESSION` value to set. Until then the commit command does not count
+  those edits as yours and refuses rather than mis-commit.
 - **POSIX only.** It uses `fcntl` file locks; Windows is not supported.
 - **Commits made before installation have no recorded owner,** so amending one from an
   identified session is refused. Make a follow-up commit, or set

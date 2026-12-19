@@ -116,16 +116,32 @@ def test_a_staged_line_stays_owned_after_its_author_restores_the_working_file(re
     edit(repo, B, "line 15\n", "line 15 by B\n")
     L.touch_live(repo, B)
     git(repo, "add", "f.txt")
-    git(repo, "checkout", "--", "f.txt")  # working file back to HEAD; the stage keeps B's line
-    edit(repo, A, "line 3\n", "line 3 by A\n")
-    git(repo, "add", "f.txt")
+    write(repo, "f.txt", committed(repo))  # working file back to HEAD; the stage keeps B's line
+    assert "line 15 by B" in git(repo, "show", ":f.txt").stdout
+    write(repo, "g.txt", "A's file\n")
+    L.observe(repo, "g.txt", A)
+    git(repo, "add", "g.txt")  # a plain commit now would carry B's staged line too
+    assert L.guard_staged(repo, A) == L.EXIT_REFUSED
+
+
+def test_a_staged_binary_stays_owned_after_its_author_restores_the_working_file(repo):
+    (repo / "img.bin").write_bytes(b"\0old")
+    git(repo, "add", "img.bin")
+    git(repo, "commit", "-qm", "bin")
+    (repo / "img.bin").write_bytes(b"\0new by B")
+    L.observe(repo, "img.bin", B)
+    L.touch_live(repo, B)
+    git(repo, "add", "img.bin")
+    (repo / "img.bin").write_bytes(b"\0old")  # working copy restored; the stage keeps B's
+    owners = {o for v in L.observe(repo, "img.bin", L.UNKNOWN).values() for o in v}
+    assert owners == {B}
     assert L.guard_staged(repo, A) == L.EXIT_REFUSED
 
 
 # ── 5: edit hooks that overlap in time ───────────────────────────────────────
 
 
-def test_overlapping_edit_hooks_record_both_changes_as_unknown(repo):
+def test_overlapping_edit_hooks_make_both_changes_contested_and_uncommittable(repo):
     full = str(repo / "f.txt")
 
     def payload(session: str, event: str) -> dict:
@@ -139,7 +155,10 @@ def test_overlapping_edit_hooks_record_both_changes_as_unknown(repo):
     L.hook(payload(A, "PostToolUse"))
     L.hook(payload(B, "PostToolUse"))
     owners = {o for v in L.observe(repo, "f.txt", L.UNKNOWN).values() for o in v}
-    assert owners == {L.UNKNOWN}, "neither session may be credited with the other's line"
+    assert owners <= {L.UNKNOWN, L._contested(A, B)}, "neither may be credited with the other's"
+    for me in (A, B):  # and neither may commit them without claiming them on purpose
+        assert lane(repo, me, "f.txt").returncode == EXIT_UNSPLITTABLE
+    assert lane(repo, A, "f.txt", extra=("--claim", "f.txt")).returncode == EXIT_OK
 
 
 def test_sequential_edit_hooks_are_credited_normally(repo):
@@ -254,13 +273,17 @@ def test_the_first_commit_leaves_no_staged_reversal(tmp_path):
 # ── 16: a damaged record ─────────────────────────────────────────────────────
 
 
-def test_a_corrupt_record_makes_lines_unknown_not_the_next_editors(repo, state):
+def test_a_corrupt_record_makes_lines_contested_and_blocks_until_claimed(repo, state):
     edit(repo, B, "line 15\n", "line 15 by B\n")
+    L.touch_live(repo, B)
     record = L._record_path(repo, "f.txt")
     record.write_text('{"lines": {"+abc"')  # a write cut short
     shell_edit(repo, "line 3\n", "line 3 by A\n")
     merged = L.observe(repo, "f.txt", A)
-    assert {o for v in merged.values() for o in v} == {L.UNKNOWN}
+    assert {o for v in merged.values() for o in v} == {L.CONTESTED}
+    head = git(repo, "rev-parse", "HEAD").stdout
+    assert lane(repo, A, "f.txt").returncode == EXIT_UNSPLITTABLE
+    assert git(repo, "rev-parse", "HEAD").stdout == head
 
 
 # ── 17, 18: diff content that looks like diff syntax, and line endings ───────
@@ -386,6 +409,7 @@ def test_a_ledger_fault_commits_nothing(repo, state):
     edit(repo, B, "line 15\n", "line 15 by B\n")
     L.touch_live(repo, B)
     moved = state.parent / "state-real"
+    L._ensure_root.cache_clear()
     state.rename(moved)
     state.symlink_to(moved)  # the state directory is now a symlink: refused as unsafe
     head = git(repo, "rev-parse", "HEAD").stdout
@@ -422,8 +446,9 @@ def test_a_symlink_is_keyed_by_its_target_name_never_read_through(repo, tmp_path
     outside.write_bytes(b"secret" * 1000)
     (repo / "link").symlink_to(outside)
     keys = L._worktree_keys(repo, "link")
-    import hashlib
-    assert list(keys) == ["~" + hashlib.sha1(("link:" + str(outside)).encode()).hexdigest()[:20]]
+    target_blob = subprocess.run(["git", "-C", str(repo), "hash-object", "--stdin"],
+                                 input=str(outside), text=True, capture_output=True).stdout.strip()
+    assert list(keys) == ["~" + target_blob[:20]], "keyed by the link text, never the target bytes"
 
 
 # ── no identity: never whole files over a live session's lines ───────────────

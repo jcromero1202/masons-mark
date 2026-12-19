@@ -31,6 +31,7 @@ Exit codes, distinct so a caller can tell why:
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -47,7 +48,6 @@ EXIT_STAGE_FAILED = 3
 EXIT_COMMIT_FAILED = 4
 EXIT_UNSPLITTABLE = 5
 EXIT_LEDGER_ERROR = 6
-EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 LOCK_WAIT_SECS = 120
 HEAD_MOVED_RETRIES = 2
 WHOLE_TREE = {"-A", "-a", "--all"}
@@ -220,26 +220,29 @@ def _copy_shared_staging(repo: Path, paths: list[str], genv: dict, skip: set[str
     can only be expressed through the index, so a named path keeps exactly that staged
     state. A split file (`skip`) is never overwritten: the ledger refused the split
     before getting here if hand staging would have been lost. An intent-to-add entry
-    (`git add -N`) records the EMPTY blob, which nobody chose; copying it would commit a
-    0-byte file, so it is skipped when the working file has content. Returns the paths
-    whose shared staging was copied. Raises CalledProcessError on a failed git step."""
+    (`git add -N`) is not staged content and is left out (`--ita-invisible-in-index`);
+    a file deliberately staged empty is copied like any other. Returns the paths whose
+    shared staging was copied. Raises CalledProcessError on a failed git step."""
     shared = L.shared_index_env(repo, genv)
     base = L.base_rev(repo)
-    names = _git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames", base, "--",
-                 *paths, env=shared)
+    names = _git(repo, "diff", "--cached", "--ita-invisible-in-index", "--name-only", "-z",
+                 "--no-renames", base, "--", *paths, env=shared)
     if names.returncode != 0:
         raise subprocess.CalledProcessError(names.returncode, names.args, names.stdout, names.stderr)
     copied = []
-    for f in L._nul(names.stdout):
-        if f in skip:
+    listed_names = L._nul(names.stdout)
+    intent = L.intent_to_add(repo, listed_names, shared)
+    for f in listed_names:
+        if f in skip or f in intent:
             continue
-        entry = _git(repo, "ls-files", "-s", "-z", "--", f, env=shared).stdout.split("\0")[0]
+        listed = _git(repo, "ls-files", "-s", "-z", "--", f, env=shared)
+        if listed.returncode != 0:
+            raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout,
+                                                listed.stderr)
+        entry = listed.stdout.split("\0")[0]
         if entry:
             meta = entry.split("\t", 1)[0].split()
             mode, sha = meta[0], meta[1]
-            full = repo / f
-            if sha == EMPTY_BLOB and full.is_file() and full.stat().st_size > 0:
-                continue
             done = _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{sha},{f}", env=genv)
         else:
             done = _git(repo, "rm", "-q", "--cached", "--ignore-unmatch", "--", f, env=genv)
@@ -253,9 +256,12 @@ def _live_owned(repo: Path, paths: list[str], genv: dict, env: dict) -> list[str
     """Named files in which some live session has uncommitted lines."""
     listed = _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
                   *paths, env=genv)
+    if listed.returncode != 0:
+        raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout,
+                                            listed.stderr)
     busy = []
     for rel in L._nul(listed.stdout):
-        if L.has_state(repo, rel) and L.evaluate(repo, rel, "", env=env).foreign:
+        if L.has_state(repo, rel) and L.evaluate(repo, rel, "", env=env).shared:
             busy.append(rel)
     return busy
 
@@ -278,6 +284,7 @@ def run(argv: list[str]) -> int:
     repo = Path(top.stdout.strip("\n"))
     try:
         paths = normalize_paths(start, repo, opts.paths)
+        opts.claims = normalize_paths(start, repo, opts.claims) if opts.claims else []
     except UsageError as exc:
         _say(str(exc))
         return EXIT_USAGE
@@ -326,6 +333,10 @@ def run(argv: list[str]) -> int:
 def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
                    priv_index: str) -> tuple[int, bool]:
     """One attempt. Returns (exit code, head_moved): head_moved asks the caller to retry."""
+    busy = L.operation_in_progress(repo)  # again: one may have started while we waited
+    if busy:
+        _say(f"{busy} started while this commit waited for the lock. Nothing was committed.")
+        return EXIT_USAGE, False
     env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     genv = {**env, "GIT_INDEX_FILE": priv_index}
     old_head = L.head_sha(repo, env=env)
@@ -394,21 +405,43 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     cenv = {**genv, "MASONS_MARK_EXPECT_HEAD": old_head or "unborn"}
     if me:
         cenv["MASONS_MARK_SESSION"] = me
+    cenv.pop("MASONS_MARK_CLAIM", None)
     if claims:
-        cenv["MASONS_MARK_CLAIM"] = ",".join(claims)
+        # JSON, so a path containing a comma or spaces reaches the hook unchanged.
+        cenv["MASONS_MARK_CLAIM_JSON"] = json.dumps(sorted(set(claims)))
     sys.stderr.flush()
     msg_args = ["-F", opts.message_file] if opts.message_file else ["-m", opts.message]
+    try:
+        L.begin_inflight(repo, old_head, staged)
+    except (OSError, RuntimeError) as exc:
+        _say(f"could not record the commit in progress ({exc}); nothing was committed.")
+        return EXIT_LEDGER_ERROR, False
+    keep_marker = False
+    try:
+        code, moved, keep_marker = _commit_and_resync(repo, opts, cenv, env, old_head, result,
+                                                      copied, split, msg_args)
+        return code, moved
+    finally:
+        if not keep_marker:
+            L.end_inflight(repo)
+
+
+def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_head: str,
+                       result: L.StageResult | None, copied: list[str], split: list[str],
+                       msg_args: list[str]) -> tuple[int, bool, bool]:
+    """Commit, then move the shared index. Returns (code, head_moved, resync_failed)."""
+    resync_failed = False
     done = subprocess.run(["git", "-C", str(repo), "commit", *msg_args], env=cenv)
     if done.returncode != 0:
         if L.head_sha(repo, env=env) != old_head:
-            return EXIT_COMMIT_FAILED, True
+            return EXIT_COMMIT_FAILED, True, False
         print(file=sys.stderr)
         _say(f"`git commit` exited {done.returncode}; see the output above.")
         print("  Nothing was committed and the shared index is untouched (staging was "
               "private).\n  Fix the cause and run this command again.", file=sys.stderr)
         if opts.message_file:
             print(f"  Message file preserved at: {opts.message_file}", file=sys.stderr)
-        return EXIT_COMMIT_FAILED, False
+        return EXIT_COMMIT_FAILED, False, False
 
     new_head = L.head_sha(repo, env=env)
     parent = _git(repo, "rev-parse", "-q", "--verify", f"{new_head}^").stdout.strip()
@@ -420,8 +453,12 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
              "  `git checkout HEAD~1 -- <file>` and commit it.")
 
     if L.resync_shared_index(repo, old_head, env=env) != 0:
-        _say("WARNING: committed, but the shared index could not be moved to the new HEAD.\n"
-             "  Run: git reset -q -- $(git diff-tree --no-commit-id --name-only -r HEAD)")
+        resync_failed = True  # keep the in-flight marker: the pre-commit guard reads it
+        _say("WARNING: committed, but the shared index could not be moved to the new HEAD, so\n"
+             "  it still holds the earlier version of the committed files. A plain `git commit`\n"
+             "  now would undo this commit; the pre-commit hook refuses that. To clear it, run\n"
+             "  `git status`, then `git reset -q -- <file>` for each committed file listed as\n"
+             "  staged that you did not stage yourself.")
 
     # Step 3: say plainly what may need a second look.
     for rel, n in (result.ambiguous.items() if result is not None else ()):
@@ -437,4 +474,4 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     short = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
     branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
     _say(f"committed {short} on {branch}.")
-    return EXIT_OK, False
+    return EXIT_OK, False, resync_failed

@@ -33,12 +33,15 @@ work by accident.
 - **Unattributed edits.** Changes made by shell commands, formatters, scripts or editors
   without a hook are recorded as unknown until someone claims them. A claim is trusted.
 - **Tampering with state.** Ownership records live in `<git common dir>/masons-mark/`
-  (mode 0700). Anyone who can write there can change them. A state directory that is a
-  symlink or belongs to another user is refused. A damaged record is treated as
-  unknown ownership, never as the next editor's.
+  (mode 0700), or in a `masons-mark/` directory inside `$MASONS_MARK_STATE_DIR`. Anyone
+  who can write there can change them. A state directory that is a symlink or belongs
+  to another user is refused. A damaged record makes its lines uncertain: nobody
+  commits them, in a file a live session shares, until someone claims them.
 - **Unidentified committers.** A plain `git commit` with no session identity passes the
-  guards, because it may be a person at a terminal. The commit command refuses such a
-  caller in a file a live session is editing.
+  staged-line guard, because it may be a person at a terminal. Amending published
+  history and undoing a commit that `masons-mark commit` just made are refused for
+  everyone. The commit command refuses an unidentified caller in a file a live session
+  is editing.
 - **Mistakes the split cannot see.** The split matches lines by text; see Known limits
   in the README.
 
@@ -47,7 +50,7 @@ work by accident.
 Line hashes (a truncated SHA-1 of each changed line, prefixed by `+` or `-`), path
 hashes, session ids, commit ids and timestamps. Symlinks are hashed by their target
 name and never read through. It never stores file content or paths
-in clear text. The state directory is inside `.git`, so it is never committed.
+in clear text. The default state directory is inside `.git`, so it is never committed.
 
 ## Reporting a problem
 

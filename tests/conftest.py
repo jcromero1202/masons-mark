@@ -49,12 +49,14 @@ def isolated(tmp_path, monkeypatch):
                  "GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE"):
         monkeypatch.delenv(name, raising=False)
     L.session_label.cache_clear()
+    L._ensure_root.cache_clear()
     return state
 
 
 @pytest.fixture()
 def state(isolated):
-    return isolated
+    """The state directory itself: `masons-mark/` inside MASONS_MARK_STATE_DIR."""
+    return isolated / "masons-mark"
 
 
 @pytest.fixture()

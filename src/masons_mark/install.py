@@ -43,10 +43,11 @@ def _runner(cmd: list[str]) -> str:
 
 
 def _pre_commit_body(call: str) -> str:
+    # `|| rc=$?` keeps a failing call from ending a hook that runs under `set -e`.
     return (
-        f"out=$({call} guard-amend --parent-pid \"$PPID\"); rc=$?\n"
+        f"rc=0; out=$({call} guard-amend --parent-pid \"$PPID\") || rc=$?\n"
         "if [ \"$rc\" -eq 1 ] && [ \"$out\" = refuse ]; then exit 1; fi\n"
-        f"out=$({call} guard-staged); rc=$?\n"
+        f"rc=0; out=$({call} guard-staged) || rc=$?\n"
         "if [ \"$rc\" -eq 1 ] && [ \"$out\" = refuse ]; then exit 1; fi\n"
     )
 
@@ -174,15 +175,22 @@ def install(repo: Path, *, force: bool = False, cmd: list[str] | None = None) ->
     return 0
 
 
-def uninstall(repo: Path) -> int:
+def uninstall(repo: Path, *, force: bool = False) -> int:
     """Remove the shims masons-mark wrote, putting back any hook they replaced. Hooks
-    masons-mark did not write are left alone. Ownership records are kept; the command
-    says where they are."""
+    masons-mark did not write are left alone, and a hooks directory outside this
+    repository (a shared core.hooksPath) needs --force. Ownership records are kept;
+    the command says where they are."""
     found = _hooks_dir(repo)
     if found is None:
         print("masons-mark uninstall: not inside a git repository", file=sys.stderr)
         return 2
-    _top, hooks_dir, common = found
+    top_path, hooks_dir, common = found
+    if not (_inside(hooks_dir, top_path) or _inside(hooks_dir, common)) and not force:
+        print(f"masons-mark uninstall: the hooks directory is {hooks_dir} (from core.hooksPath),\n"
+              "  which is outside this repository and may serve other repositories too.\n"
+              "  Nothing was removed. Re-run with --force to remove the hooks there anyway.",
+              file=sys.stderr)
+        return 1
     for name in HOOKS:
         target = hooks_dir / name
         backup = target.with_name(name + BACKUP_SUFFIX)
@@ -196,8 +204,9 @@ def uninstall(repo: Path) -> int:
         elif target.exists():
             print(f"masons-mark uninstall: left {target} alone (not written by masons-mark; "
                   "remove any masons-mark lines from it yourself)")
-    state = os.environ.get("MASONS_MARK_STATE_DIR") or str(common / "masons-mark")
-    print(f"masons-mark uninstall: ownership records are kept in {state}; delete that "
-          "directory to remove them. Remove the `masons-mark hook` entries from your agent "
+    override = os.environ.get("MASONS_MARK_STATE_DIR")
+    state = (Path(override) if override else common) / "masons-mark"
+    print(f"masons-mark uninstall: ownership records are kept in {state}; that directory "
+          "holds nothing else, so delete it to remove them. Remove the `masons-mark hook` entries from your agent "
           "settings (for Claude Code, .claude/settings.json) as well.")
     return 0
