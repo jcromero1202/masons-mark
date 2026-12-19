@@ -213,7 +213,17 @@ def test_a_quiet_sessions_lines_are_adopted_and_reported(repo, state, capsys):
     assert not v.shared and v.auto_adopted == {B: 2}
     idx, _env = private_index(state, repo)
     assert L.stage(repo, idx, A, ["f.txt"], []).code == 0
-    assert "adopting lines from a quiet session" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "adopting lines from a quiet session: 1 added and 1 removed line(s) from" in err
+
+
+@pytest.mark.parametrize(("total", "removed", "text"), [
+    (3, 0, "3 added line(s)"),
+    (1, 1, "1 removed line(s)"),
+    (2, 1, "1 added and 1 removed line(s)"),
+])
+def test_line_counts_name_additions_and_removals(total, removed, text):
+    assert L.count_lines(total, removed) == text
 
 
 def test_the_liveness_window_is_configurable(repo, state, monkeypatch):

@@ -809,6 +809,8 @@ class Verdict:
     contested_by: set[str] = field(default_factory=set)  # the live peers they may belong to
     contested_keys: set[str] = field(default_factory=set)  # keys with a blocking occurrence
     vanished: dict[str, int] = field(default_factory=dict)  # live peer -> lines lost with the file
+    removed: dict[str, int] = field(default_factory=dict)  # owner -> how many of its lines are removals
+    unknown_removed: int = 0              # how many unattributed lines are removals
 
     @property
     def shared(self) -> bool:
@@ -840,7 +842,9 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     allowed: Counter = Counter()
     foreign: Counter = Counter()
     auto: Counter = Counter()
+    removed: Counter = Counter()
     unknown = 0
+    unknown_removed = 0
     ambiguous = 0
     contested = 0
     contested_keys: set[str] = set()
@@ -866,6 +870,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
                     allowed[key] += 1
                 else:
                     unknown += 1
+                    unknown_removed += key.startswith("-")
             elif owner.startswith(CONTESTED):
                 if claimed or not contested_owners.get(owner):
                     allowed[key] += 1
@@ -877,17 +882,33 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
                     contested_keys.add(key)
             elif owner in live_foreign:
                 foreign[owner] += 1
+                removed[owner] += key.startswith("-")
             else:  # a session that has gone quiet: adopted, and said so
                 allowed[key] += 1
                 auto[owner] += 1
+                removed[owner] += key.startswith("-")
         if mine_here and any(o in live_foreign for o in owners):
             ambiguous += mine_here
     return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
-                   contested_by, contested_keys, dict(lost))
+                   contested_by, contested_keys, dict(lost), dict(removed), unknown_removed)
+
+
+def count_lines(total: int, removed: int) -> str:
+    """'3 added line(s)', '1 removed line(s)' or '1 added and 1 removed line(s)'.
+
+    A replaced line is one removal plus one addition, so naming both keeps a
+    one-line edit from reading as two unexplained lines."""
+    added = total - removed
+    if not removed:
+        return f"{added} added line(s)"
+    if not added:
+        return f"{removed} removed line(s)"
+    return f"{added} added and {removed} removed line(s)"
 
 
 def _describe_foreign(repo: Path, v: Verdict) -> str:
-    parts = [f"{n} line(s) from {session_label(s)} ({_age(repo, s)})" for s, n in v.foreign.items()]
+    parts = [f"{count_lines(n, v.removed.get(s, 0))} from {session_label(s)} ({_age(repo, s)})"
+             for s, n in v.foreign.items()]
     if v.contested:
         who = ", ".join(sorted(session_label(s) if not s.startswith("(") else s
                                for s in v.contested_by))
@@ -995,7 +1016,8 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
         v = evaluate(repo, rel, me, claims=claims, env=env)
         if v.auto_adopted:
             notes.append(f"{rel}: adopting lines from a quiet session: " + ", ".join(
-                f"{n} from {session_label(s)} ({_age(repo, s)})" for s, n in v.auto_adopted.items()))
+                f"{count_lines(n, v.removed.get(s, 0))} from {session_label(s)} ({_age(repo, s)})"
+                for s, n in v.auto_adopted.items()))
         if not v.shared:
             continue
         who = _describe_foreign(repo, v)
@@ -1014,7 +1036,7 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
                             f"so they may not be yours. If they are, re-run with --claim {rel}.")
             continue
         if v.unknown:
-            refusals.append(f"  {rel}: shared with {who}; {v.unknown} line(s) have no recorded "
+            refusals.append(f"  {rel}: shared with {who}; {count_lines(v.unknown, v.unknown_removed)} have no recorded "
                             "author (a shell edit, another process, or two edits at the same "
                             f"moment). If they are yours, run `masons-mark claim {rel}` or "
                             f"re-run with --claim {rel}.")
