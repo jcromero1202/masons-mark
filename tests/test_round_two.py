@@ -7,6 +7,7 @@ CONTESTED, and a contested line is never free to commit.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -187,27 +188,35 @@ def test_splitting_a_previously_empty_file_invents_no_line(repo):
     assert committed(repo, "e.txt") == "A\n"
 
 
-# ── N8: a rename keeps the moved lines' owner ────────────────────────────────
+# ── N8: moving a file another live session is editing ────────────────────────
 
 
-def test_renaming_a_file_does_not_hand_another_sessions_lines_to_the_mover(repo):
+def test_moving_another_sessions_file_cannot_be_committed_while_it_is_live(repo):
     edit(repo, B, "line 15\n", "line 15 by B\n")
     L.touch_live(repo, B)
     git(repo, "mv", "f.txt", "g.txt")
     L.scan_after_shell(repo, L.UNKNOWN)  # what the edit hook does after a shell call
-    owners = L.observe(repo, "g.txt", L.UNKNOWN)
-    assert owners[L.line_key("+", "line 15 by B")] == [B]
     head = git(repo, "rev-parse", "HEAD").stdout
     out = lane(repo, A, "f.txt", "g.txt")
-    assert out.returncode == EXIT_UNSPLITTABLE, out.stderr
+    assert out.returncode == EXIT_UNSPLITTABLE and "left with the file" in out.stderr, out.stderr
     assert git(repo, "rev-parse", "HEAD").stdout == head
+    assert L.guard_staged(repo, A) == L.EXIT_REFUSED, "a plain commit of the move is refused too"
 
 
-def test_a_rename_by_the_commit_command_alone_is_also_caught(repo):
+def test_a_move_seen_only_by_the_commit_command_is_also_refused(repo):
     edit(repo, B, "line 15\n", "line 15 by B\n")
     L.touch_live(repo, B)
     git(repo, "mv", "f.txt", "g.txt")  # no shell scan ran: the commit lane must see it
     assert lane(repo, A, "f.txt", "g.txt").returncode == EXIT_UNSPLITTABLE
+
+
+def test_moving_the_file_back_restores_its_owners(repo):
+    edit(repo, B, "line 15\n", "line 15 by B\n")
+    git(repo, "mv", "f.txt", "g.txt")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    git(repo, "mv", "g.txt", "f.txt")
+    owners = L.observe(repo, "f.txt", L.UNKNOWN)
+    assert owners[L.line_key("+", "line 15 by B")] == [B]
 
 
 def test_renaming_my_own_file_still_commits(repo):
@@ -342,3 +351,158 @@ def test_the_hook_says_once_when_the_shell_exports_another_identity(repo):
     L.hook(payload(repo, "child-session", "PreToolUse"), env=env)
     again = L.hook(payload(repo, "child-session", "PostToolUse"), env=env) or ""
     assert "MASONS_MARK_SESSION" not in again
+
+
+# ══ Round three (December 2026) ═════════════════════════════════════════════
+
+
+def _land_without_resync(repo: Path, rel: str = "f.txt") -> str:
+    """Commit `rel` as the commit command does, but stop before the shared index moves."""
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    L.begin_inflight(repo, old, [rel])
+    blob = git(repo, "hash-object", "-w", rel).stdout.strip()
+    env = {**os.environ, "GIT_INDEX_FILE": str(repo / ".git" / "private-index")}
+    git(repo, "read-tree", "HEAD", env=env)
+    git(repo, "update-index", "--cacheinfo", f"100644,{blob},{rel}", env=env)
+    tree = git(repo, "write-tree", env=env).stdout.strip()
+    git(repo, "update-ref", "HEAD", git(repo, "commit-tree", tree, "-p", old, "-m", "A").stdout.strip())
+    return old
+
+
+def test_an_unfinished_update_is_repaired_before_the_next_commit_not_overwritten(repo, state):
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    _land_without_resync(repo)
+    write(repo, "g.txt", "B's file\n")
+    out = lane(repo, B, "g.txt")  # the next commit finishes A's update first
+    assert out.returncode == EXIT_OK, out.stderr
+    assert not (state / "inflight.json").exists()
+    assert git(repo, "diff", "--cached", "--quiet").returncode == 0, "no staged undo is left"
+    assert "line 3 by A" in committed(repo)
+
+
+def test_a_second_marker_is_refused_while_one_is_unresolved(repo):
+    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"])
+    with pytest.raises(RuntimeError):
+        L.begin_inflight(repo, "x", ["g.txt"])
+
+
+def test_repair_finishes_an_interrupted_update(repo, state):
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    _land_without_resync(repo)
+    data = json.loads((state / "inflight.json").read_text())
+    data["pid"] = 999999999  # that commit command has died
+    (state / "inflight.json").write_text(json.dumps(data))
+    out = subprocess.run([sys.executable, "-m", "masons_mark", "repair"], cwd=repo,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert git(repo, "diff", "--cached", "--quiet").returncode == 0
+    assert not (state / "inflight.json").exists()
+
+
+def test_an_incomplete_index_write_never_replaces_the_index(repo, monkeypatch):
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    write(repo, "f.txt", "changed\n")
+    git(repo, "commit", "-qam", "next")
+    git(repo, "read-tree", old)
+    before = (repo / ".git" / "index").read_bytes()
+    monkeypatch.setattr(L.os.path, "getsize", lambda _p: 1)  # as if the write fell short
+    assert L.resync_shared_index(repo, old) == 1
+    assert (repo / ".git" / "index").read_bytes() == before
+    assert not (repo / ".git" / "index.lock").exists()
+
+
+def test_a_failure_after_the_commit_keeps_the_marker_and_says_the_commit_exists(repo, state,
+                                                                                monkeypatch):
+    from masons_mark import commit as C
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+
+    def boom(*_a, **_k):
+        raise subprocess.TimeoutExpired("git", 30)
+
+    monkeypatch.setattr(L, "resync_shared_index", boom)
+    code = C.run(["-m", "x", "--repo", str(repo), "--", "f.txt"])
+    assert code == EXIT_OK
+    assert "line 3 by A" in committed(repo)
+    assert (state / "inflight.json").exists(), "kept, so the undo stays guarded"
+
+
+def test_moving_a_file_with_contested_lines_keeps_them_contested(repo):
+    L.hook(payload(repo, A, "PreToolUse"))
+    L.hook(payload(repo, B, "PreToolUse"))
+    shell_edit(repo, "line 3\n", "line 3 by A\n")
+    L.hook(payload(repo, A, "PostToolUse"))
+    L.hook(payload(repo, B, "PostToolUse"))
+    git(repo, "mv", "f.txt", "g.txt")
+    L.scan_after_shell(repo, L.UNKNOWN)
+    assert lane(repo, A, "f.txt", "g.txt").returncode == EXIT_UNSPLITTABLE
+
+
+def test_an_unidentified_commit_of_a_move_is_refused_too(repo):
+    edit(repo, B, "line 15\n", "line 15 by B\n")
+    L.touch_live(repo, B)
+    git(repo, "mv", "f.txt", "g.txt")
+    out = lane(repo, "", "f.txt", "g.txt")
+    assert out.returncode == EXIT_UNSPLITTABLE and "no session identity" in out.stderr
+
+
+@pytest.mark.parametrize("bad", ["!bob", "a,b", "?", " ", "x y"])
+def test_session_ids_that_look_like_ledger_markers_are_no_identity(bad):
+    assert L.current_session({"MASONS_MARK_SESSION": bad}) == ""
+
+
+def test_a_staged_occurrence_is_refused_when_the_same_text_is_also_contested(repo):
+    edit(repo, A, "line 3\n", "line 3\n}\n")
+    L.hook(payload(repo, A, "PreToolUse"))
+    L.hook(payload(repo, B, "PreToolUse"))
+    shell_edit(repo, "line 15\n", "line 15\n}\n")
+    L.hook(payload(repo, A, "PostToolUse"))
+    L.hook(payload(repo, B, "PostToolUse"))
+    # Stage only the second, contested `}` (as `git add -p` could): one staged copy,
+    # and A does own one `}`, so a count alone would let it through.
+    staged = committed(repo).replace("line 15\n", "line 15\n}\n")
+    blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                          input=staged, text=True, capture_output=True).stdout.strip()
+    git(repo, "update-index", "--cacheinfo", f"100644,{blob},f.txt")
+    assert L.guard_staged(repo, A) == L.EXIT_REFUSED
+
+
+@pytest.mark.parametrize("damage", ["", "  \n", "{}", '{"lines": []}'])
+def test_an_empty_or_shapeless_record_is_damaged_not_empty(repo, damage):
+    edit(repo, B, "line 15\n", "line 15 by B\n")
+    L._record_path(repo, "f.txt").write_text(damage)
+    owners = {o for v in L.observe(repo, "f.txt", L.UNKNOWN).values() for o in v}
+    assert owners == {L.CONTESTED}
+
+
+def test_a_line_seen_only_staged_during_another_edit_is_contested(repo):
+    L.hook(payload(repo, B, "PreToolUse"))
+    shell_edit(repo, "line 15\n", "line 15 by B\n")
+    git(repo, "add", "f.txt")
+    write(repo, "f.txt", committed(repo))  # only the stage holds B's line now
+    owners = L.observe(repo, "f.txt", L.UNKNOWN)
+    assert owners[L.line_key("+", "line 15 by B")] == [L._contested(B)]
+
+
+def test_an_unrelated_directory_named_masons_mark_is_never_taken_over(repo, tmp_path,
+                                                                     monkeypatch):
+    base = tmp_path / "work"
+    (base / "masons-mark").mkdir(parents=True)
+    (base / "masons-mark" / "thesis.tex").write_text("mine\n")
+    monkeypatch.setenv("MASONS_MARK_STATE_DIR", str(base))
+    L._ensure_root.cache_clear()
+    with pytest.raises(RuntimeError, match="did not write"):
+        L.state_dir(repo)
+
+
+def test_a_failed_head_read_raises_instead_of_reading_as_unborn(repo, monkeypatch):
+    real = L._git
+
+    def broken(repo_, *args, **kw):
+        if args[:2] in (("rev-parse", "--verify"), ("symbolic-ref", "-q")):
+            return subprocess.CompletedProcess(args, 128, "", "fatal: injected")
+        return real(repo_, *args, **kw)
+
+    monkeypatch.setattr(L, "_git", broken)
+    with pytest.raises(L.GitError):
+        L.head_sha(repo)

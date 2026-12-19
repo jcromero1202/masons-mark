@@ -20,6 +20,7 @@ commands:
   commit -m <msg> -- <paths>   commit only your own lines of the named paths
   status                       list other sessions and the files they have open lines in
   claim <path>...              take ownership of unattributed lines (your own shell edits)
+  repair                       finish a commit whose shared-index update was interrupted
   install [--force]            write the git hook shims; print the Claude Code settings
   uninstall [--force]          remove the git hook shims (restoring any hook they replaced)
   hook                         agent hook entry: reads a Claude Code hook payload on stdin
@@ -99,6 +100,23 @@ def _run(cmd: str, args: list[str]) -> int:
     if cmd == "settle-rewrite":
         if not L.is_off():
             L.settle_rewrite(repo, me, args[0] if args else "", sys.stdin.read())
+        return 0
+    if cmd == "repair":
+        from .commit import LOCK_WAIT_SECS, _lock
+        lock = _lock(repo)
+        if lock is None:
+            print(f"masons-mark repair: a commit held the lock for {LOCK_WAIT_SECS} s; retry.",
+                  file=sys.stderr)
+            return 1
+        try:
+            rc = L.repair_inflight(repo)
+        finally:
+            lock.close()
+        if rc != 0:
+            print("masons-mark repair: the shared index could not be updated yet (see above).",
+                  file=sys.stderr)
+            return 1
+        print("masons-mark repair: nothing is left unfinished.")
         return 0
     if cmd == "status":
         print(L.status(repo, me))

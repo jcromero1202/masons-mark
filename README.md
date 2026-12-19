@@ -49,8 +49,9 @@ duplicate, or you simply want to watch one tree. Mason's Mark is for that case.
    wrote. The same goes for a binary file, a missing final newline, or a file someone
    staged by hand. A line whose author cannot be known while another live session may
    have written it (two edits at the same moment, an edit still in progress, a damaged
-   record) is marked uncertain, and an uncertain line is never committed until someone
-   claims it.
+   record) is marked uncertain. An uncertain line is not committed until someone claims
+   it, or until every session that may have written it has gone quiet (then it is
+   adopted with a printed note, like any quiet session's line).
 5. **Guarding.** A git `pre-commit` hook refuses a plain commit whose staged lines
    belong to another live session, and refuses `--amend` when HEAD is not your own
    unpushed commit.
@@ -126,6 +127,7 @@ masons-mark status                          # who else is working here, and in w
 masons-mark commit -m "Fix the parser" -- src/parser.py tests/test_parser.py
 masons-mark commit -F msg.txt -- src/       # a directory covers the files under it
 masons-mark claim src/parser.py             # "the unattributed lines here are mine"
+masons-mark repair                          # finish a commit that was interrupted
 ```
 
 The commit command refuses `-A`, `-a`, `.`, pathspec magic such as `:/` or
@@ -137,7 +139,8 @@ Exit codes: `0` committed, `2` usage error or a merge/rebase in progress, `3` no
 stage or a git step failed, `4` the commit failed or a hook refused it (its output is
 shown verbatim), `5` a shared file cannot be split safely (the message says why and
 what to do), `6` ownership could not be established. Nothing is committed on any
-non-zero exit.
+non-zero exit. A commit that was made but whose index update did not finish still
+exits `0`, with a warning that names `masons-mark repair`.
 
 `masons-mark status` prints one line per other session, for people to read:
 
@@ -198,10 +201,13 @@ where it can.
   unknown or uncertain line in the file, including one another session wrote.
 - **New, binary, deleted and symlinked files cannot be split.** If one is shared with a live
   session, the commit stops and says so.
-- **A moved file keeps its owners; a copied one does not.** Lines that disappear with a
-  deleted or renamed file are matched to where they reappear, for as long as the
-  session that wrote them is live. A copy (`cp`) leaves the original in place, so the
-  copied lines count as written by whoever made the copy.
+- **Moving a file another session is editing.** Ownership belongs to a path. When a file
+  is deleted, moved or renamed, its record keeps the uncommitted lines other live
+  sessions had in it, so committing the deletion (and so the move) is refused until
+  they have committed or gone quiet; moving the file back restores them. The lines at
+  the new path are not tracked as theirs: committing only the new path, or a copy made
+  with `cp`, carries them as the committer's. Check `masons-mark status` before moving
+  a file someone else is working in.
 - **`--no-verify` skips both guards.** This is a coordination aid between cooperating
   agents. It does not stop anyone who wants to get around it. See [SECURITY.md](SECURITY.md).
 - **A session id identifies a session, not a subagent.** Subagents that share their
@@ -217,9 +223,13 @@ where it can.
   HEAD while holding git's own `index.lock`, so a `git add` at that instant fails with
   "index.lock exists" and has to be repeated; it is never silently lost. Until the index
   has moved, the pre-commit hook refuses a plain commit that would undo the commit just
-  made. Without the pre-commit hook none of that is checked: a plain commit by someone
-  else in the moment before yours is not refused, and the command then warns that your
-  commit may revert it and says how to check.
+  made. If the update is interrupted, `masons-mark repair` (or the next `masons-mark
+  commit`) finishes it. If the command is killed while it holds `index.lock`, the lock
+  stays behind exactly as it would after a crashed git command: git then refuses to
+  stage, and the remedy is git's own (check no git command is running, then delete
+  `.git/index.lock`). Without the pre-commit hook none of this is checked: a plain
+  commit by someone else in the moment before yours is not refused, and the command
+  then warns that your commit may revert it and says how to check.
 - **No identity, no split.** A command run without a session identity owns nothing. Its
   plain commits pass the staged-line guard (it might be you at a terminal), but
   `masons-mark commit` refuses a file in which a live session has uncommitted lines.
@@ -232,6 +242,11 @@ where it can.
   another agent's shell, which inherits the outer id), the hook says so once and names
   the `MASONS_MARK_SESSION` value to set. Until then the commit command does not count
   those edits as yours and refuses rather than mis-commit.
+- **Session ids are letters, digits and `._:@+-`.** Any other value (one containing a
+  comma or a space, or starting with `!` or `?`, which the records use themselves)
+  counts as no identity.
+- **Binary files are keyed by their raw bytes.** A binary file under a git clean filter
+  (LFS, for example) can lose its staged owner after its working copy is restored.
 - **POSIX only.** It uses `fcntl` file locks; Windows is not supported.
 - **Commits made before installation have no recorded owner,** so amending one from an
   identified session is refused. Make a follow-up commit, or set

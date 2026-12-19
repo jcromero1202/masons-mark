@@ -339,6 +339,11 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
         return EXIT_USAGE, False
     env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     genv = {**env, "GIT_INDEX_FILE": priv_index}
+    if L.repair_inflight(repo) != 0:
+        _say("an earlier commit's shared-index update is still unfinished and could not be\n"
+             "  completed (see the message above). Nothing was committed. Retry, or run\n"
+             "  `masons-mark repair` to see why.")
+        return EXIT_LEDGER_ERROR, False
     old_head = L.head_sha(repo, env=env)
     seeded = _git(repo, "read-tree", *([old_head] if old_head else ["--empty"]), env=genv)
     if seeded.returncode != 0:
@@ -412,36 +417,47 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     sys.stderr.flush()
     msg_args = ["-F", opts.message_file] if opts.message_file else ["-m", opts.message]
     try:
-        L.begin_inflight(repo, old_head, staged)
+        token = L.begin_inflight(repo, old_head, staged)
     except (OSError, RuntimeError) as exc:
         _say(f"could not record the commit in progress ({exc}); nothing was committed.")
         return EXIT_LEDGER_ERROR, False
-    keep_marker = False
+    finished = False
     try:
-        code, moved, keep_marker = _commit_and_resync(repo, opts, cenv, env, old_head, result,
-                                                      copied, split, msg_args)
+        code, moved, finished = _commit_and_resync(repo, opts, cenv, env, old_head, result,
+                                                   copied, split, msg_args)
         return code, moved
+    except Exception as exc:  # noqa: BLE001 - the commit may exist; say so, keep the marker
+        landed = L.head_sha(repo, env=env) != old_head
+        _say(f"{type(exc).__name__}: {exc}.\n  " + (
+            "The commit WAS made, but the shared index was not updated. `masons-mark repair`\n"
+            "  (or the next `masons-mark commit`) finishes it; until then the pre-commit hook\n"
+            "  refuses a plain commit that would undo it." if landed else
+            "Nothing was committed."))
+        if not landed:
+            finished = True
+        return (EXIT_OK if landed else EXIT_LEDGER_ERROR), False
     finally:
-        if not keep_marker:
-            L.end_inflight(repo)
+        if finished or L.head_sha(repo, env=env) == old_head:
+            L.end_inflight(repo, token)
 
 
 def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_head: str,
                        result: L.StageResult | None, copied: list[str], split: list[str],
                        msg_args: list[str]) -> tuple[int, bool, bool]:
-    """Commit, then move the shared index. Returns (code, head_moved, resync_failed)."""
+    """Commit, then move the shared index. Returns (code, head_moved, finished): finished
+    is False only when a commit was made and the shared index could not be moved."""
     resync_failed = False
     done = subprocess.run(["git", "-C", str(repo), "commit", *msg_args], env=cenv)
     if done.returncode != 0:
         if L.head_sha(repo, env=env) != old_head:
-            return EXIT_COMMIT_FAILED, True, False
+            return EXIT_COMMIT_FAILED, True, True
         print(file=sys.stderr)
         _say(f"`git commit` exited {done.returncode}; see the output above.")
         print("  Nothing was committed and the shared index is untouched (staging was "
               "private).\n  Fix the cause and run this command again.", file=sys.stderr)
         if opts.message_file:
             print(f"  Message file preserved at: {opts.message_file}", file=sys.stderr)
-        return EXIT_COMMIT_FAILED, False, False
+        return EXIT_COMMIT_FAILED, False, True
 
     new_head = L.head_sha(repo, env=env)
     parent = _git(repo, "rev-parse", "-q", "--verify", f"{new_head}^").stdout.strip()
@@ -456,9 +472,9 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
         resync_failed = True  # keep the in-flight marker: the pre-commit guard reads it
         _say("WARNING: committed, but the shared index could not be moved to the new HEAD, so\n"
              "  it still holds the earlier version of the committed files. A plain `git commit`\n"
-             "  now would undo this commit; the pre-commit hook refuses that. To clear it, run\n"
-             "  `git status`, then `git reset -q -- <file>` for each committed file listed as\n"
-             "  staged that you did not stage yourself.")
+             "  now would undo this commit; the pre-commit hook refuses that. Run\n"
+             "  `masons-mark repair` to finish the update (the next `masons-mark commit` does\n"
+             "  it too).")
 
     # Step 3: say plainly what may need a second look.
     for rel, n in (result.ambiguous.items() if result is not None else ()):
@@ -474,4 +490,4 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
     short = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
     branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
     _say(f"committed {short} on {branch}.")
-    return EXIT_OK, False, resync_failed
+    return EXIT_OK, False, not resync_failed

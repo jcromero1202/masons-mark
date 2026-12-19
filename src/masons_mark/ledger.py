@@ -52,6 +52,8 @@ UNKNOWN = "?"
 CONTESTED = "!"   # prefix: "!a,b" = written while sessions a and b had edits open; "!" alone = damaged record
 DEFAULT_LIVE_TTL_SECS = 6 * 3600
 PENDING_TTL_SECS = 120          # an edit hook pair (before/after) is open at most this long
+STATE_TAG = ".masons-mark-state"
+STATE_ENTRIES = {STATE_TAG, "files", "live", "commits", "warned", "inflight.json"}
 EXIT_REFUSED = 1  # the ONLY code a caller treats as a block; anything else is fail-open
 DIRTY_SCAN_CAP = 300
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -82,16 +84,21 @@ def current_session(env: Mapping[str, str] | None = None, payload_id: str = "") 
     MASONS_MARK_SESSION wins, then the id an agent put in its hook payload, then the
     agent's own exported variable."""
     env = os.environ if env is None else env
-    explicit = (env.get("MASONS_MARK_SESSION") or "").strip()
-    if explicit:
-        return explicit
-    if payload_id.strip():
-        return payload_id.strip()
-    for name in IDENTITY_VARS[1:]:
-        value = (env.get(name) or "").strip()
+    for value in ((env.get("MASONS_MARK_SESSION") or "").strip(), payload_id.strip(),
+                  *((env.get(name) or "").strip() for name in IDENTITY_VARS[1:])):
         if value:
-            return value
+            return value if valid_session(value) else ""
     return ""
+
+
+SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}")
+
+
+def valid_session(value: str) -> bool:
+    """Session ids are letters, digits and `._:@+-`, starting with a letter or digit.
+    The ledger's own markers (`?` unknown, `!` contested, `,` between names) can never
+    be mistaken for one. An invalid id counts as no identity: it owns nothing."""
+    return bool(SESSION_RE.fullmatch(value))
 
 
 def is_off(env: Mapping[str, str] | None = None) -> bool:
@@ -215,7 +222,17 @@ def shared_index_env(repo: Path, env: Mapping[str, str] | None = None) -> dict[s
 
 
 def head_sha(repo: Path, env: Mapping[str, str] | None = None) -> str:
-    return _git(repo, "rev-parse", "--verify", "-q", "HEAD", env=env).stdout.strip()
+    """HEAD's commit id, or "" on a branch with no commits yet. Any other failure to
+    read HEAD raises GitError: it must never read as "nothing committed"."""
+    out = _git(repo, "rev-parse", "--verify", "-q", "HEAD", env=env)
+    if out.returncode == 0 and out.stdout.strip():
+        return out.stdout.strip()
+    ref = _git(repo, "symbolic-ref", "-q", "HEAD", env=env)
+    if ref.returncode == 0 and ref.stdout.strip():
+        found = _git(repo, "for-each-ref", "--format=%(refname)", ref.stdout.strip(), env=env)
+        if found.returncode == 0 and not found.stdout.strip():
+            return ""  # HEAD names a branch that has no commits yet
+    raise GitError(f"could not read HEAD (exit {out.returncode})")
 
 
 def base_rev(repo: Path) -> str:
@@ -276,6 +293,16 @@ def _ensure_root(root: str) -> None:
         raise RuntimeError(f"state directory {root} is not a directory")
     if path.stat().st_uid != os.getuid():
         raise RuntimeError(f"state directory {root} belongs to another user")
+    tag = path / STATE_TAG
+    if not tag.exists():
+        # Only a directory this tool made (empty, or holding nothing but its own entries)
+        # is used; anything else is someone's, and is never changed or offered for deletion.
+        foreign = [e.name for e in path.iterdir() if e.name not in STATE_ENTRIES
+                   and not e.name.endswith((".tmp", ".lock"))]
+        if foreign:
+            raise RuntimeError(f"{root} exists and holds files masons-mark did not write "
+                               f"({foreign[0]}); set MASONS_MARK_STATE_DIR elsewhere")
+        tag.write_text("masons-mark state directory; safe to delete\n", encoding="utf-8")
     os.chmod(path, 0o700)
     for sub in ("files", "live", "commits", "warned"):
         child = path / sub
@@ -551,13 +578,17 @@ class _FileState:
         self._fh = open(self.lock_path, "a", encoding="utf-8")
         fcntl.flock(self._fh, fcntl.LOCK_EX)
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw: str | None = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            raw = None  # no record yet: nobody owns anything
+        except (OSError, UnicodeDecodeError):
             raw = ""
-        if raw.strip():
+        if raw is not None:
+            # Every record this code writes has a "lines" map; anything else (an empty
+            # file, whitespace, `{}`, a cut-short write) is damaged, never "no owners".
             try:
-                data = json.loads(raw)
-                if isinstance(data, dict) and isinstance(data.get("lines", {}), dict):
+                data = json.loads(raw) if raw.strip() else None
+                if isinstance(data, dict) and isinstance(data.get("lines"), dict):
                     self.data = data
                 else:
                     self.corrupt = True
@@ -606,54 +637,6 @@ def _is_session(owner: str) -> bool:
     return bool(owner) and owner != UNKNOWN and not owner.startswith(CONTESTED)
 
 
-# Lines that vanished with a deleted file, kept briefly so that a rename or move hands
-# them to the session that wrote them instead of to whoever moved the file.
-def _orphans_path(repo: Path) -> Path:
-    return state_root(repo) / "orphans.json"
-
-
-class _Orphans:
-    def __init__(self, repo: Path) -> None:
-        self.repo = repo
-        self.path = _orphans_path(repo)
-        self._fh = None
-        self.data: dict[str, list[list]] = {}
-
-    def __enter__(self) -> _Orphans:
-        state_dir(self.repo)
-        self._fh = open(self.path.with_name("orphans.lock"), "a", encoding="utf-8")
-        fcntl.flock(self._fh, fcntl.LOCK_EX)
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            self.data = data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            self.data = {}
-        return self
-
-    def save(self) -> None:
-        now = time.time()
-        ttl = live_ttl()
-        kept = {k: [e for e in v if isinstance(e, list) and len(e) == 2 and now - e[1] <= ttl]
-                for k, v in self.data.items()}
-        kept = {k: v for k, v in kept.items() if v}
-        tmp = self.path.with_name(f"orphans.{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(kept, fh, separators=(",", ":"))
-        os.replace(tmp, self.path)
-
-    def __exit__(self, *exc: object) -> None:
-        if self._fh is not None:
-            fcntl.flock(self._fh, fcntl.LOCK_UN)
-            self._fh.close()
-
-
-def has_orphans(repo: Path) -> bool:
-    try:
-        return _orphans_path(repo).stat().st_size > 2
-    except OSError:
-        return False
-
-
 def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str = ""
             ) -> dict[str, list[str]]:
     """Reconcile the recorded owners with the file's current diff; new lines go to `owner`.
@@ -666,11 +649,16 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
     session's, so it is recorded as contested (``!<sessions>``), never as unknown: an
     unknown line is free to commit, a contested one is not. When that session's own
     post-hook runs and nobody else's edit overlapped, the contested lines that name only
-    it become its own. A record that cannot be read makes every line contested."""
+    it become its own. A record that cannot be read makes every line contested.
+
+    When the file disappears (deleted, moved or renamed), the added lines other sessions
+    owned are kept as `vanished`, so committing the deletion is refused while they are
+    live; if the file comes back, they are matched again."""
     with _FileState(repo, rel) as state:
         worktree = _worktree_keys(repo, rel)
         staged = _staged_keys(repo, rel)
         lines: dict[str, list[str]] = {} if state.corrupt else (state.data.get("lines") or {})
+        vanished: dict[str, list[str]] = {} if state.corrupt else (state.data.get("vanished") or {})
         now = time.time()
         pending = {s: t for s, t in (state.data.get("pending") or {}).items()
                    if isinstance(t, (int, float)) and now - t < PENDING_TTL_SECS}
@@ -679,74 +667,45 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         if state.corrupt:
             fill = staged_fill = CONTESTED
         elif others_pending:
-            fill = _contested(owner, *others_pending)
+            fill = staged_fill = _contested(owner, *others_pending)
         if phase == "post" and session:
             pending.pop(session, None)
             if not others_pending:
                 solo = _contested(session)
                 lines = {k: [session if o == solo else o for o in v] for k, v in lines.items()}
+                vanished = {k: [session if o == solo else o for o in v] for k, v in vanished.items()}
         missing = _kind(repo / rel) == "missing"
+        if not missing and vanished:  # the file is back: its lines' owners come back too
+            for key, owners in vanished.items():
+                lines[key] = list(lines.get(key, [])) + owners
+            vanished = {}
         merged: dict[str, list[str]] = {}
-        dropped: dict[str, list[str]] = {}
-        moved_in: dict[str, list[str]] = {}
-        fresh_plus = {k: max(0, worktree[k] - len(lines.get(k, []))) for k in worktree
-                      if k.startswith("+")}
-        if any(fresh_plus.values()) and not state.corrupt and has_orphans(repo):
-            moved_in = _take_orphans(repo, fresh_plus, owner)
         for key in set(worktree) | set(staged):
             count = max(worktree[key], staged[key])
             owners = list(lines.get(key, []))[:count]
             fresh = max(0, worktree[key] - len(owners))   # new in the working file: the editor's
-            for came in moved_in.get(key, [])[:fresh]:
-                owners.append(came if fill == owner and owner == UNKNOWN
-                              else _contested(fill, came))
-            fresh = max(0, worktree[key] - len(owners))
             owners.extend([fill] * fresh)
             owners.extend([staged_fill] * (count - len(owners)))  # seen only staged
             merged[key] = owners
-        if missing:
+        if missing and not _in_head(repo, rel, base_rev(repo)):
+            vanished = {}  # gone and not committed anywhere: nothing left to protect
+        elif missing:
             for key, old in lines.items():
-                if key.startswith("+"):
-                    gone = old[len(merged.get(key, [])):]
-                    keep = [o for o in gone if _is_session(o) and o != owner]
-                    if keep:
-                        dropped[key] = keep
+                gone = [o for o in old[len(merged.get(key, [])):]
+                        if key.startswith("+") and o != owner and o != UNKNOWN]
+                if gone:
+                    vanished[key] = list(vanished.get(key, [])) + gone
         if phase == "pre" and session:
             pending[session] = now
         state.data["lines"] = merged
+        state.data["vanished"] = vanished
         state.data["pending"] = pending
         state.data["stat"] = _stat_sig(repo / rel)
         state.data["updated"] = now
         state.save()
-    if dropped:
-        with _Orphans(repo) as orphans:
-            for key, owners_gone in dropped.items():
-                orphans.data.setdefault(key, []).extend([o, now] for o in owners_gone)
-            orphans.save()
     if _is_session(owner):
         touch_live(repo, owner)
     return merged
-
-
-def _take_orphans(repo: Path, wanted: dict[str, int], owner: str) -> dict[str, list[str]]:
-    """Consume orphaned credits (lines whose file vanished) for lines appearing now."""
-    got: dict[str, list[str]] = {}
-    with _Orphans(repo) as orphans:
-        for key, n in wanted.items():
-            entries = orphans.data.get(key) or []
-            keep = []
-            for entry in entries:
-                who = entry[0] if isinstance(entry, list) and entry else ""
-                if n > 0 and who and who != owner and is_live(repo, who):
-                    got.setdefault(key, []).append(who)
-                    n -= 1
-                else:
-                    keep.append(entry)
-            if entries:
-                orphans.data[key] = keep
-        if got:
-            orphans.save()
-    return got
 
 
 def claim(repo: Path, rel: str, me: str) -> int:
@@ -765,6 +724,14 @@ def claim(repo: Path, rel: str, me: str) -> int:
         state.save()
     touch_live(repo, me)
     return moved
+
+
+def _record(repo: Path, rel: str) -> dict:
+    try:
+        data = json.loads(_record_path(repo, rel).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def recorded_stat(repo: Path, rel: str) -> list[int] | None:
@@ -799,7 +766,7 @@ def dirty_paths(repo: Path, cap: int | None = DIRTY_SCAN_CAP) -> tuple[list[str]
         for one in found:
             if one and not one.endswith("/") and _kind(repo / one) != "dir" and one not in paths:
                 paths.append(one)
-    paths.sort(key=lambda p: (not has_state(repo, p), _kind(repo / p) != "missing"))
+    paths.sort(key=lambda p: not has_state(repo, p))
     if cap is not None and len(paths) > cap:
         return paths[:cap], True
     return paths, False
@@ -808,7 +775,7 @@ def dirty_paths(repo: Path, cap: int | None = DIRTY_SCAN_CAP) -> tuple[list[str]
 def scan_after_shell(repo: Path, owner: str) -> list[str]:
     """After a shell call: attribute every dirty file whose bytes moved since last seen."""
     changed = []
-    for rel in _observation_order(repo, dirty_paths(repo)[0]):
+    for rel in dirty_paths(repo)[0]:
         if _stat_sig(repo / rel) != recorded_stat(repo, rel):
             observe(repo, rel, owner)
             changed.append(rel)
@@ -828,10 +795,12 @@ class Verdict:
     ambiguous: int = 0                    # my lines whose text also belongs to a live peer
     contested: int = 0                    # lines that may be a live peer's: never free to commit
     contested_by: set[str] = field(default_factory=set)  # the live peers they may belong to
+    contested_keys: set[str] = field(default_factory=set)  # keys with a blocking occurrence
+    vanished: dict[str, int] = field(default_factory=dict)  # live peer -> lines lost with the file
 
     @property
     def shared(self) -> bool:
-        return bool(self.foreign) or self.contested > 0
+        return bool(self.foreign) or self.contested > 0 or bool(self.vanished)
 
 
 def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
@@ -839,6 +808,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     env = os.environ if env is None else env
     adopt = adopt_list(env)
     lines = observe(repo, rel, UNKNOWN)  # refresh: anything unrecorded becomes unknown
+    gone = _record(repo, rel).get("vanished") or {}
     owners_all = {o for owners in lines.values() for o in owners}
     live_foreign = {o for o in owners_all if _is_session(o) and o != me
                     and not _adopted(o, adopt) and is_live(repo, o, now)}
@@ -852,7 +822,8 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
         live = {n for n in names - {me} if not _adopted(n, adopt) and is_live(repo, n, now)}
         return live or None
 
-    contested_owners = {o: blockers(o) for o in owners_all if o.startswith(CONTESTED)}
+    contested_owners = {o: blockers(o) for o in owners_all | {o for v in gone.values() for o in v}
+                        if o.startswith(CONTESTED)}
     contested_by = {n for b in contested_owners.values() if b for n in b}
     allowed: Counter = Counter()
     foreign: Counter = Counter()
@@ -860,6 +831,18 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     unknown = 0
     ambiguous = 0
     contested = 0
+    contested_keys: set[str] = set()
+    lost: Counter = Counter()
+    for owners in gone.values():
+        for owner in owners:
+            if claimed:
+                continue
+            if _is_session(owner) and owner != me and not _adopted(owner, adopt) \
+                    and is_live(repo, owner, now):
+                lost[owner] += 1
+            elif owner.startswith(CONTESTED) and contested_owners.get(owner):
+                for name in contested_owners[owner] or ():
+                    lost[name] += 1
     for key, owners in lines.items():
         mine_here = 0
         for owner in owners:
@@ -874,8 +857,12 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
             elif owner.startswith(CONTESTED):
                 if claimed or not contested_owners.get(owner):
                     allowed[key] += 1
+                    if not claimed:
+                        for name in _participants(owner) - {me}:
+                            auto[name] += 1  # its possible authors have all gone quiet
                 else:
                     contested += 1
+                    contested_keys.add(key)
             elif owner in live_foreign:
                 foreign[owner] += 1
             else:  # a session that has gone quiet: adopted, and said so
@@ -884,7 +871,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
         if mine_here and any(o in live_foreign for o in owners):
             ambiguous += mine_here
     return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
-                   contested_by)
+                   contested_by, contested_keys, dict(lost))
 
 
 def _describe_foreign(repo: Path, v: Verdict) -> str:
@@ -893,6 +880,9 @@ def _describe_foreign(repo: Path, v: Verdict) -> str:
         who = ", ".join(sorted(session_label(s) if not s.startswith("(") else s
                                for s in v.contested_by))
         parts.append(f"{v.contested} line(s) whose author is uncertain, possibly {who}")
+    for s, n in v.vanished.items():
+        parts.append(f"{n} uncommitted line(s) by {session_label(s)} that left with the file "
+                     "(deleted or moved)")
     return "; ".join(parts)
 
 
@@ -970,16 +960,6 @@ def _staged_by_hand(repo: Path, rel: str) -> bool:
     return _ok(_git(repo, "diff", "--quiet", "--", rel, env=env), "diff", (0, 1)).returncode == 1
 
 
-def _observation_order(repo: Path, rels: Iterable[str]) -> list[str]:
-    """Deleted files first, so that lines leaving with a moved file are recorded as
-    orphans before the file they moved to is observed."""
-    return sorted(set(rels), key=lambda r: (_kind(repo / r) != "missing", r))
-
-
-def _tracked(repo: Path, rel: str) -> bool:
-    """Should this path be evaluated? Paths with a record, and every path while lines
-    from a deleted file are waiting to be matched to where they moved."""
-    return has_state(repo, rel) or has_orphans(repo)
 
 
 def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[str],
@@ -997,8 +977,8 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
     refusals: list[str] = []
     notes: list[str] = []
     planned: list[tuple[str, Verdict, bytes]] = []
-    for rel in _observation_order(repo, _nul(expanded.stdout)):
-        if not _tracked(repo, rel):
+    for rel in sorted(set(_nul(expanded.stdout))):
+        if not has_state(repo, rel):
             continue
         v = evaluate(repo, rel, me, claims=claims, env=env)
         if v.auto_adopted:
@@ -1153,10 +1133,14 @@ def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None
             _ok(_git(repo, "update-index", "-z", "--index-info", env=cenv,
                      input_bytes=_enc("\0".join(records) + "\0")), "update-index")
             with open(copy, "rb") as fh:
-                os.write(fd, fh.read())
-            os.fsync(fd)
-            os.close(fd)
-            fd = -1
+                data = fh.read()
+            with os.fdopen(fd, "wb") as out:  # a buffered write writes every byte or raises
+                fd = -1
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            if os.path.getsize(lock_path) != len(data):
+                raise OSError("the new index was not written completely")
             os.replace(lock_path, index_path)
             replaced = True
             return 0
@@ -1189,20 +1173,56 @@ def _inflight_path(repo: Path) -> Path:
     return state_root(repo) / "inflight.json"
 
 
-def begin_inflight(repo: Path, old_head: str, paths: list[str]) -> None:
+def begin_inflight(repo: Path, old_head: str, paths: list[str]) -> str:
+    """Record a commit about to be made. Returns the marker's id. Refuses (RuntimeError)
+    while an earlier commit's marker is unresolved: run `repair_inflight` first."""
     path = _inflight_path(repo)
     state_dir(repo)
+    if path.exists():
+        raise RuntimeError("an earlier commit's shared-index update is unfinished")
+    token = f"{os.getpid()}-{time.time_ns()}"
     tmp = path.with_name(f"inflight.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"pid": os.getpid(), "old": old_head or EMPTY_TREE,
+    tmp.write_text(json.dumps({"id": token, "pid": os.getpid(), "old": old_head or EMPTY_TREE,
                                "paths": paths, "t": time.time()}), encoding="utf-8")
     os.replace(tmp, path)
+    return token
 
 
-def end_inflight(repo: Path) -> None:
+def _read_inflight(repo: Path) -> dict | None:
+    try:
+        data = json.loads(_inflight_path(repo).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def end_inflight(repo: Path, token: str | None = None) -> None:
+    """Remove the marker; with `token`, only if it is still that commit's marker."""
+    if token is not None and (_read_inflight(repo) or {}).get("id") != token:
+        return
     try:
         _inflight_path(repo).unlink()
     except OSError:
         pass
+
+
+def repair_inflight(repo: Path) -> int:
+    """Finish an earlier commit's shared-index update, if one is unfinished.
+
+    The caller holds the commit lock, so the commit that wrote the marker has finished
+    or died. It moves only index entries that still hold the version from before that
+    commit, which nobody chose to stage. Returns 0 when nothing is left unfinished, 1
+    when the update still cannot be completed."""
+    data = _read_inflight(repo)
+    if data is None:
+        if _inflight_path(repo).exists():
+            end_inflight(repo)  # unreadable: it protects nothing
+        return 0
+    old = str(data.get("old") or EMPTY_TREE)
+    if (head_sha(repo) or EMPTY_TREE) != old and resync_shared_index(repo, old) != 0:
+        return 1
+    end_inflight(repo, data.get("id"))
+    return 0
 
 
 def _pid_alive(pid: object) -> bool:
@@ -1223,11 +1243,10 @@ def guard_reversal(repo: Path, env: Mapping[str, str] | None = None) -> int:
     env = os.environ if env is None else env
     if is_off(env) or (env.get("MASONS_MARK_EXPECT_HEAD") or "").strip():
         return 0
-    path = _inflight_path(repo)
+    data = _read_inflight(repo)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
         old, paths = str(data["old"]), [str(p) for p in data["paths"]]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (KeyError, TypeError):
         return 0
     genv = dict(env)
     head = head_sha(repo, env=genv) or EMPTY_TREE
@@ -1241,13 +1260,11 @@ def guard_reversal(repo: Path, env: Mapping[str, str] | None = None) -> int:
         return 0
     undo = [p for p in paths if index.get(p) == before.get(p) and index.get(p) != now.get(p)]
     if not undo:
-        if not _pid_alive(data.get("pid")):
-            end_inflight(repo)
         return 0
     shown = ", ".join(undo[:5]) + (f" (+{len(undo) - 5} more)" if len(undo) > 5 else "")
     stalled = "" if _pid_alive(data.get("pid")) else (
         " That commit command is no longer running, so the update was interrupted: run "
-        f"`git reset -q -- {' '.join(undo[:5])}` to clear the staged undo, then retry.")
+        "`masons-mark repair`, which finishes it, then retry.")
     print(f"masons-mark: this commit would undo the commit just made by `masons-mark commit` "
           f"({head[:8]}): the index still holds the earlier version of {shown}. It is being "
           f"updated right now; retry in a moment.{stalled}", file=sys.stderr)
@@ -1287,15 +1304,24 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
     names = _ok(_git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames",
                      head_sha(repo, env=env) or EMPTY_TREE, env=env), "diff --cached")
     problems: list[str] = []
-    for rel in _observation_order(repo, _nul(names.stdout)):
-        if not _tracked(repo, rel):
+    for rel in _nul(names.stdout):
+        if not has_state(repo, rel):
             continue
         v = evaluate(repo, rel, me, claims=claims_from_env(env), env=env)
         if not v.shared:
             continue
         hunks, binary = staged_hunks(repo, rel, env=env)
-        staged = Counter({"~bin": 1}) if binary else _keys(hunks)
+        if binary:
+            entry = _index_entry(repo, rel, env=env)
+            staged = Counter({_blob_key(entry[1]) if entry else "~deleted": 1})
+        else:
+            staged = _keys(hunks)
         over = sum(max(0, n - v.allowed.get(k, 0)) for k, n in staged.items())
+        # A key with a contested occurrence is refused even when an allowed occurrence
+        # of the same text exists: which of the two is staged cannot be told apart.
+        over += sum(n for k, n in staged.items() if k in v.contested_keys and v.allowed.get(k))
+        if v.vanished and _index_entry(repo, rel, env=env) is None:
+            over += sum(v.vanished.values())  # the deletion would discard their lines
         if over:
             problems.append(f"  {rel}: {over} staged line(s) are not yours: "
                             f"{_describe_foreign(repo, v)}"

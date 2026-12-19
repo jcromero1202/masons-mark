@@ -48,9 +48,14 @@ work by accident.
 ## Data it stores
 
 Line hashes (a truncated SHA-1 of each changed line, prefixed by `+` or `-`), path
-hashes, session ids, commit ids and timestamps. Symlinks are hashed by their target
-name and never read through. It never stores file content or paths
-in clear text. The default state directory is inside `.git`, so it is never committed.
+hashes, session ids, commit ids and timestamps. A symlink in the working tree is hashed
+by its target name and never read through; an agent's edit made through a symlink to a
+file inside the repository is recorded against that file, because that is the file the
+edit changed. File content is never stored. Paths are stored as hashes, with one
+exception: while `masons-mark commit` is finishing a commit, `inflight.json` lists the
+committed paths in clear text, and it stays until the commit's index update is
+complete (`masons-mark repair` completes an interrupted one). The default state
+directory is inside `.git`, so it is never committed.
 
 ## Reporting a problem
 

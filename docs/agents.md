@@ -36,9 +36,11 @@ own lines look like someone else's. Two setups get that right:
   MASONS_MARK_SESSION="aider-$(date +%s)" aider
   ```
 
-Use a different value per running session. A committer with no identity owns nothing:
-its plain commits pass the guards (it may be a person at a terminal), and
-`masons-mark commit` refuses a file in which a live session has uncommitted lines.
+Use a different value per running session, made of letters, digits and `._:@+-`. A
+committer with no identity owns nothing: its plain commits pass the staged-line guard
+(it may be a person at a terminal), and `masons-mark commit` refuses a file in which a
+live session has uncommitted lines. Amending a published commit, and a commit that
+would undo one `masons-mark commit` just made, are refused for everyone.
 
 ## Claude Code
 
