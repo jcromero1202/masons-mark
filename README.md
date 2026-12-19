@@ -1,5 +1,9 @@
 # Mason's Mark
 
+[![CI](https://github.com/jcromero1202/masons-mark/actions/workflows/ci.yml/badge.svg)](https://github.com/jcromero1202/masons-mark/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-informational)](LICENSE)
+
 Medieval stonemasons cut a small personal mark into each stone they shaped. Many hands
 built one cathedral, and every stone still said whose work it was.
 
@@ -8,6 +12,8 @@ uncommitted line is attributed to the session that wrote it, and each session co
 only its own lines. If an agent tries a plain `git commit` that would carry another
 session's unfinished work, or amends a commit some other session made, the commit is
 refused.
+
+<p align="center"><img src="docs/hero.svg" width="860" alt="Claude Code and Codex edit the same file in one working tree. Mason's Mark marks each uncommitted line with the session that wrote it, so each session commits only its own line, and a plain git commit -a that would carry the other session's line is refused."></p>
 
 It is a small Python tool (standard library only, Python 3.10 or newer) plus three git
 hook shims.

@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="352" viewBox="0 0 960 352" role="img" aria-labelledby="t d">
+  <title id="t">Mason's Mark: two agent sessions, one working tree, two clean commits</title>
+  <desc id="d">Claude Code and Codex edit the same file in one git working tree. Mason's Mark records which session wrote each uncommitted line. Each session's commit carries only its own lines, and a plain commit that would ship the other session's work is refused.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#8a8578"/>
+    </marker>
+    <!-- the two masons' marks -->
+    <g id="markA"><path d="M0 8 L0 -8 M-6 -2 L0 -8 L6 -2 M-5 5 L5 5" fill="none" stroke="#0f766e" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="markB"><path d="M-6 -6 L6 6 M6 -6 L-6 6 M0 -8 L0 8" fill="none" stroke="#b45309" stroke-width="2.4" stroke-linecap="round"/></g>
+  </defs>
+  <style>
+    .sans { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    .h { font-size: 15px; font-weight: 600; fill: #1f2328; }
+    .s { font-size: 12.5px; fill: #59636e; }
+    .code { font-size: 13px; fill: #1f2328; }
+    .dim { fill: #8c959f; }
+  </style>
+
+  <rect x="1" y="1" width="958" height="350" rx="14" fill="#faf9f6" stroke="#d8d4ca"/>
+
+  <!-- column labels -->
+  <text x="40" y="44" class="sans s" letter-spacing="0.08em">TWO SESSIONS</text>
+  <text x="318" y="44" class="sans s" letter-spacing="0.08em">ONE WORKING TREE</text>
+  <text x="700" y="44" class="sans s" letter-spacing="0.08em">TWO CLEAN COMMITS</text>
+
+  <!-- sessions -->
+  <g class="sans">
+    <rect x="40" y="70" width="210" height="74" rx="10" fill="#fff" stroke="#0f766e" stroke-width="1.5"/>
+    <use href="#markA" x="68" y="107"/>
+    <text x="90" y="102" class="h">Claude Code</text>
+    <text x="90" y="122" class="s">fixing a test</text>
+
+    <rect x="40" y="250" width="210" height="74" rx="10" fill="#fff" stroke="#b45309" stroke-width="1.5"/>
+    <use href="#markB" x="68" y="287"/>
+    <text x="90" y="282" class="h">Codex</text>
+    <text x="90" y="302" class="s">refactoring a module</text>
+  </g>
+
+  <!-- working tree file -->
+  <rect x="318" y="70" width="330" height="254" rx="10" fill="#fff" stroke="#d0d7de"/>
+  <rect x="318" y="70" width="330" height="32" rx="10" fill="#f3f1ec"/>
+  <rect x="318" y="92" width="330" height="10" fill="#f3f1ec"/>
+  <text x="334" y="91" class="mono code">app.py</text>
+  <text x="632" y="91" class="sans s" text-anchor="end">uncommitted</text>
+  <g class="mono code">
+    <text x="364" y="132" class="dim">def greet():</text>
+    <rect x="326" y="146" width="314" height="26" rx="4" fill="#0f766e" fill-opacity="0.09"/>
+    <use href="#markA" x="343" y="159"/>
+    <text x="396" y="164">return "hello, world"</text>
+    <text x="364" y="212" class="dim">def part():</text>
+    <rect x="326" y="226" width="314" height="26" rx="4" fill="#b45309" fill-opacity="0.09"/>
+    <use href="#markB" x="343" y="239"/>
+    <text x="396" y="244">return "goodbye for now"</text>
+  </g>
+  <text x="483" y="292" class="sans s" text-anchor="middle">Each new line carries the mark</text>
+  <text x="483" y="309" class="sans s" text-anchor="middle">of the session that wrote it</text>
+
+  <!-- arrows: sessions to their lines -->
+  <path d="M250 107 C 290 107, 290 159, 324 159" fill="none" stroke="#8a8578" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M250 287 C 290 287, 290 239, 324 239" fill="none" stroke="#8a8578" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- commits -->
+  <g class="sans">
+    <rect x="700" y="70" width="220" height="74" rx="10" fill="#fff" stroke="#0f766e" stroke-width="1.5"/>
+    <use href="#markA" x="726" y="107"/>
+    <text x="746" y="102" class="h">Claude's commit</text>
+    <text x="746" y="122" class="s">only Claude's line</text>
+
+    <rect x="700" y="250" width="220" height="74" rx="10" fill="#fff" stroke="#b45309" stroke-width="1.5"/>
+    <use href="#markB" x="726" y="287"/>
+    <text x="746" y="282" class="h">Codex's commit</text>
+    <text x="746" y="302" class="s">only Codex's line</text>
+  </g>
+  <path d="M648 159 C 676 159, 676 107, 698 107" fill="none" stroke="#8a8578" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M648 239 C 676 239, 676 287, 698 287" fill="none" stroke="#8a8578" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- refusal -->
+  <g class="sans">
+    <rect x="700" y="166" width="220" height="66" rx="10" fill="#fff5f5" stroke="#cf222e" stroke-dasharray="4 3"/>
+    <text x="716" y="191" class="mono code" fill="#cf222e">git commit -a</text>
+    <text x="716" y="211" class="s">refused: it would carry the</text>
+    <text x="716" y="227" class="s">other session's unfinished line</text>
+  </g>
+
+</svg>
