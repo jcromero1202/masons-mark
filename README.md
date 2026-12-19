@@ -4,9 +4,10 @@ Medieval stonemasons cut a small personal mark into each stone they shaped. Many
 built one cathedral, and every stone still said whose work it was.
 
 Mason's Mark does the same for AI coding agents that share one git working tree. Every
-uncommitted line is attributed to the session that wrote it. Each session commits only
-its own lines. A plain `git commit` that would carry another live session's lines is
-refused, and so is `git commit --amend` on a commit some other session made.
+uncommitted line is attributed to the session that wrote it, and each session commits
+only its own lines. If an agent tries a plain `git commit` that would carry another
+session's unfinished work, or amends a commit some other session made, the commit is
+refused.
 
 It is a small Python tool (standard library only, Python 3.10 or newer) plus two git
 hook shims.
@@ -56,7 +57,7 @@ another live session's lines blocks.
 ## 60-second demo
 
 ```sh
-git clone <this repository> masons-mark && cd masons-mark
+git clone https://github.com/jcromero1202/masons-mark && cd masons-mark
 examples/demo.sh
 ```
 
@@ -84,7 +85,8 @@ PASS: two sessions, one file, two clean commits.
 ## Install
 
 ```sh
-pipx install git+<this repository>       # or: uv tool install git+<this repository>
+pipx install git+https://github.com/jcromero1202/masons-mark
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark
 cd your-repo
 masons-mark install
 ```
