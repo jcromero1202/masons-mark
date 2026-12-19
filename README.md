@@ -12,8 +12,8 @@ refused.
 It is a small Python tool (standard library only, Python 3.10 or newer) plus three git
 hook shims.
 
-> Status: 0.1.0, unreleased. The design has run daily on a busy shared repository, but
-> this standalone package is new. Read [Known limits](#known-limits) before you rely on it.
+> Status: 0.1.0, the first release. The design has run daily on a busy shared repository,
+> but this standalone package is new. Read [Known limits](#known-limits) before you rely on it.
 
 ## The problem
 
