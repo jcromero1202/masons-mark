@@ -283,11 +283,21 @@ def test_the_claim_command_is_the_persistent_way_to_own_shell_edits(shared):
     assert "row 6 (sed)" in git(repo, "show", "HEAD:shared.py").stdout
 
 
-def test_without_an_identity_the_lane_stages_whole_files(shared):
-    """Fail-open: an unidentified caller gets plain whole-file staging."""
+def test_without_an_identity_the_lane_refuses_a_live_sessions_file(shared):
+    """An unidentified caller owns nothing. Whole-file staging would ship the live
+    session's half-done lines, so the lane refuses (MASONS_MARK_OFF=1 is the explicit
+    way to commit whole files)."""
+    head = git(shared, "rev-parse", "HEAD").stdout
     result = commit(shared, "-m", "chore: whole file", "--", "shared.py", env=as_session(""))
+    assert result.returncode == EXIT_UNSPLITTABLE, result.stderr
+    assert "no session identity" in result.stderr
+    assert git(shared, "rev-parse", "HEAD").stdout == head
+
+
+def test_without_an_identity_an_unshared_file_commits_whole(repo):
+    (repo / "solo.py").write_text("x = 1\n")
+    result = commit(repo, "-m", "solo", "--", "solo.py", env=as_session(""))
     assert result.returncode == EXIT_OK, result.stderr
-    assert "(B, half done)" in git(shared, "show", "HEAD:shared.py").stdout
 
 
 def test_switching_it_off_stages_whole_files(shared):

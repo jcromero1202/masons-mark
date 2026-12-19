@@ -128,7 +128,7 @@ def test_the_hooks_fail_open_when_the_interpreter_cannot_import_masons_mark(hook
 
 def test_the_pre_commit_shim_blocks_only_on_exit_1_with_the_refusal_token():
     text = I.shim_text("pre-commit", ["/x/masons-mark"])
-    assert text.count('[ "$rc" -eq 1 ] && [ "$out" = refuse ] && exit 1') == 2
+    assert text.count('if [ "$rc" -eq 1 ] && [ "$out" = refuse ]; then exit 1; fi') == 2
     assert text.rstrip().endswith("exit 0")
 
 
@@ -172,7 +172,8 @@ def test_install_prints_the_claude_code_settings_and_they_match_the_example(repo
     printed = json.loads(out[out.index("{"):])
     from pathlib import Path
     example = Path(__file__).resolve().parents[1] / "examples" / "claude-code-settings.json"
-    assert printed == json.loads(example.read_text())
+    expected = json.loads(example.read_text().replace('"masons-mark hook"', '"/x/mm hook"'))
+    assert printed == expected, "the printed settings call the same command the git hooks use"
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────

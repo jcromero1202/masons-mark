@@ -9,7 +9,7 @@ only its own lines. If an agent tries a plain `git commit` that would carry anot
 session's unfinished work, or amends a commit some other session made, the commit is
 refused.
 
-It is a small Python tool (standard library only, Python 3.10 or newer) plus two git
+It is a small Python tool (standard library only, Python 3.10 or newer) plus three git
 hook shims.
 
 > Status: 0.1.0, unreleased. The design has run daily on a busy shared repository, but
@@ -43,16 +43,22 @@ duplicate, or you simply want to watch one tree. Mason's Mark is for that case.
 3. **Committing.** `masons-mark commit -m "..." -- <paths>` builds the commit in a
    private index. In a file that another live session also has uncommitted lines in,
    only your lines are staged; theirs stay in the working tree.
-4. **Guarding.** A git `pre-commit` hook refuses a plain commit whose staged lines
+4. **Refusing when unsure.** If your change and another session's change replace the
+   same or adjacent lines, a line-by-line split cannot know what your version of the
+   file is. The commit stops and says so, rather than writing a file neither of you
+   wrote. The same goes for a binary file, a missing final newline, or a file someone
+   staged by hand.
+5. **Guarding.** A git `pre-commit` hook refuses a plain commit whose staged lines
    belong to another live session, and refuses `--amend` when HEAD is not your own
    unpushed commit.
 
 A session is "live" for 6 hours after its last tool call. Lines of a session that has
 gone quiet are adopted by whoever commits them, with a printed note.
 
-Everything fails open. If Mason's Mark crashes, is missing, or does not know who you
-are, your commit goes through as if it were not installed. Only a positive finding of
-another live session's lines blocks.
+The hooks fail open. If Mason's Mark crashes or is missing, a plain `git commit` goes
+through as if it were not installed; only a positive finding of another live session's
+lines blocks it. The `masons-mark commit` command is the opposite: when it cannot
+establish whose lines are whose, it commits nothing and tells you why.
 
 ## 60-second demo
 
@@ -85,21 +91,29 @@ PASS: two sessions, one file, two clean commits.
 ## Install
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.1.0
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.1.0
 cd your-repo
 masons-mark install
 ```
 
-`install` writes `.git/hooks/pre-commit` and `.git/hooks/post-commit`. It will not
-overwrite a hook it did not write; it prints the two lines to add to your existing hook
+Pin a release tag as above rather than installing whatever `main` holds today.
+
+`install` writes `.git/hooks/pre-commit`, `post-commit` and `post-rewrite`. It will not
+overwrite a hook it did not write; it prints the lines to add to your existing hook
 instead (or use `--force`, which keeps your old hook as `<name>.masons-mark-backup`).
 It also refuses to write into a `core.hooksPath` directory outside the repository,
 because that would change every repository using it.
 
 Then wire up your agent. For Claude Code, merge
 [`examples/claude-code-settings.json`](examples/claude-code-settings.json) into
-`.claude/settings.json`. For Codex and other agents, see [docs/agents.md](docs/agents.md).
+`.claude/settings.json`. For Codex, merge
+[`examples/codex-hooks.json`](examples/codex-hooks.json) into `.codex/hooks.json`. For
+other agents, and for headless runs, see [docs/agents.md](docs/agents.md).
+
+To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
+hook they replaced. Then delete the `masons-mark hook` entries from your agent settings,
+and, if you want the records gone too, the directory `uninstall` names.
 
 ## Daily use
 
@@ -110,12 +124,26 @@ masons-mark commit -F msg.txt -- src/       # a directory covers the files under
 masons-mark claim src/parser.py             # "the unattributed lines here are mine"
 ```
 
-The commit command refuses `-A`, `-a`, `.`, an empty path list, `--amend` and `--push`.
-Name the paths you changed. Push as a separate step.
+The commit command refuses `-A`, `-a`, `.`, pathspec magic such as `:/` or
+`:(exclude)`, an empty path list, `--amend` and `--push`. Paths are literal and relative
+to the current directory (or to `--repo`, as with `git -C`). Name the paths you changed.
+Push as a separate step.
 
-Exit codes: `0` committed, `2` usage error, `3` nothing to stage, `4` the commit failed
-or a hook refused it (its output is shown verbatim), `5` a shared file cannot be split
-safely (the message says why and what to do).
+Exit codes: `0` committed, `2` usage error or a merge/rebase in progress, `3` nothing to
+stage or a git step failed, `4` the commit failed or a hook refused it (its output is
+shown verbatim), `5` a shared file cannot be split safely (the message says why and
+what to do), `6` ownership could not be established. Nothing is committed on any
+non-zero exit.
+
+`masons-mark status` prints one line per other session, for people to read:
+
+```
+Other sessions in this working tree (working = tool call in the last 15 min; live until 6 h quiet):
+- Claude Code session 3f2a9c1b: working, last tool call 2 min ago; open lines in 2 file(s): src/app.py, tests/test_app.py
+```
+
+or `No other session is live or owns uncommitted lines in this working tree.` The format
+may change between releases; do not parse it.
 
 ## Configuration
 
@@ -123,7 +151,7 @@ All settings are environment variables.
 
 | Variable | Effect |
 |---|---|
-| `MASONS_MARK_SESSION` | This session's identity. Checked first, then `CODEX_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`. |
+| `MASONS_MARK_SESSION` | This session's identity. Checked first everywhere, then the agent's hook-payload `session_id`, then `CODEX_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`. |
 | `MASONS_MARK_STATE_DIR` | Where ownership records live. Default `<git common dir>/masons-mark/` (per repository, mode 0700, never committed). |
 | `MASONS_MARK_ADOPT` | Comma-separated session-id prefixes (or `any`) whose lines you take over on purpose. |
 | `MASONS_MARK_CLAIM` | Comma-separated paths whose unattributed lines are yours, for one commit. |
@@ -131,13 +159,21 @@ All settings are environment variables.
 | `MASONS_MARK_ALLOW_AMEND` | `1` skips the amend guard for one command. |
 | `MASONS_MARK_LIVE_TTL` | Seconds a session stays live after its last tool call. Default 21600 (6 h). |
 | `MASONS_MARK_LABELS` | `0` turns off the lookup that labels a session as Claude Code or Codex. |
-| `MASONS_MARK_OFF` | `1` turns everything off: no recording, no guards, whole-file commits. |
+| `MASONS_MARK_OFF` | `1` turns everything off: no recording, no guards, whole-file commits. The state directory named by `MASONS_MARK_STATE_DIR` is used as it is: an existing directory keeps its permissions, and a symlink is refused. |
 
 ## Known limits
 
 These are the cases where Mason's Mark can be wrong or silent. Each one prints a note
 where it can.
 
+- **Adjacent changes stop the commit.** When your change and another live session's
+  change replace the same or neighbouring lines, `git diff` shows them as one block and
+  nothing records which new line replaced which old one. The commit refuses (exit 5).
+  Wait for the other session to commit, or commit both together on purpose with
+  `MASONS_MARK_ADOPT=<their id prefix>`.
+- **Edits at the same moment have no author.** If two sessions' edit-tool calls on one
+  file overlap in time, both changes are recorded as unknown. In a shared file the
+  commit then asks for a `claim`.
 - **The split matches lines by text.** If both you and another live session added an
   identical line (a blank line, a lone `}`), the split cannot tell which occurrence is
   yours and may commit theirs in place of yours. The commit command prints a `CHECK`
@@ -145,12 +181,14 @@ where it can.
 - **A path that is already staged is committed as staged.** After `git mv`, `git add -p`
   or any edit made after staging, the commit takes the staged version and leaves your
   later edits in the working tree. It prints a `NOTE` when the working tree still
-  differs. Run `git add <path>` first if the whole file is yours.
+  differs. Run `git add <path>` first if the whole file is yours. In a file shared with
+  a live session, a partial staging stops the commit instead, because the split would
+  ignore it.
 - **Shell edits have no author.** A change made by `sed`, a formatter or a script is
   recorded as unknown. In a file nobody else is editing that does not matter. In a
   shared file the commit stops (exit 5) until you claim it. `claim` hands over every
   unknown line in the file, including one another session's script wrote.
-- **New, binary and deleted files cannot be split.** If one is shared with a live
+- **New, binary, deleted and symlinked files cannot be split.** If one is shared with a live
   session, the commit stops and says so.
 - **`--no-verify` skips both guards.** This is a coordination aid between cooperating
   agents. It does not stop anyone who wants to get around it. See [SECURITY.md](SECURITY.md).
@@ -159,7 +197,18 @@ where it can.
 - **Liveness is a time window.** A session that pauses for longer than the window loses
   its claim, and its lines are adopted (with a note) by the next committer.
 - **Amend detection reads the parent `git` process's arguments** through `/proc` or
-  `ps`. Where neither is available, the amend guard does nothing.
+  `ps`. Where neither is available, the amend guard does nothing. `ps` (macOS) joins
+  arguments with spaces, so there a commit message containing ` --amend` can be misread.
+- **"Already pushed" means "on a remote-tracking branch".** A commit pushed by URL,
+  without updating `origin/...` locally, is not seen as published by the amend guard.
+- **Two narrow races remain.** After a commit, the shared index is moved to the new HEAD
+  in two git calls; a `git add` landing between them, within milliseconds, can be
+  overwritten. And if the pre-commit hook is not installed, a plain commit by someone
+  else in the moment before yours is not refused; the command then warns that your
+  commit may revert it and says how to check.
+- **No identity, no split.** A command run without a session identity owns nothing. Its
+  plain commits pass the guards (it might be you at a terminal), but `masons-mark
+  commit` refuses a file in which a live session has uncommitted lines.
 - **POSIX only.** It uses `fcntl` file locks; Windows is not supported.
 - **Commits made before installation have no recorded owner,** so amending one from an
   identified session is refused. Make a follow-up commit, or set

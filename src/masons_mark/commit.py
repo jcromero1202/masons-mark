@@ -7,19 +7,25 @@ message, and a file you share with another session goes in whole. This lane:
 1. takes one lock per repository, so two lane commits never interleave;
 2. builds a PRIVATE index from HEAD holding only the paths you name;
 3. for a file that another LIVE session also has uncommitted lines in, stages only
-   your lines (the ledger's split) and leaves theirs in the working tree;
+   your lines (the ledger's split) and leaves theirs in the working tree, or refuses
+   when it cannot be sure what your version of the file is;
 4. commits with that index as its own git invocation, so every git hook runs and its
-   output reaches you verbatim;
+   output reaches you verbatim, and refuses if HEAD moved in the meantime (a commit
+   that landed in between would otherwise be reverted by the older private index);
 5. moves the shared index to the new HEAD for exactly the committed paths nobody else
    had staged (skipping this would leave a staged revert behind).
+
+When ownership cannot be established (an internal error, a failed git step), the lane
+commits NOTHING. Committing whole files is a deliberate choice: MASONS_MARK_OFF=1.
 
 Exit codes, distinct so a caller can tell why:
 
     0  committed
-    2  usage error (nothing staged or committed)
-    3  nothing could be staged from the given paths, or `git add` failed
+    2  usage error, or a merge/rebase/cherry-pick is in progress (nothing committed)
+    3  nothing could be staged from the given paths, or a git step failed
     4  `git commit` failed or a hook blocked it, or the lock was held too long
     5  a named file holds another live session's lines and cannot be split safely
+    6  ownership could not be established (internal error); nothing committed
 """
 
 from __future__ import annotations
@@ -40,9 +46,11 @@ EXIT_USAGE = 2
 EXIT_STAGE_FAILED = 3
 EXIT_COMMIT_FAILED = 4
 EXIT_UNSPLITTABLE = 5
+EXIT_LEDGER_ERROR = 6
 EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 LOCK_WAIT_SECS = 120
-WHOLE_TREE = {".", "./", ":/", "-A", "-a", "--all"}
+HEAD_MOVED_RETRIES = 2
+WHOLE_TREE = {"-A", "-a", "--all"}
 
 USAGE = """\
 usage: masons-mark commit (-m <message> | -F <message-file>) [--claim <path>]... \
@@ -50,6 +58,7 @@ usage: masons-mark commit (-m <message> | -F <message-file>) [--claim <path>]...
 
 Stage exactly the named paths into a private index and commit them. In a file that
 another live session also has uncommitted lines in, only your lines are committed.
+Paths are relative to --repo when given, else to the current directory (as with git -C).
 """
 
 
@@ -104,7 +113,7 @@ def parse_args(argv: list[str]) -> Options:
                 "  land on top of yours seconds before you amend. Make a follow-up commit, or\n"
                 "  run `git commit --amend` as its own deliberate step (the pre-commit guard\n"
                 "  still checks that HEAD is yours).")
-        elif tok in ("-a", "-A", "--all"):
+        elif tok in WHOLE_TREE:
             raise UsageError(
                 f"{tok} is refused. This working tree is SHARED, and staging everything sweeps\n"
                 "  other sessions' work into your commit. Name the paths after `--`.")
@@ -121,10 +130,6 @@ def parse_args(argv: list[str]) -> Options:
     if not opts.paths:
         raise UsageError("no paths given. Pass them after `--`; this command never falls back\n"
                          "  to staging everything.")
-    for p in opts.paths:
-        if p in WHOLE_TREE or p.startswith(":/"):
-            raise UsageError(f"path '{p}' would stage the whole tree in a shared working tree.\n"
-                             "  Name the files or directories you changed.")
     if not opts.message and not opts.message_file:
         raise UsageError("need --message-file <path> or --message <text>")
     if opts.message and opts.message_file:
@@ -135,13 +140,45 @@ def parse_args(argv: list[str]) -> Options:
             raise UsageError(f"message file not found: {opts.message_file}")
         if mf.stat().st_size == 0:
             raise UsageError(f"message file is empty: {opts.message_file}")
+        opts.message_file = str(mf.resolve())  # git runs elsewhere; keep the file we checked
     return opts
 
 
+def normalize_paths(base: Path, top: Path, raw_paths: list[str]) -> list[str]:
+    """Repository-relative literal paths. Pathspec magic is never interpreted, and a path
+    that names the whole tree or lies outside the repository is refused."""
+    out = []
+    real_top = os.path.realpath(top)
+    real_base = os.path.realpath(base)
+    for p in raw_paths:
+        if not p:
+            raise UsageError("an empty path was given")
+        if p.startswith(":"):
+            raise UsageError(f"path '{p}' looks like git pathspec magic, which can name\n"
+                             "  the whole tree. This command takes literal paths only; name the\n"
+                             "  files or directories you changed.")
+        joined = os.path.normpath(os.path.join(real_base, p))
+        rel = os.path.relpath(joined, real_top)
+        if rel == ".":
+            raise UsageError(f"path '{p}' names the whole tree. This working tree is shared;\n"
+                             "  name the files or directories you changed.")
+        if rel == ".." or rel.startswith(".." + os.sep):
+            raise UsageError(f"path '{p}' is outside this repository")
+        if rel == ".git" or rel.startswith(".git" + os.sep):
+            raise UsageError(f"path '{p}' is inside .git")
+        out.append(rel)
+    return out
+
+
 def _git(repo: Path, *args: str, env: dict | None = None, input_text: str | None = None,
-         capture: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=capture, text=True,
-                          env=env, input=input_text, timeout=600)
+         literal: bool = True) -> subprocess.CompletedProcess:
+    genv = dict(os.environ if env is None else env)
+    if literal:
+        genv["GIT_LITERAL_PATHSPECS"] = "1"
+    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=genv,
+                         input=None if input_text is None else input_text.encode(), timeout=600)
+    return subprocess.CompletedProcess(out.args, out.returncode, L._dec(out.stdout),
+                                       L._dec(out.stderr))
 
 
 def _lock(repo: Path):
@@ -167,7 +204,7 @@ def _keep_paths(repo: Path, paths: list[str]) -> list[str]:
     of a now-ignored file still commits."""
     kept = []
     for p in paths:
-        ignored = _git(repo, "check-ignore", "-q", "--", p).returncode == 0
+        ignored = _git(repo, "check-ignore", "-q", "--", p, literal=False).returncode == 0
         tracked = _git(repo, "ls-files", "--error-unmatch", "--", p).returncode == 0
         if ignored and not tracked:
             _say(f"skipping '{p}': it is gitignored and untracked (not committed).")
@@ -176,29 +213,51 @@ def _keep_paths(repo: Path, paths: list[str]) -> list[str]:
     return kept
 
 
-def _copy_shared_staging(repo: Path, paths: list[str], genv: dict) -> list[str]:
+def _copy_shared_staging(repo: Path, paths: list[str], genv: dict, skip: set[str]) -> list[str]:
     """Carry over what the caller already staged in the SHARED index for named paths.
 
     A deletion (`git rm`), an untracking (`git rm --cached`) or a partial `git add -p`
     can only be expressed through the index, so a named path keeps exactly that staged
-    state. An intent-to-add entry (`git add -N`) records the EMPTY blob, which nobody
-    chose; copying it would commit a 0-byte file, so it is skipped when the working
-    file has content. Returns the paths whose shared staging was copied."""
+    state. A split file (`skip`) is never overwritten: the ledger refused the split
+    before getting here if hand staging would have been lost. An intent-to-add entry
+    (`git add -N`) records the EMPTY blob, which nobody chose; copying it would commit a
+    0-byte file, so it is skipped when the working file has content. Returns the paths
+    whose shared staging was copied. Raises CalledProcessError on a failed git step."""
+    shared = L.shared_index_env(repo, genv)
+    base = L.base_rev(repo)
+    names = _git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames", base, "--",
+                 *paths, env=shared)
+    if names.returncode != 0:
+        raise subprocess.CalledProcessError(names.returncode, names.args, names.stdout, names.stderr)
     copied = []
-    names = _git(repo, "diff", "--cached", "--name-only", "-z", "--", *paths).stdout
-    for f in [n for n in names.split("\0") if n]:
-        entry = _git(repo, "ls-files", "-s", "--", f).stdout.strip()
+    for f in L._nul(names.stdout):
+        if f in skip:
+            continue
+        entry = _git(repo, "ls-files", "-s", "-z", "--", f, env=shared).stdout.split("\0")[0]
         if entry:
             meta = entry.split("\t", 1)[0].split()
             mode, sha = meta[0], meta[1]
             full = repo / f
             if sha == EMPTY_BLOB and full.is_file() and full.stat().st_size > 0:
                 continue
-            _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{sha},{f}", env=genv)
+            done = _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{sha},{f}", env=genv)
         else:
-            _git(repo, "rm", "-q", "--cached", "--ignore-unmatch", "--", f, env=genv)
+            done = _git(repo, "rm", "-q", "--cached", "--ignore-unmatch", "--", f, env=genv)
+        if done.returncode != 0:
+            raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
         copied.append(f)
     return copied
+
+
+def _live_owned(repo: Path, paths: list[str], genv: dict, env: dict) -> list[str]:
+    """Named files in which some live session has uncommitted lines."""
+    listed = _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                  *paths, env=genv)
+    busy = []
+    for rel in L._nul(listed.stdout):
+        if L.has_state(repo, rel) and L.evaluate(repo, rel, "", env=env).foreign:
+            busy.append(rel)
+    return busy
 
 
 def _worktree_differs_from_head(repo: Path, rel: str) -> bool:
@@ -216,90 +275,151 @@ def run(argv: list[str]) -> int:
     if top.returncode != 0 or not top.stdout.strip():
         _say("not inside a git repository")
         return EXIT_USAGE
-    repo = Path(top.stdout.strip())
-    paths = _keep_paths(repo, opts.paths)
+    repo = Path(top.stdout.strip("\n"))
+    try:
+        paths = normalize_paths(start, repo, opts.paths)
+    except UsageError as exc:
+        _say(str(exc))
+        return EXIT_USAGE
+    busy = L.operation_in_progress(repo)
+    if busy:
+        _say(f"{busy} is in progress. Finish or abort it first; committing in the middle of\n"
+             "  it would mix its state into your commit. Nothing was committed.")
+        return EXIT_USAGE
+    paths = _keep_paths(repo, paths)
     if not paths:
         _say("every path given is gitignored; nothing to commit.")
         return EXIT_USAGE
 
     me = "" if L.is_off() else L.current_session()
-    git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir").stdout.strip())
+    git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir").stdout.strip("\n"))
     lock = _lock(repo)
     if lock is None:
         _say(f"another session held the commit lock for {LOCK_WAIT_SECS} s. Nothing was "
              "committed; retry.")
         return EXIT_COMMIT_FAILED
-    fd, priv_index = tempfile.mkstemp(prefix="masons-mark-index.", dir=str(git_dir))
-    os.close(fd)
-    os.unlink(priv_index)  # git wants to create the index file itself
     try:
-        return _commit_locked(repo, opts, paths, me, priv_index)
-    finally:
-        for leftover in (priv_index, priv_index + ".lock"):
+        for attempt in range(HEAD_MOVED_RETRIES + 1):
+            fd, priv_index = tempfile.mkstemp(prefix="masons-mark-index.", dir=str(git_dir))
+            os.close(fd)
+            os.unlink(priv_index)  # git wants to create the index file itself
             try:
-                os.unlink(leftover)
-            except OSError:
-                pass
+                code, moved = _commit_locked(repo, opts, paths, me, priv_index)
+            finally:
+                for leftover in (priv_index, priv_index + ".lock"):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
+            if not moved:
+                return code
+            if attempt < HEAD_MOVED_RETRIES:
+                _say("another commit landed while this one was prepared; rebuilding on the new "
+                     "HEAD.")
+        _say("HEAD kept moving; nothing was committed. Retry in a moment.")
+        return EXIT_COMMIT_FAILED
+    finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
 
 
-def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str, priv_index: str) -> int:
+def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
+                   priv_index: str) -> tuple[int, bool]:
+    """One attempt. Returns (exit code, head_moved): head_moved asks the caller to retry."""
     env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     genv = {**env, "GIT_INDEX_FILE": priv_index}
-    old_head = _git(repo, "rev-parse", "--verify", "-q", "HEAD").stdout.strip()
-    _git(repo, "read-tree", *(["HEAD"] if old_head else ["--empty"]), env=genv)
+    old_head = L.head_sha(repo, env=env)
+    seeded = _git(repo, "read-tree", *([old_head] if old_head else ["--empty"]), env=genv)
+    if seeded.returncode != 0:
+        sys.stderr.write(seeded.stderr)
+        _say("could not build the private index from HEAD; nothing was committed.")
+        return EXIT_STAGE_FAILED, False
 
     # Step 1: stage the named paths into the private index, split where shared.
     # `-A` scoped to explicit pathspecs means "additions, modifications AND deletions
     # under exactly these paths"; it is not the whole-tree `-A` refused above.
     claims = opts.claims + L.claims_from_env(env)
     result: L.StageResult | None = None
-    if me:
-        try:
+    try:
+        if me:
             result = L.stage(repo, priv_index, me, paths, claims, env=env)
-        except Exception as exc:  # noqa: BLE001 - a ledger fault falls back to whole files
-            _say(f"ledger error ({type(exc).__name__}: {exc}); staging whole files.")
-            _git(repo, "read-tree", *(["HEAD"] if old_head else ["--empty"]), env=genv)
-            result = None
-    if result is not None and result.code == EXIT_UNSPLITTABLE:
-        return EXIT_UNSPLITTABLE
-    if result is not None and result.code != 0:
-        _say("`git add` failed; nothing was committed.")
-        return EXIT_STAGE_FAILED
-    if result is None:
-        added = _git(repo, "add", "-A", "--", *paths, env=genv)
-        if added.returncode != 0:
-            sys.stderr.write(added.stderr)
-            _say("`git add` failed; nothing was committed.")
-            return EXIT_STAGE_FAILED
-    split = result.split if result is not None else []
-    copied = _copy_shared_staging(repo, paths, genv)
+            if result.code == EXIT_UNSPLITTABLE:
+                return EXIT_UNSPLITTABLE, False
+            if result.code != 0:
+                _say("`git add` failed; nothing was committed.")
+                return EXIT_STAGE_FAILED, False
+        else:
+            if not L.is_off(env):
+                busy = _live_owned(repo, paths, genv, env)
+                if busy:
+                    _say("REFUSED. This command has no session identity, and these files hold "
+                         "uncommitted lines\n  of a live session: " + ", ".join(busy) + ".\n"
+                         "  Committing them whole would ship that session's work. Set "
+                         "MASONS_MARK_SESSION to\n  the id your edit hook records (see "
+                         "docs/agents.md), or MASONS_MARK_OFF=1 to commit\n  whole files on "
+                         "purpose. Nothing was committed.")
+                    return EXIT_UNSPLITTABLE, False
+            added = _git(repo, "add", "-A", "--", *paths, env=genv)
+            if added.returncode != 0:
+                sys.stderr.write(added.stderr)
+                _say("`git add` failed; nothing was committed.")
+                return EXIT_STAGE_FAILED, False
+        split = result.split if result is not None else []
+        copied = _copy_shared_staging(repo, paths, genv, set(split))
+    except subprocess.CalledProcessError as exc:
+        sys.stderr.write(L._dec(exc.stderr) if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+        _say("a git step failed while staging; nothing was committed.")
+        return EXIT_STAGE_FAILED, False
+    except Exception as exc:  # noqa: BLE001 - never fall back to whole files silently
+        _say(f"could not establish line ownership ({type(exc).__name__}: {exc}).\n"
+             "  Nothing was committed. To commit the named files whole on purpose, re-run with\n"
+             "  MASONS_MARK_OFF=1 (other sessions' lines in them would go in too).")
+        return EXIT_LEDGER_ERROR, False
 
-    staged = [s for s in _git(repo, "diff", "--cached", "--name-only", env=genv).stdout.split("\n")
-              if s]
+    staged = L._nul(_git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                         old_head or L.EMPTY_TREE, env=genv).stdout)
     if not staged:
         _say("nothing staged from the given paths; no commit made.")
         print(f"  Paths were: {' '.join(paths)}", file=sys.stderr)
-        return EXIT_STAGE_FAILED
+        return EXIT_STAGE_FAILED, False
     _say(f"staged {len(staged)} file(s):")
     for s in staged:
         print(f"  {s}", file=sys.stderr)
 
     # Step 2: commit as its own git invocation. Hook output goes straight through.
+    # The hooks see the same identity and claims as this command, and the HEAD this
+    # private index was built on, so the pre-commit guard can refuse if HEAD moved.
+    if L.head_sha(repo, env=env) != old_head:
+        return EXIT_COMMIT_FAILED, True
+    cenv = {**genv, "MASONS_MARK_EXPECT_HEAD": old_head or "unborn"}
+    if me:
+        cenv["MASONS_MARK_SESSION"] = me
+    if claims:
+        cenv["MASONS_MARK_CLAIM"] = ",".join(claims)
     sys.stderr.flush()
     msg_args = ["-F", opts.message_file] if opts.message_file else ["-m", opts.message]
-    done = subprocess.run(["git", "-C", str(repo), "commit", *msg_args], env=genv)
+    done = subprocess.run(["git", "-C", str(repo), "commit", *msg_args], env=cenv)
     if done.returncode != 0:
+        if L.head_sha(repo, env=env) != old_head:
+            return EXIT_COMMIT_FAILED, True
         print(file=sys.stderr)
         _say(f"`git commit` exited {done.returncode}; see the output above.")
         print("  Nothing was committed and the shared index is untouched (staging was "
               "private).\n  Fix the cause and run this command again.", file=sys.stderr)
         if opts.message_file:
             print(f"  Message file preserved at: {opts.message_file}", file=sys.stderr)
-        return EXIT_COMMIT_FAILED
+        return EXIT_COMMIT_FAILED, False
 
-    if old_head and L.resync_shared_index(repo, old_head, env=env) != 0:
+    new_head = L.head_sha(repo, env=env)
+    parent = _git(repo, "rev-parse", "-q", "--verify", f"{new_head}^").stdout.strip()
+    if parent != old_head:
+        _say("WARNING: another commit landed between preparing and making this one, and the\n"
+             "  pre-commit hook that would have refused is not installed. Your commit may\n"
+             "  undo that commit's changes. Check `git show --stat HEAD`: any file there that\n"
+             "  you did not name was reverted by mistake; restore it with\n"
+             "  `git checkout HEAD~1 -- <file>` and commit it.")
+
+    if L.resync_shared_index(repo, old_head, env=env) != 0:
         _say("WARNING: committed, but the shared index could not be moved to the new HEAD.\n"
              "  Run: git reset -q -- $(git diff-tree --no-commit-id --name-only -r HEAD)")
 
@@ -317,4 +437,4 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str, priv_in
     short = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
     branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
     _say(f"committed {short} on {branch}.")
-    return EXIT_OK
+    return EXIT_OK, False

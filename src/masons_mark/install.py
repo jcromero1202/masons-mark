@@ -1,4 +1,4 @@
-"""Write the git hook shims and print the Claude Code settings snippet."""
+"""Write (or remove) the git hook shims and print the Claude Code settings snippet."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 
 MARKER = "# masons-mark hook shim"
-HOOKS = ("pre-commit", "post-commit")
+HOOKS = ("pre-commit", "post-commit", "post-rewrite")
+BACKUP_SUFFIX = ".masons-mark-backup"
 
 
 def default_command() -> list[str]:
@@ -41,34 +42,40 @@ def _runner(cmd: list[str]) -> str:
     )
 
 
+def _pre_commit_body(call: str) -> str:
+    return (
+        f"out=$({call} guard-amend --parent-pid \"$PPID\"); rc=$?\n"
+        "if [ \"$rc\" -eq 1 ] && [ \"$out\" = refuse ]; then exit 1; fi\n"
+        f"out=$({call} guard-staged); rc=$?\n"
+        "if [ \"$rc\" -eq 1 ] && [ \"$out\" = refuse ]; then exit 1; fi\n"
+    )
+
+
 def shim_text(name: str, cmd: list[str]) -> str:
     head = (
         "#!/bin/sh\n"
-        f"{MARKER} ({name}). Written by `masons-mark install`; safe to delete.\n"
+        f"{MARKER} ({name}). Written by `masons-mark install`; remove with\n"
+        "# `masons-mark uninstall`.\n"
         "# Fail-open: a commit is blocked only on exit status 1 AND the token `refuse`\n"
         "# on stdout, so a crash, a missing install or an import error never blocks.\n"
     )
     if name == "pre-commit":
-        body = (
-            "out=$(mm guard-amend --parent-pid \"$PPID\"); rc=$?\n"
-            "[ \"$rc\" -eq 1 ] && [ \"$out\" = refuse ] && exit 1\n"
-            "out=$(mm guard-staged); rc=$?\n"
-            "[ \"$rc\" -eq 1 ] && [ \"$out\" = refuse ] && exit 1\n"
-            "exit 0\n"
-        )
+        body = _pre_commit_body("mm") + "exit 0\n"
+    elif name == "post-commit":
+        body = "mm settle --parent-pid \"$PPID\" >/dev/null 2>&1 || true\nexit 0\n"
     else:
-        body = "mm settle >/dev/null 2>&1 || true\nexit 0\n"
+        body = "mm settle-rewrite \"$1\" >/dev/null 2>&1 || true\nexit 0\n"
     return head + _runner(cmd) + body
 
 
 def hook_lines(name: str) -> str:
-    """The lines to add to an existing hook that masons-mark should leave in place."""
+    """The lines to add to an existing hook that masons-mark should leave in place.
+    Each line ends in a successful status, so appending them never fails your hook."""
     if name == "pre-commit":
-        return ('out=$(masons-mark guard-amend --parent-pid "$PPID"); rc=$?; '
-                '[ "$rc" -eq 1 ] && [ "$out" = refuse ] && exit 1\n'
-                'out=$(masons-mark guard-staged); rc=$?; '
-                '[ "$rc" -eq 1 ] && [ "$out" = refuse ] && exit 1')
-    return "masons-mark settle >/dev/null 2>&1 || true"
+        return _pre_commit_body("masons-mark").rstrip("\n")
+    if name == "post-commit":
+        return 'masons-mark settle --parent-pid "$PPID" >/dev/null 2>&1 || true'
+    return 'masons-mark settle-rewrite "$1" >/dev/null 2>&1 || true'
 
 
 def claude_settings(cmd: list[str] | None = None) -> dict:
@@ -95,16 +102,39 @@ def _inside(path: Path, root: Path) -> bool:
         return False
 
 
-def install(repo: Path, *, force: bool = False, cmd: list[str] | None = None) -> int:
+def _hooks_dir(repo: Path) -> tuple[Path, Path, Path] | None:
     top = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()
     if not top:
-        print("masons-mark install: not inside a git repository", file=sys.stderr)
-        return 2
+        return None
     top_path = Path(top)
     raw = _git(top_path, "rev-parse", "--git-path", "hooks").stdout.strip()
     hooks_dir = Path(raw) if os.path.isabs(raw) else top_path / raw
     common = Path(_git(top_path, "rev-parse", "--git-common-dir").stdout.strip())
     common = common if common.is_absolute() else top_path / common
+    return top_path, hooks_dir, common
+
+
+def _ours(target: Path) -> bool:
+    return (target.is_file() and not target.is_symlink()
+            and MARKER in target.read_text(errors="replace"))
+
+
+def _write_atomic(target: Path, text: str) -> None:
+    """Replace `target` without following a symlink at that name."""
+    tmp = target.with_name(f".{target.name}.masons-mark.tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, target)
+
+
+def install(repo: Path, *, force: bool = False, cmd: list[str] | None = None) -> int:
+    found = _hooks_dir(repo)
+    if found is None:
+        print("masons-mark install: not inside a git repository", file=sys.stderr)
+        return 2
+    top_path, hooks_dir, common = found
     if not (_inside(hooks_dir, top_path) or _inside(hooks_dir, common)) and not force:
         print(f"masons-mark install: the hooks directory is {hooks_dir} (from core.hooksPath),\n"
               "  which is outside this repository. Writing there would affect every repository\n"
@@ -118,23 +148,56 @@ def install(repo: Path, *, force: bool = False, cmd: list[str] | None = None) ->
     refused = []
     for name in HOOKS:
         target = hooks_dir / name
-        if target.exists() and MARKER not in target.read_text(errors="replace"):
+        present = target.exists() or target.is_symlink()
+        if present and not _ours(target):
             if not force:
                 refused.append(name)
                 continue
-            backup = target.with_name(name + ".masons-mark-backup")
-            shutil.copy2(target, backup)
+            backup = target.with_name(name + BACKUP_SUFFIX)
+            if backup.exists() or backup.is_symlink():
+                print(f"masons-mark install: {backup} already exists; not overwriting it. "
+                      f"Move it away and retry.", file=sys.stderr)
+                return 1
+            os.rename(target, backup)  # a symlink is kept as a symlink, never followed
             print(f"masons-mark install: kept your old {name} as {backup}", file=sys.stderr)
-        target.write_text(shim_text(name, cmd))
-        target.chmod(0o755)
+        _write_atomic(target, shim_text(name, cmd))
         print(f"masons-mark install: wrote {target}")
     if refused:
         for name in refused:
             print(f"masons-mark install: {hooks_dir / name} exists and was not written by "
                   "masons-mark.\n  Add these lines to it, or re-run with --force (your hook is "
-                  f"kept as {name}.masons-mark-backup):\n    "
+                  f"kept as {name}{BACKUP_SUFFIX}):\n    "
                   + hook_lines(name).replace("\n", "\n    "), file=sys.stderr)
         return 1
     print("\nFor Claude Code, merge this into .claude/settings.json (or ~/.claude/settings.json):")
-    print(json.dumps(claude_settings(), indent=2))
+    print(json.dumps(claude_settings(cmd), indent=2))
+    return 0
+
+
+def uninstall(repo: Path) -> int:
+    """Remove the shims masons-mark wrote, putting back any hook they replaced. Hooks
+    masons-mark did not write are left alone. Ownership records are kept; the command
+    says where they are."""
+    found = _hooks_dir(repo)
+    if found is None:
+        print("masons-mark uninstall: not inside a git repository", file=sys.stderr)
+        return 2
+    _top, hooks_dir, common = found
+    for name in HOOKS:
+        target = hooks_dir / name
+        backup = target.with_name(name + BACKUP_SUFFIX)
+        if _ours(target):
+            target.unlink()
+            if backup.exists() or backup.is_symlink():
+                os.rename(backup, target)
+                print(f"masons-mark uninstall: restored your earlier {name}")
+            else:
+                print(f"masons-mark uninstall: removed {target}")
+        elif target.exists():
+            print(f"masons-mark uninstall: left {target} alone (not written by masons-mark; "
+                  "remove any masons-mark lines from it yourself)")
+    state = os.environ.get("MASONS_MARK_STATE_DIR") or str(common / "masons-mark")
+    print(f"masons-mark uninstall: ownership records are kept in {state}; delete that "
+          "directory to remove them. Remove the `masons-mark hook` entries from your agent "
+          "settings (for Claude Code, .claude/settings.json) as well.")
     return 0

@@ -14,7 +14,12 @@ work by accident.
 - Another session's staged files riding along in a commit (the commit command builds
   each commit in a private index).
 - `git commit --amend` rewriting a commit that another session made, or a commit that
-  is already on a remote.
+  is already on a remote-tracking branch (a push by URL that updates no local
+  `origin/...` ref is not seen).
+- A commit that silently reverts a commit made a moment earlier (the commit command
+  refuses when HEAD moves under it).
+- A wrong file being committed when two sessions' changes cannot be told apart (the
+  commit command refuses rather than guessing).
 - Attribution drift: a committed line's credit is retired, so it cannot be handed to the
   next identical line someone writes.
 
@@ -28,14 +33,20 @@ work by accident.
 - **Unattributed edits.** Changes made by shell commands, formatters, scripts or editors
   without a hook are recorded as unknown until someone claims them. A claim is trusted.
 - **Tampering with state.** Ownership records live in `<git common dir>/masons-mark/`
-  (mode 0700). Anyone who can write there can change them.
+  (mode 0700). Anyone who can write there can change them. A state directory that is a
+  symlink or belongs to another user is refused. A damaged record is treated as
+  unknown ownership, never as the next editor's.
+- **Unidentified committers.** A plain `git commit` with no session identity passes the
+  guards, because it may be a person at a terminal. The commit command refuses such a
+  caller in a file a live session is editing.
 - **Mistakes the split cannot see.** The split matches lines by text; see Known limits
   in the README.
 
 ## Data it stores
 
 Line hashes (a truncated SHA-1 of each changed line, prefixed by `+` or `-`), path
-hashes, session ids, commit ids and timestamps. It never stores file content or paths
+hashes, session ids, commit ids and timestamps. Symlinks are hashed by their target
+name and never read through. It never stores file content or paths
 in clear text. The state directory is inside `.git`, so it is never committed.
 
 ## Reporting a problem

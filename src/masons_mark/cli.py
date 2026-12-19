@@ -21,21 +21,25 @@ commands:
   status                       list other sessions and the files they have open lines in
   claim <path>...              take ownership of unattributed lines (your own shell edits)
   install [--force]            write the git hook shims; print the Claude Code settings
+  uninstall                    remove the git hook shims (restoring any hook they replaced)
   hook                         agent hook entry: reads a Claude Code hook payload on stdin
   guard-staged                 pre-commit: refuse another live session's staged lines
   guard-amend [--parent-pid N] pre-commit: refuse amending a HEAD this session did not make
-  settle                       post-commit: record the commit's owner and retire its credits
+  settle [--parent-pid N]      post-commit: record the commit's owner and retire its credits
+  settle-rewrite <kind>        post-rewrite: settle an amendment (old/new pairs on stdin)
 
-Session identity: MASONS_MARK_SESSION, else CODEX_SESSION_ID, else CLAUDE_CODE_SESSION_ID.
+Session identity: MASONS_MARK_SESSION, else the hook payload's session_id, else
+CODEX_SESSION_ID, else CLAUDE_CODE_SESSION_ID.
 """
 
-HOOK_COMMANDS = {"hook", "guard-staged", "guard-amend", "settle"}
+HOOK_COMMANDS = {"hook", "guard-staged", "guard-amend", "settle", "settle-rewrite"}
 
 
 def _toplevel() -> Path | None:
-    out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+    out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
                          timeout=30)
-    return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+    top = L._dec(out.stdout).strip("\n")
+    return Path(top) if out.returncode == 0 and top else None
 
 
 def _verdict(rc: int) -> int:
@@ -44,6 +48,12 @@ def _verdict(rc: int) -> int:
     if rc == L.EXIT_REFUSED:
         print("refuse")
     return rc
+
+
+def _parent_pid(args: list[str]) -> int | None:
+    if args[:1] == ["--parent-pid"] and len(args) > 1:
+        return int(args[1])
+    return None
 
 
 def _run(cmd: str, args: list[str]) -> int:
@@ -58,12 +68,14 @@ def _run(cmd: str, args: list[str]) -> int:
     if cmd == "commit":
         from .commit import run
         return run(args)
-    if cmd == "install":
-        from .install import install
-        unknown = [a for a in args if a != "--force"]
+    if cmd in ("install", "uninstall"):
+        from .install import install, uninstall
+        unknown = [a for a in args if a != "--force" or cmd == "uninstall"]
         if unknown:
-            print(f"masons-mark install: unknown argument {unknown[0]}", file=sys.stderr)
+            print(f"masons-mark {cmd}: unknown argument {unknown[0]}", file=sys.stderr)
             return 2
+        if cmd == "uninstall":
+            return uninstall(Path.cwd())
         return install(Path.cwd(), force="--force" in args)
     repo = _toplevel()
     if repo is None:
@@ -75,15 +87,18 @@ def _run(cmd: str, args: list[str]) -> int:
     if cmd == "guard-staged":
         return _verdict(L.guard_staged(repo, me))
     if cmd == "guard-amend":
-        pid = None
-        if args[:1] == ["--parent-pid"] and len(args) > 1:
-            pid = int(args[1])
+        pid = _parent_pid(args)
         if pid is not None and not L.parent_is_amend(pid):
             return 0
         return _verdict(L.guard_amend(repo, me))
     if cmd == "settle":
         if not L.is_off():
-            L.record_commit(repo, me)
+            pid = _parent_pid(args)
+            L.record_commit(repo, me, amend=pid is not None and L.parent_is_amend(pid))
+        return 0
+    if cmd == "settle-rewrite":
+        if not L.is_off():
+            L.settle_rewrite(repo, me, args[0] if args else "", sys.stdin.read())
         return 0
     if cmd == "status":
         print(L.status(repo, me))
@@ -98,11 +113,11 @@ def _run(cmd: str, args: list[str]) -> int:
             print("masons-mark claim: name at least one path", file=sys.stderr)
             return 2
         for raw in args:
-            full = (Path.cwd() / raw).resolve()
-            try:
-                rel = str(full.relative_to(repo.resolve()))
-            except ValueError:
-                print(f"masons-mark claim: {raw} is outside this repository", file=sys.stderr)
+            rel = os.path.relpath(os.path.normpath(os.path.join(os.path.realpath(Path.cwd()), raw)),
+                                  os.path.realpath(repo))
+            if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
+                print(f"masons-mark claim: {raw} is not a file inside this repository",
+                      file=sys.stderr)
                 return 2
             n = L.claim(repo, rel, me)
             print(f"masons-mark: {rel}: {n} unattributed line(s) now belong to "

@@ -1,25 +1,29 @@
 """Line-level edit ownership for several sessions sharing one git working tree.
 
-The model, in four rules:
+The model, in five rules:
 
 * An edit is observed as the change it made on disk: the HEAD-to-worktree diff of the
   file before and after the tool call. The tool's own description of the edit is never
   used, because edit tools repeat unchanged context and patches carry context lines, so
   payload text over-claims.
 * A line belongs to the session whose tool call made it appear, for exactly as long as
-  it stays uncommitted. It leaves the HEAD-to-worktree diff the moment a commit carries
-  it, so ownership needs no expiry clock. The post-commit hook also retires the
-  committed lines' credits (``settle_commit``): a record left holding them would hand
-  them to the next identical line anyone writes.
+  it stays uncommitted (in the working tree or staged in the shared index). It leaves the
+  diff the moment a commit carries it, so ownership needs no expiry clock. The
+  post-commit hook also retires the committed lines' credits (``settle_commit``).
 * At commit time a file shared with another live session is split. Each session
   commits only its own lines (``masons_mark.commit``), and the pre-commit guard refuses
   a plain ``git commit`` that would carry another live session's lines.
+* When the split cannot be sure what the result should be, it refuses instead of
+  guessing: two sessions' changes inside one replacement, a missing final newline, a
+  binary or symlink, or a file someone staged by hand. Edits whose hook calls overlap in
+  time are recorded as unknown, not credited to whichever hook ran first.
 * ``git commit --amend`` is refused when HEAD is not this session's own unpushed
   commit, because a concurrent commit can land on top of yours seconds before you amend.
 
-Contract for a hot-path hook: standard library only, every entry point fails open on an
-internal error, and only a positive foreign-ownership finding ever blocks (exit 1). No
-file content is stored; line keys are truncated SHA-1 hashes.
+Contract for a hot-path hook: standard library only, every hook entry point fails open
+on an internal error, and only a positive foreign-ownership finding ever blocks (exit 1).
+The explicit commit command is the opposite: when it cannot establish ownership it
+commits nothing. No file content is stored; line keys are truncated SHA-1 hashes.
 
 State lives in ``<git common dir>/masons-mark/`` (mode 0700), or in
 ``$MASONS_MARK_STATE_DIR`` when set.
@@ -33,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import stat as stat_mod
 import subprocess
 import sys
 import time
@@ -43,21 +48,39 @@ from pathlib import Path
 
 UNKNOWN = "?"
 DEFAULT_LIVE_TTL_SECS = 6 * 3600
+PENDING_TTL_SECS = 120          # an edit hook pair (before/after) is open at most this long
 EXIT_REFUSED = 1  # the ONLY code a caller treats as a block; anything else is fail-open
 DIRTY_SCAN_CAP = 300
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit"})
+EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "apply_patch"})
+PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$",
+                           re.M)
 SHELL_TOOLS = frozenset({"Bash"})
 COMMIT_HINT = "masons-mark commit -m <message> -- <paths>"
+IDENTITY_VARS = ("MASONS_MARK_SESSION", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+
+
+class Unsplittable(Exception):
+    """The split cannot know what the committed file should be, so it refuses."""
 
 
 # ── configuration from the environment ───────────────────────────────────────
 
 
-def current_session(env: Mapping[str, str] | None = None) -> str:
-    """The calling session's id. Empty means unknown, and an unknown caller owns nothing."""
+def current_session(env: Mapping[str, str] | None = None, payload_id: str = "") -> str:
+    """The calling session's id. Empty means unknown, and an unknown caller owns nothing.
+
+    One order everywhere (edit hook, git hooks, commit command): an explicit
+    MASONS_MARK_SESSION wins, then the id an agent put in its hook payload, then the
+    agent's own exported variable."""
     env = os.environ if env is None else env
-    for name in ("MASONS_MARK_SESSION", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+    explicit = (env.get("MASONS_MARK_SESSION") or "").strip()
+    if explicit:
+        return explicit
+    if payload_id.strip():
+        return payload_id.strip()
+    for name in IDENTITY_VARS[1:]:
         value = (env.get(name) or "").strip()
         if value:
             return value
@@ -97,11 +120,33 @@ def _adopted(session: str, adopt: list[str]) -> bool:
 # ── git helpers ──────────────────────────────────────────────────────────────
 
 
-def _git(repo: Path, *args: str, env: Mapping[str, str] | None = None,
-         check: bool = False, binary: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
-                          text=not binary, env=dict(env) if env is not None else None,
-                          check=check, timeout=30)
+def _dec(data: bytes | None) -> str:
+    return (data or b"").decode("utf-8", "surrogateescape")
+
+
+def _enc(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")
+
+
+def _git(repo: Path, *args: str, env: Mapping[str, str] | None = None, check: bool = False,
+         binary: bool = False, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+    """Run git with literal pathspecs and byte-exact output.
+
+    Output is decoded as UTF-8 with surrogate escapes and WITHOUT newline translation, so
+    carriage returns and non-UTF-8 file names survive a round trip."""
+    genv = dict(os.environ if env is None else env)
+    genv["GIT_LITERAL_PATHSPECS"] = "1"
+    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=genv,
+                         input=input_bytes, timeout=30)
+    if check and out.returncode != 0:
+        raise subprocess.CalledProcessError(out.returncode, out.args, out.stdout, out.stderr)
+    if binary:
+        return out
+    return subprocess.CompletedProcess(out.args, out.returncode, _dec(out.stdout), _dec(out.stderr))
+
+
+def _nul(text: str) -> list[str]:
+    return [p for p in text.split("\0") if p]
 
 
 def repo_of(path: Path) -> Path | None:
@@ -109,13 +154,14 @@ def repo_of(path: Path) -> Path | None:
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     out = _git(probe, "rev-parse", "--show-toplevel")
-    return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+    top = out.stdout.strip("\n")
+    return Path(top) if out.returncode == 0 and top else None
 
 
 @functools.lru_cache(maxsize=64)
 def _common_dir(repo: str) -> Path:
     out = _git(Path(repo), "rev-parse", "--git-common-dir")
-    raw = out.stdout.strip()
+    raw = out.stdout.strip("\n")
     if out.returncode != 0 or not raw:
         raise RuntimeError(f"not a git repository: {repo}")
     path = Path(raw)
@@ -126,23 +172,94 @@ def git_common_dir(repo: Path) -> Path:
     return _common_dir(str(repo))
 
 
+def _no_index_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    return {k: v for k, v in (os.environ if env is None else env).items() if k != "GIT_INDEX_FILE"}
+
+
+@functools.lru_cache(maxsize=64)
+def _shared_index_path(repo: str) -> str:
+    raw = _git(Path(repo), "rev-parse", "--git-path", "index", env=_no_index_env()).stdout.strip("\n")
+    return raw if os.path.isabs(raw) else os.path.join(repo, raw)
+
+
+def shared_index_env(repo: Path, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """An environment whose git calls read the repository's own (shared) index."""
+    return {**_no_index_env(env), "GIT_INDEX_FILE": _shared_index_path(str(repo))}
+
+
+def head_sha(repo: Path, env: Mapping[str, str] | None = None) -> str:
+    return _git(repo, "rev-parse", "--verify", "-q", "HEAD", env=env).stdout.strip()
+
+
+def base_rev(repo: Path) -> str:
+    """HEAD, or the empty tree on a branch with no commits yet."""
+    return head_sha(repo) or EMPTY_TREE
+
+
+def _tree_entry(repo: Path, rel: str, rev: str) -> tuple[str, str] | None:
+    """(mode, sha) of `rel` in `rev`, or None when absent."""
+    if rev == EMPTY_TREE:
+        return None
+    out = _git(repo, "ls-tree", "-z", rev, "--", rel).stdout
+    for rec in _nul(out):
+        meta, _, path = rec.partition("\t")
+        if path == rel:
+            mode, _kind, sha = meta.split()
+            return mode, sha
+    return None
+
+
 def _in_head(repo: Path, rel: str, rev: str = "HEAD") -> bool:
     return _git(repo, "cat-file", "-e", f"{rev}:{rel}").returncode == 0
+
+
+def operation_in_progress(repo: Path) -> str:
+    """A merge, rebase, cherry-pick or revert that a commit would interact with."""
+    git_dir = _git(repo, "rev-parse", "--absolute-git-dir").stdout.strip("\n")
+    if not git_dir:
+        return ""
+    names = {"MERGE_HEAD": "a merge", "CHERRY_PICK_HEAD": "a cherry-pick",
+             "REVERT_HEAD": "a revert", "rebase-merge": "a rebase", "rebase-apply": "a rebase"}
+    for name, what in names.items():
+        if os.path.exists(os.path.join(git_dir, name)):
+            return what
+    return ""
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
 
 
-def state_dir(repo: Path) -> Path:
-    """Where this repository's ownership records live. Created on first use, mode 0700."""
+def state_root(repo: Path) -> Path:
+    """Where this repository's ownership records live. Never creates anything."""
     override = os.environ.get("MASONS_MARK_STATE_DIR")
-    root = Path(override) if override else git_common_dir(repo) / "masons-mark"
+    return Path(override) if override else git_common_dir(repo) / "masons-mark"
+
+
+@functools.lru_cache(maxsize=64)
+def _ensure_root(root: str, is_override: bool) -> None:
+    path = Path(root)
+    if path.is_symlink():
+        raise RuntimeError(f"state directory {root} is a symlink; refusing to use it")
+    if not path.exists():
+        path.mkdir(parents=True, mode=0o700)
+    elif not path.is_dir():
+        raise RuntimeError(f"state directory {root} is not a directory")
+    elif not is_override:
+        os.chmod(path, 0o700)
+    if path.stat().st_uid != os.getuid():
+        raise RuntimeError(f"state directory {root} belongs to another user")
     for sub in ("files", "live", "commits", "warned"):
-        (root / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(root, 0o700)
-    except OSError:
-        pass
+        child = path / sub
+        if child.is_symlink():
+            raise RuntimeError(f"{child} is a symlink; refusing to use it")
+        child.mkdir(exist_ok=True, mode=0o700)
+
+
+def state_dir(repo: Path) -> Path:
+    """The state directory, created on first use (mode 0700). An existing directory named
+    by MASONS_MARK_STATE_DIR is used as it is: its permissions are never changed."""
+    root = state_root(repo)
+    _ensure_root(str(root), bool(os.environ.get("MASONS_MARK_STATE_DIR")))
     return root
 
 
@@ -155,7 +272,7 @@ def line_key(sign: str, text: str) -> str:
 
 
 def _record_path(repo: Path, rel: str) -> Path:
-    return state_dir(repo) / "files" / (_digest(str(repo), rel) + ".json")
+    return state_root(repo) / "files" / (_digest(str(repo), rel) + ".json")
 
 
 def touch_live(repo: Path, session: str) -> None:
@@ -166,7 +283,7 @@ def touch_live(repo: Path, session: str) -> None:
 
 def last_seen(repo: Path, session: str) -> float | None:
     try:
-        return (state_dir(repo) / "live" / _digest(session)).stat().st_mtime
+        return (state_root(repo) / "live" / _digest(session)).stat().st_mtime
     except OSError:
         return None
 
@@ -213,47 +330,106 @@ class Hunk:
     old_len: int
     minus: list[str] = field(default_factory=list)
     plus: list[str] = field(default_factory=list)
+    new_start: int = 0
+    new_len: int = 0
+    old_no_eol: bool = False   # the old side's last line has no final newline
+    new_no_eol: bool = False
+
+
+DIFF_FLAGS = ("-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+              "--ignore-submodules=none")
 
 
 def _parse_hunks(diff_text: str) -> tuple[list[Hunk], bool]:
+    """Parse `git diff -U0` output. Inside a hunk every line is content, counted against
+    the header's lengths, so a source line such as `-- comment` or `++i` is never
+    mistaken for a file header."""
     hunks: list[Hunk] = []
     binary = False
+    old_left = new_left = 0
+    last = ""
     for raw in diff_text.split("\n"):
+        if raw.startswith("\\") and hunks:
+            if last == "-":
+                hunks[-1].old_no_eol = True
+            elif last == "+":
+                hunks[-1].new_no_eol = True
+            continue
+        if old_left > 0 or new_left > 0:
+            if raw.startswith("-") and old_left > 0:
+                hunks[-1].minus.append(raw[1:])
+                old_left -= 1
+                last = "-"
+                continue
+            if raw.startswith("+") and new_left > 0:
+                hunks[-1].plus.append(raw[1:])
+                new_left -= 1
+                last = "+"
+                continue
+            if raw.startswith(" "):
+                old_left, new_left, last = old_left - 1, new_left - 1, " "
+                continue
+            raise ValueError("unexpected line inside a diff hunk")
         if raw.startswith("Binary files ") or raw.startswith("GIT binary patch"):
             binary = True
+            continue
         m = HUNK_RE.match(raw)
         if m:
-            hunks.append(Hunk(int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)))
-            continue
-        if not hunks or raw.startswith("\\"):
-            continue
-        if raw.startswith("-") and not raw.startswith("--- "):
-            hunks[-1].minus.append(raw[1:])
-        elif raw.startswith("+") and not raw.startswith("+++ "):
-            hunks[-1].plus.append(raw[1:])
+            old_len = int(m.group(2)) if m.group(2) is not None else 1
+            new_len = int(m.group(4)) if m.group(4) is not None else 1
+            hunks.append(Hunk(int(m.group(1)), old_len, new_start=int(m.group(3)),
+                              new_len=new_len))
+            old_left, new_left, last = old_len, new_len, ""
+    if old_left > 0 or new_left > 0:
+        raise ValueError("truncated diff hunk")
     return hunks, binary
 
 
+def _kind(full: Path) -> str:
+    try:
+        st = full.lstat()
+    except OSError:
+        return "missing"
+    if stat_mod.S_ISLNK(st.st_mode):
+        return "link"
+    if stat_mod.S_ISDIR(st.st_mode):
+        return "dir"
+    return "file" if stat_mod.S_ISREG(st.st_mode) else "other"
+
+
 def worktree_hunks(repo: Path, rel: str) -> tuple[list[Hunk], bool]:
-    """HEAD-to-worktree hunks for one path; an untracked file is one all-plus hunk."""
+    """HEAD-to-worktree hunks for one path; an untracked file is one all-plus hunk.
+
+    A symlink, a submodule or anything that is not a regular file is reported as binary:
+    it has no lines to split."""
     full = repo / rel
-    if not _in_head(repo, rel):
-        if not full.is_file():
+    kind = _kind(full)
+    base = base_rev(repo)
+    entry = _tree_entry(repo, rel, base)
+    if kind in ("link", "dir", "other") or (entry and entry[0] in ("120000", "160000")):
+        return [], True
+    if entry is None:
+        if kind != "file":
             return [], False
         data = full.read_bytes()
         if b"\0" in data[:8192]:
             return [], True
-        lines = data.decode("utf-8", "surrogateescape").split("\n")
-        if lines and lines[-1] == "":
+        if not data:
+            return [], False
+        text = _dec(data)
+        lines = text.split("\n")
+        no_eol = lines[-1] != ""
+        if not no_eol:
             lines.pop()
-        return [Hunk(0, 0, [], lines)], False
-    out = _git(repo, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "HEAD", "--", rel)
+        return [Hunk(0, 0, [], lines, new_start=1, new_len=len(lines), new_no_eol=no_eol)], False
+    out = _git(repo, "diff", *DIFF_FLAGS, base, "--", rel)
     return _parse_hunks(out.stdout)
 
 
 def staged_hunks(repo: Path, rel: str, env: Mapping[str, str] | None = None) -> tuple[list[Hunk], bool]:
-    out = _git(repo, "diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
-               "HEAD", "--", rel, env=env)
+    """Base-to-index hunks for one path, for the index named by `env` (GIT_INDEX_FILE)."""
+    head = head_sha(repo, env=env) or EMPTY_TREE
+    out = _git(repo, "diff", "--cached", *DIFF_FLAGS, head, "--", rel, env=env)
     return _parse_hunks(out.stdout)
 
 
@@ -268,42 +444,78 @@ def _keys(hunks: Iterable[Hunk]) -> Counter:
 
 
 def _binary_key(repo: Path, rel: str) -> str:
+    full = repo / rel
     try:
-        return "~" + hashlib.sha1((repo / rel).read_bytes()).hexdigest()[:20]
+        if full.is_symlink():
+            return "~" + hashlib.sha1(_enc("link:" + os.readlink(full))).hexdigest()[:20]
+        if full.is_dir():
+            return "~dir"
+        return "~" + hashlib.sha1(full.read_bytes()).hexdigest()[:20]
     except OSError:
         return "~deleted"
+
+
+def _worktree_keys(repo: Path, rel: str) -> Counter:
+    hunks, binary = worktree_hunks(repo, rel)
+    if binary:
+        return Counter({_binary_key(repo, rel): 1})
+    return _keys(hunks)
+
+
+def _staged_keys(repo: Path, rel: str) -> Counter:
+    """Keys staged in the SHARED index. A staged line stays owned even after its author
+    restores the working file, so a plain commit cannot ship it unprotected."""
+    env = shared_index_env(repo)
+    if _git(repo, "diff", "--cached", "--quiet", base_rev(repo), "--", rel, env=env).returncode != 1:
+        return Counter()
+    hunks, binary = staged_hunks(repo, rel, env=env)
+    return Counter({"~staged": 1}) if binary else _keys(hunks)
 
 
 # ── observation ──────────────────────────────────────────────────────────────
 
 
 class _FileState:
-    """Per-path ownership record: key -> owners, one entry per occurrence, oldest first."""
+    """Per-path ownership record: key -> owners, one entry per occurrence, oldest first.
+
+    A separate lock file serializes readers and writers; a write goes to a temporary
+    file that replaces the record atomically, so an interrupted hook never leaves a
+    half-written record behind. A record that cannot be parsed is reported as corrupt."""
 
     def __init__(self, repo: Path, rel: str) -> None:
+        state_dir(repo)
         self.path = _record_path(repo, rel)
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
         self.repo, self.rel = repo, rel
         self._fh = None
+        self.corrupt = False
         self.data: dict = {"path_hash": _digest(rel), "lines": {}, "stat": None}
 
     def __enter__(self) -> _FileState:
-        self._fh = open(self.path, "a+", encoding="utf-8")
+        self._fh = open(self.lock_path, "a", encoding="utf-8")
         fcntl.flock(self._fh, fcntl.LOCK_EX)
-        self._fh.seek(0)
-        raw = self._fh.read()
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raw = ""
         if raw.strip():
             try:
-                self.data = json.loads(raw)
+                data = json.loads(raw)
+                if isinstance(data, dict) and isinstance(data.get("lines", {}), dict):
+                    self.data = data
+                else:
+                    self.corrupt = True
             except ValueError:
-                pass
+                self.corrupt = True
         return self
 
     def save(self) -> None:
-        assert self._fh is not None
-        self._fh.seek(0)
-        self._fh.truncate()
-        json.dump(self.data, self._fh, separators=(",", ":"))
-        self._fh.flush()
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self.data, fh, separators=(",", ":"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.path)
 
     def __exit__(self, *exc: object) -> None:
         if self._fh is not None:
@@ -313,26 +525,48 @@ class _FileState:
 
 def _stat_sig(full: Path) -> list[int] | None:
     try:
-        st = full.stat()
+        st = full.lstat()
         return [st.st_mtime_ns, st.st_size]
     except OSError:
         return None
 
 
-def observe(repo: Path, rel: str, owner: str) -> dict[str, list[str]]:
-    """Reconcile the recorded owners with the file's current diff; new lines go to `owner`."""
-    hunks, binary = worktree_hunks(repo, rel)
-    current = Counter({_binary_key(repo, rel): 1}) if binary else _keys(hunks)
+def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str = ""
+            ) -> dict[str, list[str]]:
+    """Reconcile the recorded owners with the file's current diff; new lines go to `owner`.
+
+    The diff is read while holding the record's lock, so a slower observer can never
+    overwrite a newer record with an older snapshot. `phase` is "pre" or "post" for an
+    edit tool's hook pair: a "post" whose edit overlapped another session's open edit of
+    the same file records its new lines as unknown, because either session may have
+    written them."""
     with _FileState(repo, rel) as state:
-        lines: dict[str, list[str]] = state.data.get("lines") or {}
+        worktree = _worktree_keys(repo, rel)
+        staged = _staged_keys(repo, rel)
+        lines: dict[str, list[str]] = {} if state.corrupt else (state.data.get("lines") or {})
+        now = time.time()
+        pending = {s: t for s, t in (state.data.get("pending") or {}).items()
+                   if isinstance(t, (int, float)) and now - t < PENDING_TTL_SECS}
+        if phase == "post" and session:
+            if any(s != session for s in pending):
+                owner = UNKNOWN
+            pending.pop(session, None)
+        if state.corrupt:
+            owner = UNKNOWN
         merged: dict[str, list[str]] = {}
-        for key, count in current.items():
+        for key in set(worktree) | set(staged):
+            count = max(worktree[key], staged[key])
             owners = list(lines.get(key, []))[:count]
-            owners.extend([owner] * (count - len(owners)))
+            fresh = max(0, worktree[key] - len(owners))   # new in the working file: the editor's
+            owners.extend([owner] * fresh)
+            owners.extend([UNKNOWN] * (count - len(owners)))  # seen only staged: nobody's yet
             merged[key] = owners
+        if phase == "pre" and session:
+            pending[session] = now
         state.data["lines"] = merged
+        state.data["pending"] = pending
         state.data["stat"] = _stat_sig(repo / rel)
-        state.data["updated"] = time.time()
+        state.data["updated"] = now
         state.save()
     if owner != UNKNOWN:
         touch_live(repo, owner)
@@ -359,7 +593,7 @@ def claim(repo: Path, rel: str, me: str) -> int:
 def recorded_stat(repo: Path, rel: str) -> list[int] | None:
     try:
         return json.loads(_record_path(repo, rel).read_text(encoding="utf-8")).get("stat")
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         return None
 
 
@@ -367,10 +601,13 @@ def has_state(repo: Path, rel: str) -> bool:
     return _record_path(repo, rel).exists()
 
 
-def dirty_paths(repo: Path) -> list[str]:
-    out = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+def dirty_paths(repo: Path, cap: int | None = DIRTY_SCAN_CAP) -> tuple[list[str], bool]:
+    """Dirty paths (files and symlinks; never submodule directories), those with an
+    ownership record first. Returns (paths, truncated)."""
+    out = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+               "--ignore-submodules=all")
     if out.returncode != 0:
-        return []
+        return [], False
     entries = out.stdout.split("\0")
     paths: list[str] = []
     i = 0
@@ -382,16 +619,19 @@ def dirty_paths(repo: Path) -> list[str]:
         status, rel = entry[:2], entry[3:]
         if "R" in status or "C" in status:
             i += 1  # the rename source follows as its own NUL field
-        if rel.endswith("/"):
+        if rel.endswith("/") or _kind(repo / rel) == "dir":
             continue
         paths.append(rel)
-    return paths[:DIRTY_SCAN_CAP]
+    paths.sort(key=lambda p: not has_state(repo, p))
+    if cap is not None and len(paths) > cap:
+        return paths[:cap], True
+    return paths, False
 
 
 def scan_after_shell(repo: Path, owner: str) -> list[str]:
     """After a shell call: attribute every dirty file whose bytes moved since last seen."""
     changed = []
-    for rel in dirty_paths(repo):
+    for rel in dirty_paths(repo)[0]:
         if _stat_sig(repo / rel) != recorded_stat(repo, rel):
             observe(repo, rel, owner)
             changed.append(rel)
@@ -459,37 +699,59 @@ def _describe_foreign(repo: Path, v: Verdict) -> str:
 
 
 def own_content(repo: Path, rel: str, allowed: Counter) -> bytes:
-    """HEAD's text with only the allowed diff lines applied (first occurrences win)."""
-    head = _git(repo, "show", f"HEAD:{rel}", binary=True).stdout.decode("utf-8", "surrogateescape")
+    """HEAD's text with only the allowed diff lines applied (first occurrences win).
+
+    Raises Unsplittable when the result cannot be known: a replacement hunk (lines
+    removed and lines added together) that mixes this session's change with another's,
+    because a line-text ledger cannot tell which added line replaced which removed one;
+    or a file whose last line has no final newline."""
+    base = base_rev(repo)
+    head = _dec(_git(repo, "show", f"{base}:{rel}", binary=True, check=True).stdout) \
+        if base != EMPTY_TREE else ""
+    if head and not head.endswith("\n"):
+        raise Unsplittable("its committed version has no final newline")
     head_lines = head.split("\n")
-    trailing_newline = head.endswith("\n")
-    if trailing_newline:
+    if head:
         head_lines.pop()
-    hunks, _ = worktree_hunks(repo, rel)
+    hunks, binary = worktree_hunks(repo, rel)
+    if binary:
+        raise Unsplittable("it is binary, a symlink or a submodule")
     budget = Counter(allowed)
     out: list[str] = []
     cursor = 0  # index into head_lines
     for h in hunks:
+        if h.old_no_eol or h.new_no_eol:
+            raise Unsplittable("its last line has no final newline")
         start = h.old_start - 1 if h.old_len > 0 else h.old_start
         out.extend(head_lines[cursor:start])
-        for idx, line in enumerate(h.minus):
+        take_minus = []
+        for line in h.minus:
             key = line_key("-", line)
-            if budget[key] > 0:
-                budget[key] -= 1  # deletion is ours: drop the HEAD line
-            else:
-                out.append(head_lines[start + idx])
-        for line in h.plus:
-            key = line_key("+", line)
+            take_minus.append(budget[key] > 0)
             if budget[key] > 0:
                 budget[key] -= 1
+        take_plus = []
+        for line in h.plus:
+            key = line_key("+", line)
+            take_plus.append(budget[key] > 0)
+            if budget[key] > 0:
+                budget[key] -= 1
+        decisions = take_minus + take_plus
+        if h.minus and h.plus and any(decisions) and not all(decisions):
+            first = h.new_start if h.new_len else h.old_start
+            raise Unsplittable(
+                f"near line {first} your change and another session's change replace the same "
+                "or adjacent lines, so which new line replaces which old one cannot be known")
+        for idx, keep_out in enumerate(take_minus):
+            if not keep_out:
+                out.append(head_lines[start + idx])
+        for line, keep in zip(h.plus, take_plus, strict=True):
+            if keep:
                 out.append(line)
         cursor = start + h.old_len
     out.extend(head_lines[cursor:])
-    text = "\n".join(out)
-    worktree_text = (repo / rel).read_bytes().decode("utf-8", "surrogateescape")
-    if out and (trailing_newline or worktree_text.endswith("\n")):
-        text += "\n"
-    return text.encode("utf-8", "surrogateescape")
+    text = "\n".join(out) + ("\n" if out else "")
+    return _enc(text)
 
 
 @dataclass
@@ -499,18 +761,31 @@ class StageResult:
     ambiguous: dict[str, int] = field(default_factory=dict)
 
 
+def _staged_by_hand(repo: Path, rel: str) -> bool:
+    """Does the shared index hold a version of `rel` that differs from both HEAD and the
+    working file? (Staging the whole working file adds nothing the split would lose.)"""
+    env = shared_index_env(repo)
+    if _git(repo, "diff", "--cached", "--quiet", base_rev(repo), "--", rel, env=env).returncode != 1:
+        return False
+    return _git(repo, "diff", "--quiet", "--", rel, env=env).returncode == 1
+
+
 def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[str],
           env: Mapping[str, str] | None = None) -> StageResult:
-    """Stage `paths` into a PRIVATE index, splitting files shared with live sessions."""
+    """Stage `paths` into a PRIVATE index, splitting files shared with live sessions.
+
+    Every refusal is decided before anything is staged."""
     env = dict(os.environ if env is None else env)
     genv = {**env, "GIT_INDEX_FILE": index_file}
     expanded = _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
                     "--", *paths, env=genv)
-    candidates = [p for p in expanded.stdout.split("\0") if p] if expanded.returncode == 0 else []
+    if expanded.returncode != 0:
+        sys.stderr.write(expanded.stderr)
+        return StageResult(3)
     refusals: list[str] = []
     notes: list[str] = []
-    split: list[str] = []
-    for rel in sorted(set(candidates)):
+    planned: list[tuple[str, Verdict, bytes]] = []
+    for rel in sorted(set(_nul(expanded.stdout))):
         if not has_state(repo, rel):
             continue
         v = evaluate(repo, rel, me, claims=claims, env=env)
@@ -519,39 +794,46 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
                 f"{n} from {session_label(s)} ({_age(repo, s)})" for s, n in v.auto_adopted.items()))
         if not v.shared:
             continue
-        _hunks, binary = worktree_hunks(repo, rel)
-        if binary or not _in_head(repo, rel) or not (repo / rel).exists():
-            refusals.append(f"  {rel}: shared with {_describe_foreign(repo, v)}, and a binary, new "
-                            "or deleted file cannot be split line by line.")
+        who = _describe_foreign(repo, v)
+        if not _in_head(repo, rel, base_rev(repo)) or _kind(repo / rel) != "file":
+            refusals.append(f"  {rel}: shared with {who}, and a new, deleted, binary or "
+                            "symlinked file cannot be split line by line.")
+            continue
+        if _staged_by_hand(repo, rel):
+            refusals.append(f"  {rel}: shared with {who}, and the shared index holds a staged "
+                            "version of it (`git add -p` or similar) that a split would ignore. "
+                            f"Unstage it with `git restore --staged -- {rel}` and retry.")
             continue
         if v.unknown:
-            refusals.append(f"  {rel}: shared with {_describe_foreign(repo, v)}; {v.unknown} "
-                            "line(s) have no recorded author (a shell edit or another process). "
-                            f"If they are yours, run `masons-mark claim {rel}` or re-run with "
-                            f"--claim {rel}.")
+            refusals.append(f"  {rel}: shared with {who}; {v.unknown} line(s) have no recorded "
+                            "author (a shell edit, another process, or two edits at the same "
+                            f"moment). If they are yours, run `masons-mark claim {rel}` or "
+                            f"re-run with --claim {rel}.")
             continue
-        split.append(rel)
+        try:
+            planned.append((rel, v, own_content(repo, rel, v.allowed)))
+        except Unsplittable as why:
+            refusals.append(f"  {rel}: shared with {who}; {why}.")
     for note in notes:
         print("masons-mark: " + note, file=sys.stderr)
     if refusals:
-        print("masons-mark: REFUSED. These files hold another live session's uncommitted "
-              "lines and cannot be split safely:", file=sys.stderr)
+        print("masons-mark: REFUSED. Nothing was committed. These files hold another live "
+              "session's uncommitted lines and cannot be split safely:", file=sys.stderr)
         print("\n".join(refusals), file=sys.stderr)
-        print("  Taking over that session's work on purpose? Re-run with "
-              "MASONS_MARK_ADOPT=<id-prefix>.", file=sys.stderr)
+        print("  To commit them together, take over that session's lines on purpose with\n"
+              "  MASONS_MARK_ADOPT=<id-prefix>. Or wait until it has committed.", file=sys.stderr)
         return StageResult(5)
     added = _git(repo, "add", "-A", "--", *paths, env=genv)
     if added.returncode != 0:
         sys.stderr.write(added.stderr)
         return StageResult(3)
-    result = StageResult(0, split=split)
-    for rel in split:
-        v = evaluate(repo, rel, me, claims=claims, env=env)
-        blob_text = own_content(repo, rel, v.allowed)
-        blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin",
-                               f"--path={rel}"], input=blob_text, capture_output=True,
-                              timeout=30, check=True).stdout.decode().strip()
-        mode = (_git(repo, "ls-tree", "HEAD", "--", rel).stdout.split() or ["100644"])[0]
+    result = StageResult(0, split=[rel for rel, _v, _b in planned])
+    base = base_rev(repo)
+    for rel, v, blob_text in planned:
+        blob = _git(repo, "hash-object", "-w", "--stdin", "--no-filters", input_bytes=blob_text,
+                    check=True).stdout.strip()
+        entry = _tree_entry(repo, rel, base)
+        mode = entry[0] if entry else "100644"
         _git(repo, "update-index", "--cacheinfo", f"{mode},{blob},{rel}", env=genv, check=True)
         print(f"masons-mark: {rel}: split. Committing your lines only; leaving "
               f"{_describe_foreign(repo, v)} in the working tree.", file=sys.stderr)
@@ -565,47 +847,47 @@ def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None
     committed paths, but only entries nobody staged (still at the old HEAD's blob).
 
     Skipping this leaves the shared index holding the old blobs, which is a staged
-    revert that the next plain `git commit` from any session would ship."""
-    env = {k: v for k, v in (os.environ if env is None else env).items() if k != "GIT_INDEX_FILE"}
-    changed = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames",
-                   old_head, "HEAD", env=env).stdout.split("\0")
-    paths = [p for p in changed if p]
+    revert that the next plain `git commit` from any session would ship. The compare
+    and the update are separate git calls: a `git add` landing between them, within
+    milliseconds, can be overwritten (README, Known limits)."""
+    env = _no_index_env(env)
+    old = old_head or EMPTY_TREE
+    paths = _nul(_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+                      "--no-renames", old, "HEAD", env=env).stdout)
     if not paths:
         return 0
 
     def tree(rev: str) -> dict[str, str]:
-        out = _git(repo, "ls-tree", "-r", "-z", rev, "--", *paths, env=env).stdout
+        if rev == EMPTY_TREE:
+            return {}
         got = {}
-        for rec in out.split("\0"):
-            if "\t" in rec:
-                meta, path = rec.split("\t", 1)
-                mode, _kind, sha = meta.split()
-                got[path] = f"{mode} {sha}"
+        for rec in _nul(_git(repo, "ls-tree", "-r", "-z", rev, "--", *paths, env=env).stdout):
+            meta, _, path = rec.partition("\t")
+            mode, _kind, sha = meta.split()
+            got[path] = f"{mode} {sha}"
         return got
 
-    index = {}
-    for rec in _git(repo, "ls-files", "-s", "-z", "--", *paths, env=env).stdout.split("\0"):
-        if "\t" in rec:
-            meta, path = rec.split("\t", 1)
-            mode, sha, _stage = meta.split()
-            index[path] = f"{mode} {sha}"
-    old, new = tree(old_head), tree("HEAD")
-    lines = []
-    for p in paths:
-        if index.get(p) == new.get(p) or index.get(p) != old.get(p):
-            continue  # already current, or someone staged something of their own
-        if p in new:
-            mode, sha = new[p].split()
-            lines.append(f"{mode} {sha}\t{p}")
-        else:
-            lines.append(f"0 {'0' * 40}\t{p}")
-    if not lines:
-        return 0
     done = None
     for attempt in range(8):
-        done = subprocess.run(["git", "-C", str(repo), "update-index", "--index-info"],
-                              input="\n".join(lines) + "\n", capture_output=True, text=True,
-                              env=env, timeout=30)
+        index = {}
+        for rec in _nul(_git(repo, "ls-files", "-s", "-z", "--", *paths, env=env).stdout):
+            meta, _, path = rec.partition("\t")
+            mode, sha, _stage = meta.split()
+            index[path] = f"{mode} {sha}"
+        before, after = tree(old), tree("HEAD")
+        records = []
+        for p in paths:
+            if index.get(p) == after.get(p) or index.get(p) != before.get(p):
+                continue  # already current, or someone staged something of their own
+            if p in after:
+                mode, sha = after[p].split()
+                records.append(f"{mode} {sha}\t{p}")
+            else:
+                records.append(f"0 {'0' * 40}\t{p}")
+        if not records:
+            return 0
+        done = _git(repo, "update-index", "-z", "--index-info", env=env,
+                    input_bytes=_enc("\0".join(records) + "\0"))
         if done.returncode == 0:
             return 0
         time.sleep(0.25 * (attempt + 1))
@@ -617,17 +899,37 @@ def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None
 # ── git-native guards ────────────────────────────────────────────────────────
 
 
+def guard_head(repo: Path, env: Mapping[str, str] | None = None) -> int:
+    """pre-commit inside the commit command: refuse when HEAD moved since the command
+    built its private index. Committing then would silently revert the commit that
+    landed in between, because the private index still holds the older files."""
+    env = os.environ if env is None else env
+    expect = (env.get("MASONS_MARK_EXPECT_HEAD") or "").strip()
+    if not expect or is_off(env):
+        return 0
+    now = head_sha(repo) or "unborn"
+    if now == expect:
+        return 0
+    print(f"masons-mark: HEAD moved from {expect[:8]} to {now[:8]} while this commit was "
+          "being prepared (another commit landed). Refusing, so that commit is not reverted.",
+          file=sys.stderr)
+    return EXIT_REFUSED
+
+
 def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> int:
     """pre-commit: refuse a commit whose index carries another LIVE session's lines."""
     env = dict(os.environ if env is None else env)
+    if guard_head(repo, env) == EXIT_REFUSED:
+        return EXIT_REFUSED
     if not me or is_off(env):
         # An unidentified committer (a person at a terminal, a script, a scheduled job)
         # owns nothing, so EVERY line would read as foreign. Fail open, as guard_amend
         # does: only a positive finding about a known caller may block.
         return 0
-    names = _git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames", env=env)
+    names = _git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                 head_sha(repo, env=env) or EMPTY_TREE, env=env)
     problems: list[str] = []
-    for rel in [p for p in names.stdout.split("\0") if p]:
+    for rel in _nul(names.stdout):
         if not has_state(repo, rel):
             continue
         v = evaluate(repo, rel, me, claims=claims_from_env(env), env=env)
@@ -658,7 +960,7 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
 
 def commit_owner(repo: Path, sha: str) -> str:
     try:
-        return (state_dir(repo) / "commits" / sha).read_text(encoding="utf-8").strip()
+        return (state_root(repo) / "commits" / sha).read_text(encoding="utf-8").strip()
     except OSError:
         return ""
 
@@ -677,31 +979,42 @@ def _debit(repo: Path, owners: list[str], n: int, me: str, now: float | None = N
     return [o for i, o in enumerate(owners) if i not in drop]
 
 
-def settle_commit(repo: Path, me: str, sha: str = "HEAD", now: float | None = None) -> list[str]:
+def _parent(repo: Path, sha: str) -> str:
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", sha).stdout.split()
+    return parents[1] if len(parents) > 1 else EMPTY_TREE
+
+
+def _commit_keys(repo: Path, sha: str) -> dict[str, Counter]:
+    parent = _parent(repo, sha)
+    keys: dict[str, Counter] = {}
+    for rel in _nul(_git(repo, "diff", "--name-only", "-z", "--no-renames", parent, sha).stdout):
+        out = _git(repo, "diff", *DIFF_FLAGS, parent, sha, "--", rel)
+        hunks, binary = _parse_hunks(out.stdout)
+        keys[rel] = Counter({_binary_key(repo, rel): 1}) if binary else _keys(hunks)
+    return keys
+
+
+def settle_commit(repo: Path, me: str, sha: str = "HEAD", now: float | None = None,
+                  replaced: str = "") -> list[str]:
     """Retire the ownership a commit consumed, so committed lines stop carrying credits.
 
     Without this a file's record kept the credits of lines already committed until the
     file was next observed, and `observe` then kept the OLDEST owners when the count
     shrank. A later session's identical lines (a blank line, a closing brace) were then
-    credited to whoever edited the file first, and if that session was still live the
-    commit lane withheld them as foreign, stranding them in the working tree.
-    """
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", sha).stdout.split()
-    if len(parents) < 2:
-        return []  # root commit: nothing was recorded against a prior HEAD
-    parent = parents[1]
-    names = _git(repo, "diff", "--name-only", "--no-renames", parent, sha).stdout.split("\n")
+    credited to whoever edited the file first.
+
+    For an amendment, `replaced` is the commit it replaced: only what the amendment
+    added on top of that commit is newly committed, so only that is debited."""
+    committed = _commit_keys(repo, sha)
+    previous = _commit_keys(repo, replaced) if replaced else {}
     settled: list[str] = []
-    for rel in (p for p in names if p):
+    for rel, keys in committed.items():
         if not has_state(repo, rel):
             continue
-        out = _git(repo, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
-                   parent, sha, "--", rel)
-        hunks, binary = _parse_hunks(out.stdout)
-        committed = Counter({_binary_key(repo, rel): 1}) if binary else _keys(hunks)
+        keys = keys - previous.get(rel, Counter())
         with _FileState(repo, rel) as state:
             lines: dict[str, list[str]] = state.data.get("lines") or {}
-            for key, n in committed.items():
+            for key, n in keys.items():
                 if key in lines:
                     lines[key] = _debit(repo, lines[key], n, me, now)
             state.data["lines"] = {k: v for k, v in lines.items() if v}
@@ -711,14 +1024,47 @@ def settle_commit(repo: Path, me: str, sha: str = "HEAD", now: float | None = No
     return settled
 
 
-def record_commit(repo: Path, me: str) -> None:
-    """post-commit: remember who made HEAD, then settle the credits it consumed."""
-    sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+def _committed_sha(repo: Path) -> str:
+    """The commit this post-commit hook belongs to: the recent commit whose tree is the
+    index just committed. Reading HEAD alone can name another session's commit that
+    landed a moment later."""
+    head = head_sha(repo)
+    if not head:
+        return ""
+    tree = _git(repo, "write-tree").stdout.strip()
+    if not tree:
+        return head
+    for row in _git(repo, "log", "-n", "6", "--format=%H %T", head).stdout.split("\n"):
+        parts = row.split()
+        if len(parts) == 2 and parts[1] == tree:
+            return parts[0]
+    return head
+
+
+def record_commit(repo: Path, me: str, *, amend: bool = False) -> None:
+    """post-commit: remember who made the commit, then settle the credits it consumed.
+    An amendment is settled by post-rewrite (`settle_rewrite`), which knows what it replaced."""
+    sha = _committed_sha(repo)
     if sha and me:
         (state_dir(repo) / "commits" / sha).write_text(me + "\n", encoding="utf-8")
         touch_live(repo, me)
-    if sha:
+    if sha and not amend:
         settle_commit(repo, me, sha)
+
+
+def settle_rewrite(repo: Path, me: str, kind: str, pairs_text: str) -> None:
+    """post-rewrite: for `git commit --amend`, settle only what the new commit adds."""
+    if kind != "amend":
+        return
+    for row in pairs_text.splitlines():
+        parts = row.split()
+        if len(parts) < 2:
+            continue
+        old, new = parts[0], parts[1]
+        owner = me or commit_owner(repo, old)
+        if owner:
+            (state_dir(repo) / "commits" / new).write_text(owner + "\n", encoding="utf-8")
+        settle_commit(repo, owner, new, replaced=old)
 
 
 def _is_amend_flag(arg: str) -> bool:
@@ -726,12 +1072,62 @@ def _is_amend_flag(arg: str) -> bool:
     return len(arg) >= 4 and "--amend".startswith(arg)
 
 
+# `git commit` options that take their value as the NEXT argument.
+_VALUE_SHORT = set("mFCct")
+_VALUE_LONG = ("--message", "--file", "--reuse-message", "--reedit-message", "--template",
+               "--author", "--date", "--fixup", "--squash", "--cleanup", "--trailer",
+               "--pathspec-from-file")
+_GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                     "--super-prefix", "--exec-path"}
+
+
+def argv_is_amend(args: list[str]) -> bool:
+    """Does this `git ... commit ...` argv amend? Option values are skipped, so a message
+    that reads `--amend` is not an amendment, and scanning stops at `--`."""
+    i = 1
+    while i < len(args):  # git's global options, then the subcommand
+        a = args[i]
+        if a in _GIT_GLOBAL_VALUE:
+            i += 2
+            continue
+        if a == "commit":
+            break
+        i += 1  # another global option, or an interpreter's script path before it
+    if i >= len(args):
+        return False
+    i += 1
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return False
+        if a.startswith("--"):
+            name, has_value = a.split("=", 1)[0], "=" in a
+            if _is_amend_flag(name):
+                return True
+            if not has_value and len(name) >= 4 and any(o.startswith(name) for o in _VALUE_LONG):
+                i += 2
+                continue
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            for j, ch in enumerate(a[1:], start=1):
+                if ch in _VALUE_SHORT:
+                    if j == len(a) - 1:
+                        i += 1  # the value is the next argument
+                    break       # otherwise the rest of this argument is the value
+            i += 1
+            continue
+        i += 1
+    return False
+
+
 def parent_is_amend(pid: int) -> bool:
     """Is the git process that ran this hook a `git commit --amend`?
 
     A hook cannot tell `--amend -m` from a plain commit through its own inputs, so
-    read the parent process's argv: /proc on Linux, `ps` elsewhere."""
-    args: list[str] = []
+    read the parent process's argv: /proc on Linux, `ps` elsewhere. `ps` joins the
+    arguments with spaces, so there a message containing spaces is split into words
+    and the answer is a best effort."""
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
         args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
@@ -742,20 +1138,18 @@ def parent_is_amend(pid: int) -> bool:
             args = out.stdout.split()
         except (OSError, subprocess.SubprocessError):
             return False
-    for arg in args:
-        if arg == "--":
-            break
-        if _is_amend_flag(arg):
-            return True
-    return False
+    return argv_is_amend(args)
 
 
 def guard_amend(repo: Path, me: str, env: Mapping[str, str] | None = None) -> int:
-    """pre-commit under --amend: only this session's own, unpushed HEAD may be rewritten."""
+    """pre-commit under --amend: only this session's own, unpushed HEAD may be rewritten.
+
+    "Unpushed" is judged from local remote-tracking branches: a commit pushed without
+    updating them (a push by URL) is not seen as published."""
     env = os.environ if env is None else env
     if is_off(env) or (env.get("MASONS_MARK_ALLOW_AMEND") or "") == "1":
         return 0
-    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    head = head_sha(repo)
     if not head:
         return 0
     remotes = _git(repo, "branch", "-r", "--contains", head).stdout.strip()
@@ -794,12 +1188,13 @@ def _warn_shared(repo: Path, rel: str, me: str) -> str | None:
     return (f"Shared file: {rel} also holds uncommitted work: {_describe_foreign(repo, v)}. "
             f"That is fine. Commit with `{COMMIT_HINT}` and only YOUR lines are committed; "
             "theirs stay in the working tree. Keep using the edit tools on this file (shell "
-            "edits cannot be attributed), and re-read it before a large rewrite.")
+            "edits cannot be attributed), and re-read it before a large rewrite. If your change "
+            "and theirs touch adjacent lines, the commit will refuse rather than guess.")
 
 
 def hook(payload: dict, env: Mapping[str, str] | None = None) -> str | None:
     env = os.environ if env is None else env
-    me = str(payload.get("session_id") or "").strip() or current_session(env)
+    me = current_session(env, str(payload.get("session_id") or ""))
     if not me or is_off(env):
         return None
     event = payload.get("hook_event_name") or ""
@@ -822,31 +1217,57 @@ def hook(payload: dict, env: Mapping[str, str] | None = None) -> str | None:
         warnings = [w for rel in scan_after_shell(repo, UNKNOWN)
                     if (w := _warn_shared(repo, rel, me))]
         return "\n".join(warnings) or None
-    raw = tool_input.get("file_path") or tool_input.get("path")
-    if not isinstance(raw, str) or not raw:
+    targets = edited_paths(tool_input)
+    if not targets:
         repo = repo_of(Path(cwd))
         if repo is not None:
             touch_live(repo, me)  # any other tool call still counts as being alive
         return None
+    notes = [n for raw in targets if (n := _hook_one(raw, cwd, me, tool, event))]
+    return "\n".join(notes) or None
+
+
+def edited_paths(tool_input: dict) -> list[str]:
+    """The files an edit tool call names: `file_path` (Claude Code), or the file headers
+    of an apply_patch patch (Codex sends the patch text in `command`)."""
+    raw = tool_input.get("file_path") or tool_input.get("path")
+    if isinstance(raw, str) and raw:
+        return [raw]
+    text = tool_input.get("command") or tool_input.get("patch") or tool_input.get("input")
+    if isinstance(text, list):
+        text = "\n".join(str(t) for t in text)
+    if isinstance(text, str) and "*** Begin Patch" in text:
+        seen: list[str] = []
+        for m in PATCH_FILE_RE.finditer(text):
+            path = m.group(1) or m.group(2)
+            if path not in seen:
+                seen.append(path)
+        return seen
+    return []
+
+
+def _hook_one(raw: str, cwd: str, me: str, tool: str, event: str) -> str | None:
     full = Path(raw if os.path.isabs(raw) else os.path.join(cwd, raw))
     repo = repo_of(full)
     if repo is None:
         return None
     touch_live(repo, me)
-    if tool not in EDIT_TOOLS:
+    if tool not in EDIT_TOOLS or _kind(full) == "dir":
         return None  # a read is not an edit; never attribute on it
     try:
-        rel = str(full.resolve().relative_to(repo.resolve()))
+        rel = os.path.relpath(os.path.realpath(full), os.path.realpath(repo))
     except ValueError:
         return None
-    if rel == ".git" or rel.startswith(".git/"):
+    if rel == ".." or rel.startswith(".." + os.sep) or rel == "." or rel == ".git" \
+            or rel.startswith(".git" + os.sep):
         return None
     if event == "PreToolUse":
-        observe(repo, rel, UNKNOWN)  # whatever changed since the last observation is not ours
+        # Whatever changed since the last observation is not ours; and this edit is open.
+        observe(repo, rel, UNKNOWN, phase="pre", session=me)
         return None
     if event != "PostToolUse":
         return None
-    observe(repo, rel, me)
+    observe(repo, rel, me, phase="post", session=me)
     return _warn_shared(repo, rel, me)
 
 
@@ -855,7 +1276,7 @@ def hook(payload: dict, env: Mapping[str, str] | None = None) -> str | None:
 
 def _live_sessions(repo: Path) -> dict[str, float]:
     out: dict[str, float] = {}
-    live = state_dir(repo) / "live"
+    live = state_root(repo) / "live"
     for path in live.glob("*") if live.is_dir() else ():
         try:
             session = path.read_text(encoding="utf-8").strip()
@@ -869,19 +1290,18 @@ def _live_sessions(repo: Path) -> dict[str, float]:
 def status(repo: Path, me: str, now: float | None = None) -> str:
     """READ-ONLY answer to "is another session still working here?".
 
-    Writes nothing (no observation, no heartbeat), so asking cannot make anyone live.
-    Line ownership is read for files that are dirty right now; a recorded owner whose
-    line has since been committed or reverted can still appear until that file's next
-    observation, so treat the file list as an upper bound.
-    """
+    Writes nothing (no observation, no heartbeat, no state directory), so asking cannot
+    make anyone live. Line ownership is read for files that are dirty right now; a
+    recorded owner whose line has since been committed or reverted can still appear until
+    that file's next observation, so treat the file list as an upper bound."""
     now = now or time.time()
     ttl = live_ttl()
     seen = _live_sessions(repo)
     open_files: dict[str, list[str]] = {}
-    for rel in dirty_paths(repo):
+    for rel in dirty_paths(repo, cap=None)[0]:
         try:
             lines = json.loads(_record_path(repo, rel).read_text(encoding="utf-8")).get("lines") or {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             continue
         for owner in {o for owners in lines.values() for o in owners}:
             if owner and owner != UNKNOWN:

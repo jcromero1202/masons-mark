@@ -127,6 +127,7 @@ def test_a_commit_retires_its_credits_so_a_later_identical_line_is_not_withheld(
     assert L.stage(repo, idx, B, ["f.txt"], ["f.txt"]).code == 0
     assert git(repo, "commit", "-q", "-m", "B", env=env).returncode == 0
     L.record_commit(repo, B)
+    git(repo, "reset", "-q", "--", "f.txt")  # what the lane's shared-index resync does
     assert git(repo, "show", "HEAD:f.txt").stdout == p.read_text()  # nothing stranded
     assert L.observe(repo, "f.txt", L.UNKNOWN) == {}
 
