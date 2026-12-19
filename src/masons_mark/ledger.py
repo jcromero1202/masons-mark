@@ -372,8 +372,16 @@ def _age(repo: Path, session: str) -> str:
     seen = last_seen(repo, session)
     if seen is None:
         return "last activity unknown"
-    mins = int((time.time() - seen) // 60)
-    return f"active {mins} min ago" if mins < 120 else f"active {mins // 60} h ago"
+    return f"active {_ago(time.time() - seen)}"
+
+
+def _ago(secs: float) -> str:
+    """A short age: seconds under a minute, so a short liveness window reads truthfully."""
+    secs = max(0, int(secs))
+    if secs < 60:
+        return f"{secs} s ago"
+    mins = secs // 60
+    return f"{mins} min ago" if mins < 120 else f"{mins // 60} h ago"
 
 
 # ── diffs ────────────────────────────────────────────────────────────────────
@@ -708,22 +716,26 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
     return merged
 
 
-def claim(repo: Path, rel: str, me: str) -> int:
-    """Hand every unattributed or contested pending line of `rel` to `me`. Returns how
-    many moved. Claiming a contested line is a decision: it may be another session's."""
+def claim(repo: Path, rel: str, me: str) -> tuple[int, int]:
+    """Hand every unattributed or contested pending line of `rel` to `me`. Returns how many
+    added and removed lines moved (a replaced line is one of each). Claiming a contested line
+    is a decision: it may be another session's."""
     observe(repo, rel, UNKNOWN)
-    moved = 0
+    added = removed = 0
     with _FileState(repo, rel) as state:
         lines: dict[str, list[str]] = state.data.get("lines") or {}
-        for owners in lines.values():
+        for key, owners in lines.items():
             for i, owner in enumerate(owners):
                 if owner == UNKNOWN or owner.startswith(CONTESTED):
                     owners[i] = me
-                    moved += 1
+                    if key.startswith("-"):
+                        removed += 1
+                    else:
+                        added += 1
         state.data["lines"] = lines
         state.save()
     touch_live(repo, me)
-    return moved
+    return added, removed
 
 
 def _record(repo: Path, rel: str) -> dict:
@@ -1744,7 +1756,7 @@ def status(repo: Path, me: str, now: float | None = None) -> str:
             when, state = "last tool call unknown", "unknown"
         else:
             mins = int((now - last) // 60)
-            when = f"last tool call {mins} min ago"
+            when = f"last tool call {_ago(now - last)}"
             state = ("working" if mins < 15 else
                      "idle" if now - last <= ttl else "quiet (lines adoptable)")
         if last is not None and now - last > ttl and session not in open_files:

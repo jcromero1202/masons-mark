@@ -277,7 +277,7 @@ def test_the_claim_command_is_the_persistent_way_to_own_shell_edits(shared):
     p = repo / "shared.py"
     p.write_text(p.read_text().replace("row 6\n", "row 6 (sed)\n"))
     out = mm(repo, "claim", "shared.py", env=as_session(A))
-    assert out.returncode == 0 and "2 unattributed line(s)" in out.stdout
+    assert out.returncode == 0 and "1 added and 1 removed unattributed line(s)" in out.stdout
     result = commit(repo, "-m", "x", "--", "shared.py", env=as_session(A))
     assert result.returncode == EXIT_OK, result.stderr
     assert "row 6 (sed)" in git(repo, "show", "HEAD:shared.py").stdout

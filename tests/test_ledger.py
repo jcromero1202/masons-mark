@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import time
 from collections import Counter
 from pathlib import Path
+
+import pytest
 
 from masons_mark import ledger as L
 
@@ -89,10 +92,10 @@ def test_a_change_made_between_observations_is_unknown_not_the_next_editor(repo)
 def test_claim_hands_unknown_lines_to_the_claimer_and_nothing_else(repo):
     edit(repo, B, "line 15\n", "line 15 by B\n")
     shell_edit(repo, "line 9\n", "line 9 by sed\n")
-    assert L.claim(repo, "f.txt", A) == 2
+    assert L.claim(repo, "f.txt", A) == (1, 1)  # one replaced line: one added, one removed
     got = owners(repo)
     assert got[A] == 2 and got[B] == 2 and got[L.UNKNOWN] == 0
-    assert L.claim(repo, "f.txt", A) == 0  # nothing left to claim
+    assert L.claim(repo, "f.txt", A) == (0, 0)  # nothing left to claim
 
 
 def test_ownership_survives_the_other_sessions_split_commit(repo, state):
@@ -387,7 +390,7 @@ def test_status_reports_other_sessions_and_their_open_files_and_writes_nothing(r
 
 def test_status_labels_a_recent_session_working_and_drops_a_quiet_one_without_lines(repo, state):
     L.touch_live(repo, B)
-    assert "working, last tool call 0 min ago" in L.status(repo, A)
+    assert re.search(r"working, last tool call \d+ s ago", L.status(repo, A))
     os.utime(state / "live" / L._digest(B), (time.time() - L.DEFAULT_LIVE_TTL_SECS - 60,) * 2)
     assert L.status(repo, A).startswith("No other session")
 
@@ -409,3 +412,10 @@ def test_session_labels_are_generic_unless_a_transcript_is_found(tmp_path, monke
     monkeypatch.setenv("MASONS_MARK_LABELS", "0")
     L.session_label.cache_clear()
     assert L.session_label(A) == f"session {A[:8]}"
+
+
+@pytest.mark.parametrize("secs, text", [(0, "0 s ago"), (5, "5 s ago"), (59, "59 s ago"),
+                                         (60, "1 min ago"), (7199, "119 min ago"), (7200, "2 h ago")])
+def test_ages_under_a_minute_read_in_seconds(secs, text):
+    # Acceptance run 1 (K07): a 3-second liveness window printed "active 0 min ago".
+    assert L._ago(secs) == text

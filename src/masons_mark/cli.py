@@ -137,9 +137,9 @@ def _run(cmd: str, args: list[str]) -> int:
                 print(f"masons-mark claim: {raw} is not a file inside this repository",
                       file=sys.stderr)
                 return 2
-            n = L.claim(repo, rel, me)
-            print(f"masons-mark: {rel}: {n} unattributed line(s) now belong to "
-                  f"{L.session_label(me)}")
+            added, removed = L.claim(repo, rel, me)
+            print(f"masons-mark: {rel}: {added} added and {removed} removed unattributed line(s) "
+                  f"now belong to {L.session_label(me)}")
         return 0
     print(USAGE, end="", file=sys.stderr)
     return 2
