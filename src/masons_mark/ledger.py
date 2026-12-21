@@ -720,7 +720,9 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
             # count shrinks and the copies had different owners, which copy went cannot be
             # told, so every survivor is contested among those owners. Keeping the oldest
             # (or newest) owner only chooses which session silently loses its line.
-            if len(old) > count and len({o for o in old if o != UNKNOWN}) > 1:
+            # Re-review, finding 1: an unknown copy counts as a different owner too, so
+            # [?, B] shrinking to one copy leaves a survivor that may be B's.
+            if len(old) > count and len(set(old)) > 1:
                 owners = [_contested(*old)] * len(owners)
             fresh = max(0, worktree[key] - len(owners))   # new in the working file: the editor's
             owners.extend([fill] * fresh)
@@ -839,7 +841,7 @@ class Verdict:
     contested: int = 0                    # lines that may be a live peer's: never free to commit
     contested_by: set[str] = field(default_factory=set)  # the live peers they may belong to
     contested_keys: set[str] = field(default_factory=set)  # keys with a blocking occurrence
-    ambiguous_keys: set[str] = field(default_factory=set)  # my keys whose text a live peer also owns
+    ambiguous_keys: set[str] = field(default_factory=set)  # allowed keys whose text a live peer also owns
     vanished: dict[str, int] = field(default_factory=dict)  # live peer -> lines lost with the file
     removed: dict[str, int] = field(default_factory=dict)  # owner -> how many of its lines are removals
     unknown_removed: int = 0              # how many unattributed lines are removals
@@ -895,11 +897,10 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
                 for name in contested_owners[owner] or ():
                     lost[name] += 1
     for key, owners in lines.items():
-        mine_here = 0
+        allowed_before = allowed[key]
         for owner in owners:
             if owner == me or (_is_session(owner) and _adopted(owner, adopt)):
                 allowed[key] += 1
-                mine_here += 1
             elif owner == UNKNOWN:
                 if not (live_foreign or contested_by) or claimed:
                     allowed[key] += 1
@@ -923,8 +924,12 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
                 allowed[key] += 1
                 auto[owner] += 1
                 removed[owner] += key.startswith("-")
-        if mine_here and any(o in live_foreign for o in owners):
-            ambiguous += mine_here
+        # Re-review, finding 1: identical copies are counted, not located. Any credit that
+        # lets this caller stage the text (its own, adopted, a quiet session's) cannot tell
+        # which copy is staged when a live peer owns a copy too.
+        here = allowed[key] - allowed_before
+        if here and any(o in live_foreign for o in owners):
+            ambiguous += here
             ambiguous_keys.add(key)
     return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
                    contested_by, contested_keys, ambiguous_keys, dict(lost), dict(removed),
