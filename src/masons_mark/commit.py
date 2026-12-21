@@ -48,6 +48,7 @@ EXIT_STAGE_FAILED = 3
 EXIT_COMMIT_FAILED = 4
 EXIT_UNSPLITTABLE = 5
 EXIT_LEDGER_ERROR = 6
+EXIT_INDETERMINATE = 7  # HEAD moved and this command cannot prove the commit is its own
 LOCK_WAIT_SECS = 120
 HEAD_MOVED_RETRIES = 2
 WHOLE_TREE = {"-A", "-a", "--all"}
@@ -425,15 +426,25 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
                                                    copied, split, msg_args)
         return code, moved
     except Exception as exc:  # noqa: BLE001 - the commit may exist; say so, keep the marker
-        landed = L.head_sha(repo, env=env) != old_head
-        _say(f"{type(exc).__name__}: {exc}.\n  " + (
-            "The commit WAS made, but the shared index was not updated. `masons-mark repair`\n"
-            "  (or the next `masons-mark commit`) finishes it; until then the pre-commit hook\n"
-            "  refuses a plain commit that would undo it." if landed else
-            "Nothing was committed."))
-        if not landed:
+        # Final review, finding 7: HEAD having moved is not proof that THIS command
+        # committed; another session may have. Only the recorded parent and tree prove it.
+        head = L.head_sha(repo, env=env)
+        ours = L.landed_commit(repo, old_head, tree, env=env)
+        if ours:
+            _say(f"{type(exc).__name__}: {exc}.\n  The commit WAS made ({ours[:8]}), but the shared "
+                 "index was not updated. `masons-mark repair`\n  (or the next `masons-mark "
+                 "commit`) finishes it; until then the pre-commit hook\n  refuses a plain commit "
+                 "that would undo it.")
+            return EXIT_OK, False
+        if head == old_head:
+            _say(f"{type(exc).__name__}: {exc}.\n  Nothing was committed.")
             finished = True
-        return (EXIT_OK if landed else EXIT_LEDGER_ERROR), False
+            return EXIT_LEDGER_ERROR, False
+        _say(f"{type(exc).__name__}: {exc}.\n  HEAD moved to {(head or '?')[:8]} while this command "
+             "was committing, and it cannot tell\n  whether that commit is its own. Check "
+             "`git log -3 --stat` before retrying: a blind\n  retry can commit the same "
+             "lines twice. `masons-mark repair` then finishes or explains.")
+        return EXIT_INDETERMINATE, False
     finally:
         if finished or L.head_sha(repo, env=env) == old_head:
             L.end_inflight(repo, token)

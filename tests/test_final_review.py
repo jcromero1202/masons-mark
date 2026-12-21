@@ -290,3 +290,27 @@ def test_a_marker_left_by_0_1_0_still_guards_and_is_finished_in_the_main_worktre
     assert mm(repo, "repair", env=as_session(A)).returncode == 0
     assert not legacy.exists()
     assert git(repo, "diff", "--cached", "--quiet").returncode == 0
+
+
+# ── Finding 7: a concurrent commit is never reported as yours ─────────────────────────────
+
+def test_a_failure_while_another_commit_lands_is_reported_as_unknown_not_as_success(repo, monkeypatch, capsys):
+    from masons_mark import commit as C
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+
+    def someone_else_commits_then_we_fail(repo_, *_a, **_k):
+        env = {**os.environ, "GIT_INDEX_FILE": str(repo_ / ".git" / "other-index")}
+        git(repo_, "read-tree", "HEAD", env=env)
+        (repo_ / "other.txt").write_text("theirs\n")
+        git(repo_, "update-index", "--add", "other.txt", env=env)
+        tree = git(repo_, "write-tree", env=env).stdout.strip()
+        new = git(repo_, "commit-tree", tree, "-p", "HEAD", "-m", "B").stdout.strip()
+        git(repo_, "update-ref", "HEAD", new)
+        raise OSError("disk went away")
+
+    monkeypatch.setattr(C, "_commit_and_resync", someone_else_commits_then_we_fail)
+    code = C.run(["-m", "x", "--repo", str(repo), "--", "f.txt"])
+    err = capsys.readouterr().err
+    assert code == C.EXIT_INDETERMINATE, err
+    assert "WAS made" not in err and "cannot tell" in err
