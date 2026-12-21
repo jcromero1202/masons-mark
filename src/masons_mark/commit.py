@@ -235,11 +235,7 @@ def _copy_shared_staging(repo: Path, paths: list[str], genv: dict, skip: set[str
     for f in listed_names:
         if f in skip or f in intent:
             continue
-        listed = _git(repo, "ls-files", "-s", "-z", "--", f, env=shared)
-        if listed.returncode != 0:
-            raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout,
-                                                listed.stderr)
-        entry = listed.stdout.split("\0")[0]
+        entry = L.resolved_entry(repo, f, shared)
         if entry:
             meta = entry.split("\t", 1)[0].split()
             mode, sha = meta[0], meta[1]

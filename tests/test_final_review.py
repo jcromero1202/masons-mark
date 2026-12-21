@@ -12,7 +12,7 @@ import pytest
 
 from masons_mark import ledger as L
 
-from conftest import A, B, as_session, edit, git, mm
+from conftest import A, B, BASE, as_session, edit, git, mm
 
 SUBCOMMANDS = ("commit", "status", "claim", "repair", "install", "uninstall", "hook",
                "guard-staged", "guard-amend", "settle", "settle-rewrite")
@@ -123,3 +123,35 @@ def test_a_path_shaped_commit_id_is_not_read_as_a_file(repo, tmp_path):
     (tmp_path / "owner").write_text(A + "\n")
     assert L.commit_owner(repo, str(tmp_path / "owner")) == ""
     assert L.commit_owner(repo, "../../owner") == ""
+
+
+# ── Finding 2: an unresolved conflict is never committed as ordinary content ──────────────
+
+def _stash_conflict(repo: Path) -> None:
+    """A conflicting `git stash pop`: unmerged index entries and no operation marker."""
+    (repo / "f.txt").write_text(BASE_CONFLICT_MINE)
+    assert git(repo, "stash", "-q").returncode == 0
+    (repo / "f.txt").write_text(BASE_CONFLICT_THEIRS)
+    git(repo, "commit", "-qam", "theirs")
+    assert git(repo, "stash", "pop").returncode != 0
+    assert git(repo, "ls-files", "-u").stdout.strip()            # unmerged, stages 1-3
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+
+
+BASE_CONFLICT_MINE = "".join(f"line {i}\n" for i in range(1, 21)).replace("line 5\n", "mine\n")
+BASE_CONFLICT_THEIRS = "".join(f"line {i}\n" for i in range(1, 21)).replace("line 5\n", "theirs\n")
+
+
+def test_a_commit_during_an_unresolved_stash_conflict_is_refused(repo):
+    _stash_conflict(repo)
+    head = git(repo, "rev-parse", "HEAD").stdout
+    out = mm(repo, "commit", "-m", "x", "--", "f.txt", env=as_session(A))
+    assert out.returncode == 2, out.stdout + out.stderr
+    assert "conflict" in out.stderr
+    assert git(repo, "rev-parse", "HEAD").stdout == head
+
+
+def test_shared_staging_is_copied_only_from_a_single_resolved_entry(repo):
+    _stash_conflict(repo)
+    with pytest.raises(L.UnmergedEntry):
+        L.resolved_entry(repo, "f.txt", dict(os.environ))

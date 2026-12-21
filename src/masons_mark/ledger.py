@@ -267,7 +267,30 @@ def operation_in_progress(repo: Path) -> str:
     for name, what in names.items():
         if os.path.exists(os.path.join(git_dir, name)):
             return what
+    # A conflicting `git stash pop` (or a checkout -m) leaves unmerged entries and no marker
+    # (final review, finding 2): git itself refuses such a commit, and so does this one.
+    if _git(repo, "ls-files", "--unmerged", "-z").stdout:
+        return "an unresolved conflict"
     return ""
+
+
+class UnmergedEntry(RuntimeError):
+    """A path whose index entry is not one resolved (stage 0) entry."""
+
+
+def resolved_entry(repo: Path, rel: str, env: Mapping[str, str]) -> str:
+    """The single stage-0 `ls-files -s` entry for `rel`, or "" when it is not in the index.
+    Never returns a conflict stage: a merge base copied as content is a silent revert."""
+    listed = _git(repo, "ls-files", "-s", "-z", "--", rel, env=env)
+    if listed.returncode != 0:
+        raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout,
+                                            listed.stderr)
+    entries = [e for e in listed.stdout.split("\0") if e]
+    if not entries:
+        return ""
+    if len(entries) != 1 or entries[0].split("\t", 1)[0].split()[2] != "0":
+        raise UnmergedEntry(f"{rel} has unresolved conflict entries in the index")
+    return entries[0]
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
