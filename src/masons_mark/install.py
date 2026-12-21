@@ -86,9 +86,36 @@ def _with_digest(text: str) -> str:
 
 # A 0.1.0 shim carries no digest. Its only variable part is the command in `mm()`.
 _LEGACY_RUNNER = re.compile(
-    r'mm\(\) \{\n  if \[ -x [^\n]+ \]; then [^\n]+ "\$@"\n'
+    r'mm\(\) \{\n  if \[ -x [^\n]+ \]; then (?P<call>[^\n]+) "\$@"\n'
     r'  elif command -v masons-mark >/dev/null 2>&1; then masons-mark "\$@"\n'
     r'  else return 0\n  fi\n\}\n')
+_LEGACY_CODE = re.compile(r"import sys; sys\.path\.insert\(0, (?:'[^'\\]*'|\"[^\"\\]*\"\)); "
+                          r"from masons_mark\.cli import main; sys\.exit\(main\(\)\)\Z")
+
+
+def _generated_command(cmd: list[str]) -> bool:
+    """Only the command shapes masons-mark itself writes (re-review, finding 7): an
+    absolute console script, `python -m masons_mark`, or the isolated `-I -c` form."""
+    if not cmd or not os.path.isabs(cmd[0]):
+        return False
+    return (len(cmd) == 1 or cmd[1:] == ["-m", "masons_mark"]
+            or (len(cmd) == 4 and cmd[1:3] == ["-I", "-c"] and bool(_LEGACY_CODE.match(cmd[3]))))
+
+
+def _legacy_runner_is_generated(text: str, start: int) -> int:
+    """The end of an unedited 0.1.0 `mm()` runner beginning at `start`, else -1. The
+    command is parsed, checked against the generated shapes, and the runner re-rendered
+    from it must reproduce the text exactly, so nothing can be added inside it."""
+    match = _LEGACY_RUNNER.match(text, start)
+    if not match:
+        return -1
+    try:
+        cmd = shlex.split(match.group("call"))
+    except ValueError:
+        return -1
+    if not _generated_command(cmd) or _runner(cmd) != match.group(0):
+        return -1
+    return match.end()
 
 
 def _state(target: Path) -> str:
@@ -109,8 +136,8 @@ def _state(target: Path) -> str:
     legacy = shim_text(name, ["x"])
     legacy = "".join(ln for ln in legacy.splitlines(True) if not ln.startswith(DIGEST_PREFIX))
     head, _, body = legacy.partition(_runner(["x"]))
-    match = _LEGACY_RUNNER.match(text, len(head)) if text.startswith(head) else None
-    return "ours" if match and text[match.end():] == body else "modified"
+    end = _legacy_runner_is_generated(text, len(head)) if text.startswith(head) else -1
+    return "ours" if end >= 0 and text[end:] == body else "modified"
 
 
 def hook_lines(name: str) -> str:

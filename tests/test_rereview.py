@@ -259,9 +259,19 @@ def test_a_check_inserted_into_a_0_1_0_runner_line_is_preserved(repo):
     assert I._state(hook) == "ours"
     lines = legacy.splitlines(True)
     at = next(i for i, ln in enumerate(lines) if ln.startswith("  if [ -x "))
-    lines[at] = lines[at].replace("then ", "then ./local-check || exit 1; ", 1)
-    hook.write_text("".join(lines))
-    assert I._state(hook) == "modified"
+    original = lines[at]
+    for edited in (original.replace("then ", "then ./local-check || exit 1; ", 1),
+                   original.replace(' "$@"', ' "$@"; ./local-check', 1),
+                   original.replace("then ", "then echo ", 1),
+                   original.replace(' "$@"', ' --extra "$@"', 1)):
+        lines[at] = edited
+        hook.write_text("".join(lines))
+        assert I._state(hook) == "modified", edited
+    for cmd in ([sys.executable, "-m", "masons_mark"], ["/opt/bin/masons-mark"],
+                I.default_command()):
+        hook.write_text("".join(ln for ln in I.shim_text("pre-commit", cmd).splitlines(True)
+                                if not ln.startswith(I.DIGEST_PREFIX)))
+        assert I._state(hook) == "ours", cmd
 
 
 # ── Re-review 8: a file replaced by a directory of the same name ───────────────────────────
