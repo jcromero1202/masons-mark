@@ -169,8 +169,10 @@ moved, or an error came after HEAD moved. Do not retry blindly (the same lines c
 committed twice): check `git log -3 --stat`, then run `masons-mark repair`, which
 finishes the index when the commit is provably this command's and explains otherwise.
 On any other non-zero exit this command made no commit. A commit that finished but whose
-index update did not still exits `0`, with a warning that names `masons-mark repair`; so
-does one where removing its interrupted-commit marker raised an error. When this command
+index update did not still exits `0`, with a warning that names `masons-mark repair`. An
+unexpected exception while removing its interrupted-commit marker afterwards is also a
+warning that leaves the exit unchanged; a file-system error deleting the marker file is
+swallowed silently, as in 0.1.0 (see Known limits). When this command
 cannot identify its own commit (exit 7), plain commits refuse, naming the marker to delete
 once you have checked `git log` and staged what the index should hold.
 
@@ -211,8 +213,9 @@ All settings are environment variables.
 These are the cases where Mason's Mark can be wrong or silent. Each one prints a note
 where it can.
 
-- **A marker the file system silently fails to delete is not reported.** If removing an
-  interrupted-commit marker fails without an error, the next `masons-mark commit` asks for
+- **A marker file that cannot be deleted is not reported.** A file-system error while
+  deleting an interrupted-commit marker (a permission error, say) is swallowed silently,
+  as in 0.1.0; the marker stays, the next `masons-mark commit` asks for
   `masons-mark repair` and plain commits are checked against it until it is removed by
   hand. Reporting it is planned for 0.1.2.
 - **A staged line can lend its credit to a peer's identical line.** If you stage a line,

@@ -50,8 +50,10 @@ delete once `git status` shows the index matches HEAD.
   and moves the index for every path of its own commit, including files a hook added,
   never for a commit that landed after it. When a hook changed what was committed AND
   another commit landed at once, the command cannot identify its commit: it exits 7, and
-  plain commits refuse, naming the marker to delete after checking. An error raised while
-  removing the marker after a finished commit is a warning and does not change the exit.
+  plain commits refuse, naming the marker to delete after checking. An unexpected exception
+  while removing the marker after a finished commit is a warning and does not change the
+  exit; a file-system error deleting the marker file is still swallowed silently, as in
+  0.1.0 (a Known limit, planned for 0.1.2).
 - Identical lines with an unknown or quiet owner no longer let a live session's copy be
   staged on another owner's credit: a shrinking count with mixed owners, unknown
   included, leaves its copies uncertain, and any allowed credit beside a live
