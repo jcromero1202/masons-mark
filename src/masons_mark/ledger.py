@@ -286,7 +286,9 @@ def resolved_entry(repo: Path, rel: str, env: Mapping[str, str]) -> str:
     if listed.returncode != 0:
         raise subprocess.CalledProcessError(listed.returncode, listed.args, listed.stdout,
                                             listed.stderr)
-    entries = [e for e in listed.stdout.split("\0") if e]
+    # A pathspec also matches a directory's contents (re-review, finding 8: a file
+    # replaced by a directory of the same name); only the exact path is this entry.
+    entries = [e for e in listed.stdout.split("\0") if e and e.split("\t", 1)[-1] == rel]
     if not entries:
         return ""
     if len(entries) != 1 or entries[0].split("\t", 1)[0].split()[2] != "0":
