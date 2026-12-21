@@ -260,7 +260,7 @@ def test_an_unreadable_marker_is_kept_and_repair_says_so(repo):
     marker.write_text("{not json")
     out = mm(repo, "repair", env=as_session(A))
     assert out.returncode == 1
-    assert marker.exists() and "cannot be read" in out.stderr
+    assert marker.exists() and "is damaged or incomplete" in out.stderr
 
 
 def _interrupted(repo: Path) -> str:

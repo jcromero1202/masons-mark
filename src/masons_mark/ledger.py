@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat as stat_mod
 import subprocess
@@ -1151,7 +1152,8 @@ def _index_map(repo: Path, paths: list[str], env: Mapping[str, str]) -> dict[str
     return got
 
 
-def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None = None) -> int:
+def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None = None, *,
+                        made: str = "HEAD", only: list[str] | None = None) -> int:
     """After a private-index commit, move the SHARED index to the new HEAD for the
     committed paths, but only entries nobody staged (still at the old HEAD's blob).
 
@@ -1165,8 +1167,13 @@ def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None
     env = _no_index_env(env)
     old = old_head or EMPTY_TREE
     try:
+        # Only what the commit `made` changed (re-review, finding 2: repair after later
+        # commits must not move entries those commits changed), within `only` when given.
         paths = _nul(_ok(_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
-                              "--no-renames", old, "HEAD", env=env), "diff-tree").stdout)
+                              "--no-renames", old, made, env=env), "diff-tree").stdout)
+        if only is not None:
+            allowed = set(only)
+            paths = [p for p in paths if p in allowed]
         if not paths:
             return 0
         before, after = _tree_map(repo, old, paths, env), _tree_map(repo, "HEAD", paths, env)
@@ -1251,20 +1258,27 @@ def _inflight_path(repo: Path) -> Path:
     return state_root(repo) / "inflight" / f"{key}.json"
 
 
-def _legacy_inflight_path(repo: Path) -> Path | None:
-    """A 0.1.0 marker carries no worktree. It can only be the main worktree's."""
-    raw = _git(repo, "rev-parse", "--git-common-dir").stdout.strip("\n")  # relative to repo
-    if not raw:
-        return None
-    common = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(str(repo), raw))
-    return state_root(repo) / "inflight.json" if common == os.path.realpath(_git_dir(repo)) else None
+def _legacy_inflight_path(repo: Path) -> Path:
+    """Where 0.1.0 kept its one marker. It records no worktree."""
+    return state_root(repo) / "inflight.json"
+
+
+def _has_linked_worktrees(repo: Path) -> bool:
+    """True when the repository has a linked worktree, or when that cannot be read."""
+    out = _git(repo, "worktree", "list", "--porcelain")
+    if out.returncode != 0:
+        return True
+    return sum(1 for line in out.stdout.splitlines() if line.startswith("worktree ")) > 1
 
 
 def _marker(repo: Path) -> Path | None:
-    """The existing marker for this worktree (current or 0.1.0 layout), else None."""
-    legacy = _legacy_inflight_path(repo)
-    for path in (_inflight_path(repo), legacy):
-        if path is not None and path.exists():
+    """The existing marker for this worktree, else a 0.1.0 marker, else None.
+
+    A 0.1.0 marker is seen from every worktree: with no linked worktree it can only be
+    the main worktree's; with one, its owner cannot be told (re-review, finding 3), and
+    `_read_inflight` reports it as unplaceable in all of them."""
+    for path in (_inflight_path(repo), _legacy_inflight_path(repo)):
+        if path.exists():
             return path
     return None
 
@@ -1289,18 +1303,45 @@ def begin_inflight(repo: Path, old_head: str, paths: list[str], tree: str = "") 
 
 
 class UnreadableMarker(dict):
-    """A marker that exists but cannot be parsed: it is kept, never trusted."""
+    """A marker that exists but cannot be trusted: damaged, or a 0.1.0 marker whose
+    worktree cannot be told. It is kept, it protects, and it never authorizes recovery."""
+
+    def explain(self) -> str:
+        why = ("was written by 0.1.0, which did not record its worktree, and this repository\n"
+               "  has linked worktrees, so which worktree's index it describes cannot be told"
+               if self.get("reason") == "legacy" else "is damaged or incomplete")
+        return (f"masons-mark: the interrupted-commit marker {self['path']}\n  {why}. It is kept "
+                "and nothing is updated automatically. In each worktree, check\n  that the index "
+                "matches HEAD for the files committed last (`git status`,\n  `git diff --cached`), "
+                f"then delete that file:\n    rm {shlex.quote(self['path'])}")
+
+
+_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+
+
+def _valid_marker(data: object) -> bool:
+    """The fields recovery and the reversal guard act on, with the types they need."""
+    if not isinstance(data, dict):
+        return False
+    old, paths, tree = data.get("old"), data.get("paths"), data.get("tree", "")
+    return (isinstance(old, str) and bool(_OBJECT_ID.match(old))
+            and isinstance(paths, list) and all(isinstance(p, str) and p for p in paths)
+            and isinstance(tree, str) and (not tree or bool(_OBJECT_ID.match(tree)))
+            and isinstance(data.get("git_dir", ""), str))
 
 
 def _read_inflight(repo: Path) -> dict | None:
+    """None, a validated marker, or an UnreadableMarker (re-review, findings 3 and 5)."""
     path = _marker(repo)
     if path is None:
         return None
+    if path == _legacy_inflight_path(repo) and _has_linked_worktrees(repo):
+        return UnreadableMarker(path=str(path), reason="legacy")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return UnreadableMarker(path=str(path))
-    return data if isinstance(data, dict) else UnreadableMarker(path=str(path))
+    return data if _valid_marker(data) else UnreadableMarker(path=str(path))
 
 
 def end_inflight(repo: Path, token: str | None = None) -> None:
@@ -1340,9 +1381,7 @@ def repair_inflight(repo: Path) -> int:
     if data is None:
         return 0
     if isinstance(data, UnreadableMarker):
-        print(f"masons-mark: the interrupted-commit marker {data['path']} cannot be read, so it is\n"
-              "  kept. Check that the index matches HEAD for the files you committed last\n"
-              "  (`git status`), then delete that file.", file=sys.stderr)
+        print(data.explain(), file=sys.stderr)
         return 1
     if data.get("git_dir") and data["git_dir"] != _git_dir(repo):
         print("masons-mark: the interrupted-commit marker belongs to another worktree; "
@@ -1361,7 +1400,7 @@ def repair_inflight(repo: Path) -> int:
               "  what the index should hold, then delete "
               f"{_marker(repo)}.", file=sys.stderr)
         return 1
-    paths = [str(p) for p in data.get("paths") or []]
+    paths = [str(p) for p in data["paths"]]
     undone: list[str] = []
     if paths and made != head_sha(repo):
         genv = dict(os.environ)
@@ -1371,7 +1410,7 @@ def repair_inflight(repo: Path) -> int:
             undone = [p for p in paths if after.get(p) != before.get(p) and now.get(p) == before.get(p)]
         except GitError:
             pass
-    if resync_shared_index(repo, old) != 0:
+    if resync_shared_index(repo, old, made=made, only=paths) != 0:
         return 1
     if undone:
         shown = ", ".join(undone[:5]) + (f" (+{len(undone) - 5} more)" if len(undone) > 5 else "")
@@ -1393,7 +1432,8 @@ def _find_landed(repo: Path, old: str, tree: str, depth: int = 200) -> str:
         return ""
     for line in out.stdout.splitlines():
         sha, *parents = line.split()
-        if parents[:1] == [old] and (not tree or _git(
+        first = parents[0] if parents else EMPTY_TREE   # a root commit's parent is "nothing"
+        if first == old and (not tree or _git(
                 repo, "rev-parse", "-q", "--verify", f"{sha}^{{tree}}").stdout.strip() == tree):
             return sha
     return ""
@@ -1418,10 +1458,14 @@ def guard_reversal(repo: Path, env: Mapping[str, str] | None = None) -> int:
     if is_off(env) or (env.get("MASONS_MARK_EXPECT_HEAD") or "").strip():
         return 0
     data = _read_inflight(repo)
-    try:
-        old, paths = str(data["old"]), [str(p) for p in data["paths"]]
-    except (KeyError, TypeError):
+    if data is None:
         return 0
+    if isinstance(data, UnreadableMarker):
+        # Re-review, finding 5: a marker that cannot be trusted still protects.
+        print(data.explain().replace("masons-mark: ", "masons-mark: refusing this commit: ", 1),
+              file=sys.stderr)
+        return EXIT_REFUSED
+    old, paths = str(data["old"]), [str(p) for p in data["paths"]]
     genv = dict(env)
     head = head_sha(repo, env=genv) or EMPTY_TREE
     if head == old or not paths:
