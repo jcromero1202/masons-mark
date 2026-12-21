@@ -34,6 +34,85 @@ CODEX_SESSION_ID, else CLAUDE_CODE_SESSION_ID.
 """
 
 HOOK_COMMANDS = {"hook", "guard-staged", "guard-amend", "settle", "settle-rewrite"}
+REWRITE_KINDS = ("amend", "rebase")
+
+# Per-command usage. Every command answers -h/--help with its own entry and exits 0 BEFORE
+# it reads the repository, stdin or any state (final review, finding 5: `settle --help`
+# recorded the caller as the owner of HEAD, `repair --help` ran recovery).
+COMMAND_HELP = {
+    "status": ("status", "List the other sessions and the files they have open lines in."),
+    "claim": ("claim [--] <path>...",
+              "Take ownership of the unattributed lines (edits no hook saw, such as your own\n"
+              "shell edits) in the named files. Every path is checked before any is claimed:\n"
+              "it must be a file inside this repository, existing or a tracked deletion, and\n"
+              "not ignored. Use -- before a file name that starts with a dash."),
+    "repair": ("repair", "Finish a commit whose shared-index update was interrupted."),
+    "install": ("install [--force]",
+                "Write the git hook shims and print the Claude Code settings. --force replaces\n"
+                "hooks that masons-mark did not write (they are kept as backups)."),
+    "uninstall": ("uninstall [--force]", "Remove the git hook shims, restoring any hook they replaced."),
+    "hook": ("hook < payload.json", "Agent hook entry: reads one Claude Code hook payload on stdin."),
+    "guard-staged": ("guard-staged", "pre-commit: refuse another live session's staged lines."),
+    "guard-amend": ("guard-amend [--parent-pid N]",
+                    "pre-commit: refuse amending a HEAD this session did not make."),
+    "settle": ("settle [--parent-pid N]",
+               "post-commit: record the commit's owner and retire its credits."),
+    "settle-rewrite": ("settle-rewrite amend|rebase < pairs",
+                       "post-rewrite: settle an amendment from the old/new commit pairs on stdin."),
+}
+
+
+class Usage(Exception):
+    """A command line that cannot run: exit 2 before anything is read or written."""
+
+
+def _help(cmd: str) -> str:
+    usage, text = COMMAND_HELP[cmd]
+    return f"usage: masons-mark {usage}\n\n{text}\n"
+
+
+def parse(cmd: str, args: list[str]) -> dict:
+    """Validate one command's whole argument list. Returns {"help": True} for -h/--help."""
+    if cmd not in COMMAND_HELP:
+        if cmd == "adopt":
+            raise Usage("adopt is not a command. Adopt another session's lines on purpose with "
+                        "MASONS_MARK_ADOPT=<session-id-prefix> on the commit.")
+        raise Usage(f"unknown command {cmd!r}")
+    options = args[:args.index("--")] if "--" in args else args
+    if "-h" in options or "--help" in options:
+        return {"help": True}
+    if cmd in ("status", "repair", "hook", "guard-staged"):
+        if args:
+            raise Usage(f"{cmd} takes no arguments (got {args[0]!r})")
+        return {}
+    if cmd in ("install", "uninstall"):
+        unknown = [a for a in args if a != "--force"]
+        if unknown:
+            raise Usage(f"unknown argument {unknown[0]!r}")
+        return {"force": bool(args)}
+    if cmd in ("guard-amend", "settle"):
+        if not args:
+            return {"pid": None}
+        if (len(args) == 2 and args[0] == "--parent-pid" and args[1].isascii()
+                and args[1].isdigit() and int(args[1]) > 0):
+            return {"pid": int(args[1])}
+        raise Usage("expects at most --parent-pid <positive process id>")
+    if cmd == "settle-rewrite":
+        if len(args) != 1 or args[0] not in REWRITE_KINDS:
+            raise Usage(f"expects exactly one rewrite kind: {' or '.join(REWRITE_KINDS)}")
+        return {"kind": args[0]}
+    # claim
+    paths, literal = [], False
+    for arg in args:
+        if arg == "--" and not literal:
+            literal = True
+        elif arg.startswith("-") and not literal:
+            raise Usage(f"unknown option {arg!r} (put -- before a file name that starts with a dash)")
+        else:
+            paths.append(arg)
+    if not paths:
+        raise Usage("name at least one path")
+    return {"paths": paths}
 
 
 def _toplevel() -> Path | None:
@@ -51,13 +130,27 @@ def _verdict(rc: int) -> int:
     return rc
 
 
-def _parent_pid(args: list[str]) -> int | None:
-    if args[:1] == ["--parent-pid"] and len(args) > 1:
-        return int(args[1])
-    return None
+def _claimable(repo: Path, raw: str) -> str:
+    """The repository-relative path for `raw`, or Usage naming why it cannot be claimed."""
+    rel = os.path.relpath(os.path.normpath(os.path.join(os.path.realpath(Path.cwd()), raw)),
+                          os.path.realpath(repo))
+    if rel in (".", "..") or rel.startswith(".." + os.sep):
+        raise Usage(f"{raw} is not a file inside this repository")
+    if rel == ".git" or rel.startswith(".git" + os.sep):
+        raise Usage(f"{raw} is repository metadata, not a working-tree file")
+    full = repo / rel
+    if full.is_dir():
+        raise Usage(f"{raw} is a directory; name the files")
+    tracked = L._git(repo, "ls-files", "--error-unmatch", "--", rel).returncode == 0 or \
+        L._git(repo, "cat-file", "-e", f"HEAD:{rel}").returncode == 0
+    if not full.exists() and not full.is_symlink() and not tracked:
+        raise Usage(f"{raw} does not exist and is not a tracked deletion")
+    if not tracked and L._git(repo, "check-ignore", "-q", "--", rel).returncode == 0:
+        raise Usage(f"{raw} is gitignored")
+    return rel
 
 
-def _run(cmd: str, args: list[str]) -> int:
+def _run(cmd: str, args: list[str], opts: dict) -> int:
     if cmd == "hook":
         payload = json.loads(sys.stdin.read() or "{}")
         context = L.hook(payload)
@@ -71,13 +164,9 @@ def _run(cmd: str, args: list[str]) -> int:
         return run(args)
     if cmd in ("install", "uninstall"):
         from .install import install, uninstall
-        unknown = [a for a in args if a != "--force"]
-        if unknown:
-            print(f"masons-mark {cmd}: unknown argument {unknown[0]}", file=sys.stderr)
-            return 2
         if cmd == "uninstall":
-            return uninstall(Path.cwd(), force="--force" in args)
-        return install(Path.cwd(), force="--force" in args)
+            return uninstall(Path.cwd(), force=opts["force"])
+        return install(Path.cwd(), force=opts["force"])
     repo = _toplevel()
     if repo is None:
         if cmd in HOOK_COMMANDS:
@@ -88,18 +177,18 @@ def _run(cmd: str, args: list[str]) -> int:
     if cmd == "guard-staged":
         return _verdict(L.guard_staged(repo, me))
     if cmd == "guard-amend":
-        pid = _parent_pid(args)
+        pid = opts["pid"]
         if pid is not None and not L.parent_is_amend(pid):
             return 0
         return _verdict(L.guard_amend(repo, me))
     if cmd == "settle":
         if not L.is_off():
-            pid = _parent_pid(args)
+            pid = opts["pid"]
             L.record_commit(repo, me, amend=pid is not None and L.parent_is_amend(pid))
         return 0
     if cmd == "settle-rewrite":
         if not L.is_off():
-            L.settle_rewrite(repo, me, args[0] if args else "", sys.stdin.read())
+            L.settle_rewrite(repo, me, opts["kind"], sys.stdin.read())
         return 0
     if cmd == "repair":
         from .commit import LOCK_WAIT_SECS, _lock
@@ -127,16 +216,8 @@ def _run(cmd: str, args: list[str]) -> int:
                   "inside an agent that exports CODEX_SESSION_ID or CLAUDE_CODE_SESSION_ID).",
                   file=sys.stderr)
             return 2
-        if not args:
-            print("masons-mark claim: name at least one path", file=sys.stderr)
-            return 2
-        for raw in args:
-            rel = os.path.relpath(os.path.normpath(os.path.join(os.path.realpath(Path.cwd()), raw)),
-                                  os.path.realpath(repo))
-            if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
-                print(f"masons-mark claim: {raw} is not a file inside this repository",
-                      file=sys.stderr)
-                return 2
+        rels = [_claimable(repo, raw) for raw in opts["paths"]]   # all checked before any claim
+        for rel in rels:
             added, removed = L.claim(repo, rel, me)
             print(f"masons-mark: {rel}: {added} added and {removed} removed unattributed line(s) "
                   f"now belong to {L.session_label(me)}")
@@ -157,8 +238,26 @@ def main(argv: list[str] | None = None) -> int:
         print(__version__)
         return 0
     cmd, rest = args[0], args[1:]
+    if cmd == "commit":
+        opts: dict = {}          # commit parses its own arguments, help included
+    else:
+        try:
+            opts = parse(cmd, rest)
+        except Usage as exc:
+            print(f"masons-mark {cmd}: {exc}", file=sys.stderr)
+            if cmd in COMMAND_HELP:
+                print(_help(cmd).split("\n", 1)[0], file=sys.stderr)
+            else:
+                print(USAGE, end="", file=sys.stderr)
+            return 2
+        if opts.get("help"):
+            print(_help(cmd), end="")
+            return 0
     try:
-        return _run(cmd, rest)
+        return _run(cmd, rest, opts)
+    except Usage as exc:
+        print(f"masons-mark {cmd}: {exc}", file=sys.stderr)
+        return 2
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001 - a hot-path hook must fail open

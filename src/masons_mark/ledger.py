@@ -1376,7 +1376,12 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
     return EXIT_REFUSED
 
 
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
 def commit_owner(repo: Path, sha: str) -> str:
+    if not _OBJECT_ID.fullmatch(sha):     # an id is a file name here, never a path
+        return ""
     try:
         return (state_root(repo) / "commits" / sha).read_text(encoding="utf-8").strip()
     except OSError:
@@ -1485,11 +1490,19 @@ def settle_rewrite(repo: Path, me: str, kind: str, pairs_text: str) -> None:
     """post-rewrite: for `git commit --amend`, settle only what the new commit adds."""
     if kind != "amend":
         return
+    width = 64 if _git(repo, "rev-parse", "--show-object-format").stdout.strip() == "sha256" else 40
     for row in pairs_text.splitlines():
         parts = row.split()
         if len(parts) < 2:
             continue
         old, new = parts[0], parts[1]
+        # Final review, finding 6: the new id becomes a file name under the state directory,
+        # so it must be a full id of this repository's format naming a real commit first.
+        if not all(len(oid) == width and _OBJECT_ID.fullmatch(oid) and
+                   _git(repo, "cat-file", "-t", oid).stdout.strip() == "commit" for oid in (old, new)):
+            print(f"masons-mark settle-rewrite: skipped {row.strip()[:120]!r}: not a commit pair",
+                  file=sys.stderr)
+            continue
         owner = me or commit_owner(repo, old)
         if owner:
             (state_dir(repo) / "commits" / new).write_text(owner + "\n", encoding="utf-8")
