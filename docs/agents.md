@@ -69,15 +69,31 @@ in files another session is working on.
 
 ### Headless runs (`claude -p`)
 
-A headless run cannot answer permission prompts, so allow the commands it needs up
-front, for example:
+A headless run cannot answer permission prompts, so set its identity and allow the
+commands it needs before it starts. A literal, narrow setup:
 
 ```sh
-claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark:*),Bash(git status:*),Bash(git diff:*)"
+cd your-repo
+export MASONS_MARK_SESSION=nightly-docs   # one name per concurrent run
+claude -p "Update the changelog. Commit with: masons-mark commit -m <message> -- <paths>" \
+  --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status),Bash(git status),Bash(git diff *)"
 ```
 
-or the equivalent `permissions.allow` entries in `.claude/settings.json`. Hooks from the
-project's `.claude/settings.json` run in headless mode too.
+`MASONS_MARK_SESSION` is read first everywhere, by the edit hook and by the commit
+command alike, so exporting it before launch makes both agree on who the run is, and
+two runs started side by side stay apart. Allow only the masons-mark commands the run
+needs; avoid an unrestricted `Bash` permission. The same rules can live in
+`permissions.allow` in `.claude/settings.json`, and the hooks from that file run in
+headless mode too.
+
+**When a command is denied.** Claude Code's allow rules do not match past a leading
+variable assignment, other than a short list of known-safe variables
+([permissions documentation](https://code.claude.com/docs/en/permissions)). So
+`MASONS_MARK_ADOPT=3f2a masons-mark commit ...` does not match
+`Bash(masons-mark commit *)` and is refused in a headless run. Set such variables before
+launching instead (`export MASONS_MARK_ADOPT=...`), or allow that exact command. If
+`masons-mark commit` refuses with "no session identity", `MASONS_MARK_SESSION` was not
+exported in the shell that started `claude`.
 
 ## Codex
 

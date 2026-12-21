@@ -48,9 +48,12 @@ COMMAND_HELP = {
               "not ignored. Use -- before a file name that starts with a dash."),
     "repair": ("repair", "Finish a commit whose shared-index update was interrupted."),
     "install": ("install [--force]",
-                "Write the git hook shims and print the Claude Code settings. --force replaces\n"
-                "hooks that masons-mark did not write (they are kept as backups)."),
-    "uninstall": ("uninstall [--force]", "Remove the git hook shims, restoring any hook they replaced."),
+                "Write the git hook shims and print the Claude Code settings. A hook masons-mark\n"
+                "did not write, or a shim edited since, is left alone; --force replaces it and\n"
+                "keeps the old file (<hook>.masons-mark-backup, or .masons-mark-modified)."),
+    "uninstall": ("uninstall [--force]",
+                  "Remove the git hook shims, restoring any hook they replaced. A shim edited\n"
+                  "since it was written is left in place and named (exit 1)."),
     "hook": ("hook < payload.json", "Agent hook entry: reads one Claude Code hook payload on stdin."),
     "guard-staged": ("guard-staged", "pre-commit: refuse another live session's staged lines."),
     "guard-amend": ("guard-amend [--parent-pid N]",

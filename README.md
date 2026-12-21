@@ -18,8 +18,8 @@ refused.
 It is a small Python tool (standard library only, Python 3.10 or newer) plus three git
 hook shims.
 
-> Status: 0.1.0, the first release. The design has run daily on a busy shared repository,
-> but this standalone package is new. Read [Known limits](#known-limits) before you rely on it.
+> Status: 0.1.1, a fix release after an independent review of 0.1.0. The design has run
+> daily on a busy shared repository, but this standalone package is new. Read [Known limits](#known-limits) before you rely on it.
 
 ## The problem
 
@@ -101,8 +101,8 @@ PASS: two sessions, one file, two clean commits.
 ## Install
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.1.0
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.1.0
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.1.1
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.1.1
 cd your-repo
 masons-mark install
 ```
@@ -112,6 +112,9 @@ Pin a release tag as above rather than installing whatever `main` holds today.
 `install` writes `.git/hooks/pre-commit`, `post-commit` and `post-rewrite`. It will not
 overwrite a hook it did not write; it prints the lines to add to your existing hook
 instead (or use `--force`, which keeps your old hook as `<name>.masons-mark-backup`).
+Each shim records its own hash, so a shim you have edited (a local check appended,
+say) is not overwritten by a reinstall either: `--force` keeps it as
+`<name>.masons-mark-modified`. Copy your additions into the new shim.
 It also refuses to write into a `core.hooksPath` directory outside the repository,
 because that would change every repository using it.
 
@@ -119,10 +122,20 @@ Then wire up your agent. For Claude Code, merge
 [`examples/claude-code-settings.json`](examples/claude-code-settings.json) into
 `.claude/settings.json`. For Codex, merge
 [`examples/codex-hooks.json`](examples/codex-hooks.json) into `.codex/hooks.json`. For
-other agents, and for headless runs, see [docs/agents.md](docs/agents.md).
+other agents, see [docs/agents.md](docs/agents.md). A headless run (`claude -p`) needs its
+identity set before it starts, because an allow rule does not match a command that begins
+with a variable assignment:
+
+```sh
+export MASONS_MARK_SESSION=nightly-docs
+claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status)"
+```
+
+[docs/agents.md](docs/agents.md#headless-runs-claude--p) has the full setup and what to do
+when a command is denied.
 
 To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
-hook they replaced. If the hooks live in a directory outside the repository (a shared
+hook they replaced. A shim you edited stays in place, named, and the command exits 1. If the hooks live in a directory outside the repository (a shared
 `core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` entries from your agent settings,
 and, if you want the records gone too, the directory `uninstall` names.
 
@@ -134,6 +147,7 @@ masons-mark commit -m "Fix the parser" -- src/parser.py tests/test_parser.py
 masons-mark commit -F msg.txt -- src/       # a directory covers the files under it
 masons-mark claim src/parser.py             # "the unattributed lines here are mine"
 masons-mark repair                          # finish a commit that was interrupted
+masons-mark <command> --help               # each command's own usage; changes nothing
 ```
 
 The commit command refuses `-A`, `-a`, `.`, pathspec magic such as `:/` or
@@ -144,9 +158,17 @@ Push as a separate step.
 Exit codes: `0` committed, `2` usage error or a merge/rebase in progress, `3` nothing to
 stage or a git step failed, `4` the commit failed or a hook refused it (its output is
 shown verbatim), `5` a shared file cannot be split safely (the message says why and
-what to do), `6` ownership could not be established. Nothing is committed on any
-non-zero exit. A commit that was made but whose index update did not finish still
-exits `0`, with a warning that names `masons-mark repair`.
+what to do), `6` ownership could not be established, `7` an error came after HEAD
+moved and the command cannot prove the new HEAD is its own commit (another session may
+have committed at that moment; check `git log` before retrying, or the same lines can be
+committed twice). Nothing is committed on any other non-zero exit. A commit that was
+made but whose index update did not finish still exits `0`, with a warning that names
+`masons-mark repair`.
+
+Every other command exits `2` on a usage error (an unknown option, a missing or extra
+argument) before it reads or writes anything. `claim` checks every path first: each
+must be a file inside the repository (existing, or a tracked deletion) and not ignored;
+a directory, a `.git` path or a misspelt name stops it with `2` and nothing is claimed.
 
 `masons-mark status` prints one line per other session, for people to read:
 
@@ -193,8 +215,15 @@ where it can.
   session's edit hook finishes and credits it.
 - **The split matches lines by text.** If both you and another live session added an
   identical line (a blank line, a lone `}`), the split cannot tell which occurrence is
-  yours and may commit theirs in place of yours. The commit command prints a `CHECK`
-  line when this can happen. Look at `git show HEAD:<file>` before you push.
+  yours and may commit theirs in place of yours. The commit command commits your count
+  of that line and prints a `CHECK` line; look at `git show HEAD:<file>` before you push.
+  A plain `git commit` is stricter: its index may hold their copy and nothing can tell,
+  so the pre-commit hook refuses it. And when one of you removes such a line again, the
+  remaining copies can no longer be told apart at all: they become uncertain, and
+  neither session can commit them until one of you commits, goes quiet, or takes the
+  other's lines with `MASONS_MARK_ADOPT`. This costs refusals on files where two
+  sessions add and remove repeated lines at once; it never commits a line as the wrong
+  session's without a `CHECK`.
 - **A path that is already staged is committed as staged.** After `git mv`, `git add -p`
   or any edit made after staging, the commit takes the staged version and leaves your
   later edits in the working tree. It prints a `NOTE` when the working tree still
@@ -204,7 +233,9 @@ where it can.
 - **Shell edits have no author.** A change made by `sed`, a formatter or a script is
   recorded as unknown. In a file nobody else is editing that does not matter. In a
   shared file the commit stops (exit 5) until you claim it. `claim` hands over every
-  unknown or uncertain line in the file, including one another session wrote.
+  unknown or uncertain line in the file, including one another session wrote; it never
+  takes a line a known live session wrote, even after that session moved the file. That
+  needs `MASONS_MARK_ADOPT`.
 - **New, binary, deleted and symlinked files cannot be split.** If one is shared with a live
   session, the commit stops and says so.
 - **Moving a file another session is editing.** Ownership belongs to a path. When a file

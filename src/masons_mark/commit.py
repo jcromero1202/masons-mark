@@ -26,6 +26,8 @@ Exit codes, distinct so a caller can tell why:
     4  `git commit` failed or a hook blocked it, or the lock was held too long
     5  a named file holds another live session's lines and cannot be split safely
     6  ownership could not be established (internal error); nothing committed
+    7  an error came after HEAD moved, and HEAD is not provably this command's commit
+       (another commit may have landed): check `git log` before retrying
 """
 
 from __future__ import annotations
