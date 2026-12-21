@@ -221,3 +221,72 @@ def test_one_sessions_own_repeated_lines_still_commit(repo):
     out = mm(repo, "commit", "-m", "x", "--", "f.txt", env=as_session(A))
     assert out.returncode == 0, out.stderr
     assert "line 17\n}\n" in git(repo, "show", "HEAD:f.txt").stdout
+
+
+# ── Finding 3: recovery belongs to one worktree and to one proven commit ──────────────────
+
+def _private_commit(repo: Path, old: str, rel: str = "f.txt") -> str:
+    """Commit `rel` through a private index, leaving the shared index at `old`."""
+    blob = git(repo, "hash-object", "-w", rel).stdout.strip()
+    env = {**os.environ, "GIT_INDEX_FILE": str(repo / ".git" / "private-index")}
+    git(repo, "read-tree", old, env=env)
+    git(repo, "update-index", "--cacheinfo", f"100644,{blob},{rel}", env=env)
+    tree = git(repo, "write-tree", env=env).stdout.strip()
+    new = git(repo, "commit-tree", tree, "-p", old, "-m", "A").stdout.strip()
+    git(repo, "update-ref", "HEAD", new)
+    return tree
+
+
+def test_repair_in_another_worktree_leaves_this_worktrees_marker_and_index_alone(repo, tmp_path):
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    other = tmp_path / "other"
+    git(repo, "worktree", "add", "-q", "-b", "other", str(other), old)
+    (other / "f.txt").write_text(BASE + "staged in other\n")
+    git(other, "add", "f.txt")
+    staged_before = git(other, "diff", "--cached").stdout
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    L.begin_inflight(repo, old, ["f.txt"])
+    _private_commit(repo, old)
+    out = mm(other, "repair", env=as_session(B))
+    assert out.returncode == 0, out.stderr
+    assert git(other, "diff", "--cached").stdout == staged_before     # the other index untouched
+    assert L._read_inflight(repo) is not None                          # this worktree still guarded
+
+
+def test_an_unreadable_marker_is_kept_and_repair_says_so(repo):
+    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"])
+    marker = L._inflight_path(repo)
+    marker.write_text("{not json")
+    out = mm(repo, "repair", env=as_session(A))
+    assert out.returncode == 1
+    assert marker.exists() and "cannot be read" in out.stderr
+
+
+def test_repair_will_not_resync_against_a_head_it_cannot_prove_is_the_interrupted_commit(repo):
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    L.begin_inflight(repo, old, ["f.txt"])
+    _private_commit(repo, old)
+    (repo / "g.txt").write_text("later\n")
+    git(repo, "add", "g.txt")
+    git(repo, "commit", "-qm", "a later commit by someone else")
+    index_before = (repo / ".git" / "index").read_bytes()
+    out = mm(repo, "repair", env=as_session(A))
+    assert out.returncode == 1, out.stdout + out.stderr
+    assert (repo / ".git" / "index").read_bytes() == index_before
+    assert L._read_inflight(repo) is not None
+
+
+def test_a_marker_left_by_0_1_0_still_guards_and_is_finished_in_the_main_worktree(repo, state):
+    import json
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    L.state_dir(repo)
+    legacy = state / "inflight.json"
+    legacy.write_text(json.dumps({"id": "x", "pid": 999999999, "old": old, "paths": ["f.txt"]}))
+    with pytest.raises(RuntimeError):
+        L.begin_inflight(repo, old, ["f.txt"])                   # still unresolved
+    _private_commit(repo, old)
+    assert mm(repo, "repair", env=as_session(A)).returncode == 0
+    assert not legacy.exists()
+    assert git(repo, "diff", "--cached", "--quiet").returncode == 0

@@ -413,7 +413,9 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     sys.stderr.flush()
     msg_args = ["-F", opts.message_file] if opts.message_file else ["-m", opts.message]
     try:
-        token = L.begin_inflight(repo, old_head, staged)
+        # The tree this commit will record, so recovery can prove which commit it is.
+        tree = _git(repo, "write-tree", env=genv).stdout.strip()
+        token = L.begin_inflight(repo, old_head, staged, tree=tree)
     except (OSError, RuntimeError) as exc:
         _say(f"could not record the commit in progress ({exc}); nothing was committed.")
         return EXIT_LEDGER_ERROR, False

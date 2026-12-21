@@ -53,7 +53,7 @@ CONTESTED = "!"   # prefix: "!a,b" = written while sessions a and b had edits op
 DEFAULT_LIVE_TTL_SECS = 6 * 3600
 PENDING_TTL_SECS = 120          # an edit hook pair (before/after) is open at most this long
 STATE_TAG = ".masons-mark-state"
-STATE_ENTRIES = {STATE_TAG, "files", "live", "commits", "warned", "inflight.json"}
+STATE_ENTRIES = {STATE_TAG, "files", "live", "commits", "warned", "inflight.json", "inflight"}
 EXIT_REFUSED = 1  # the ONLY code a caller treats as a block; anything else is fail-open
 DIRTY_SCAN_CAP = 300
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -1239,57 +1239,122 @@ def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None
 # moved too. Until then the shared index still holds the files as they were, and a plain
 # `git commit` by anyone would commit that older version: a silent revert. The commit
 # command writes this marker before committing and removes it after the resync.
+def _git_dir(repo: Path) -> str:
+    return _git(repo, "rev-parse", "--absolute-git-dir").stdout.strip("\n")
+
+
 def _inflight_path(repo: Path) -> Path:
-    return state_root(repo) / "inflight.json"
+    """This worktree's marker. Linked worktrees share the state directory but each has its
+    own index, so each has its own marker (final review, finding 3)."""
+    key = hashlib.sha256(_git_dir(repo).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return state_root(repo) / "inflight" / f"{key}.json"
 
 
-def begin_inflight(repo: Path, old_head: str, paths: list[str]) -> str:
-    """Record a commit about to be made. Returns the marker's id. Refuses (RuntimeError)
-    while an earlier commit's marker is unresolved: run `repair_inflight` first."""
-    path = _inflight_path(repo)
+def _legacy_inflight_path(repo: Path) -> Path | None:
+    """A 0.1.0 marker carries no worktree. It can only be the main worktree's."""
+    common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip("\n")
+    return state_root(repo) / "inflight.json" if common and common == _git_dir(repo) else None
+
+
+def _marker(repo: Path) -> Path | None:
+    """The existing marker for this worktree (current or 0.1.0 layout), else None."""
+    legacy = _legacy_inflight_path(repo)
+    for path in (_inflight_path(repo), legacy):
+        if path is not None and path.exists():
+            return path
+    return None
+
+
+def begin_inflight(repo: Path, old_head: str, paths: list[str], tree: str = "") -> str:
+    """Record a commit about to be made: its parent (`old_head`) and, when known, the tree
+    it will commit, so recovery can prove which commit it is. Returns the marker's id.
+    Refuses (RuntimeError) while an earlier commit's marker is unresolved: run
+    `repair_inflight` first."""
     state_dir(repo)
-    if path.exists():
+    if _marker(repo) is not None:
         raise RuntimeError("an earlier commit's shared-index update is unfinished")
+    path = _inflight_path(repo)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     token = f"{os.getpid()}-{time.time_ns()}"
     tmp = path.with_name(f"inflight.{os.getpid()}.tmp")
     tmp.write_text(json.dumps({"id": token, "pid": os.getpid(), "old": old_head or EMPTY_TREE,
-                               "paths": paths, "t": time.time()}), encoding="utf-8")
+                               "tree": tree, "git_dir": _git_dir(repo), "paths": paths,
+                               "t": time.time()}), encoding="utf-8")
     os.replace(tmp, path)
     return token
 
 
+class UnreadableMarker(dict):
+    """A marker that exists but cannot be parsed: it is kept, never trusted."""
+
+
 def _read_inflight(repo: Path) -> dict | None:
-    try:
-        data = json.loads(_inflight_path(repo).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+    path = _marker(repo)
+    if path is None:
         return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return UnreadableMarker(path=str(path))
+    return data if isinstance(data, dict) else UnreadableMarker(path=str(path))
 
 
 def end_inflight(repo: Path, token: str | None = None) -> None:
     """Remove the marker; with `token`, only if it is still that commit's marker."""
-    if token is not None and (_read_inflight(repo) or {}).get("id") != token:
+    path = _marker(repo)
+    if path is None or (token is not None and (_read_inflight(repo) or {}).get("id") != token):
         return
     try:
-        _inflight_path(repo).unlink()
+        path.unlink()
     except OSError:
         pass
 
 
+def landed_commit(repo: Path, old: str, tree: str, env: Mapping[str, str] | None = None) -> str:
+    """HEAD when it is provably the commit recorded as (parent `old`, `tree`), else "".
+    Without a recorded tree only the parent can be checked."""
+    head = head_sha(repo, env=env)
+    if not head or head == old:
+        return ""
+    parent = _git(repo, "rev-parse", "-q", "--verify", f"{head}^", env=env).stdout.strip()
+    if parent != (old if old != EMPTY_TREE else ""):
+        return ""
+    if tree and _git(repo, "rev-parse", "-q", "--verify", f"{head}^{{tree}}", env=env).stdout.strip() != tree:
+        return ""
+    return head
+
+
 def repair_inflight(repo: Path) -> int:
-    """Finish an earlier commit's shared-index update, if one is unfinished.
+    """Finish this worktree's interrupted shared-index update, if one is unfinished.
 
     The caller holds the commit lock, so the commit that wrote the marker has finished
-    or died. It moves only index entries that still hold the version from before that
-    commit, which nobody chose to stage. Returns 0 when nothing is left unfinished, 1
-    when the update still cannot be completed."""
+    or died. The index is moved only when HEAD is provably the interrupted commit (its
+    recorded parent and tree), and then only entries that still hold the version from
+    before that commit. Anything less certain keeps the marker and asks for inspection.
+    Returns 0 when nothing is left unfinished, 1 when it still is."""
     data = _read_inflight(repo)
     if data is None:
-        if _inflight_path(repo).exists():
-            end_inflight(repo)  # unreadable: it protects nothing
         return 0
+    if isinstance(data, UnreadableMarker):
+        print(f"masons-mark: the interrupted-commit marker {data['path']} cannot be read, so it is\n"
+              "  kept. Check that the index matches HEAD for the files you committed last\n"
+              "  (`git status`), then delete that file.", file=sys.stderr)
+        return 1
+    if data.get("git_dir") and data["git_dir"] != _git_dir(repo):
+        print("masons-mark: the interrupted-commit marker belongs to another worktree; "
+              "run repair there.", file=sys.stderr)
+        return 1
     old = str(data.get("old") or EMPTY_TREE)
-    if (head_sha(repo) or EMPTY_TREE) != old and resync_shared_index(repo, old) != 0:
+    if (head_sha(repo) or EMPTY_TREE) == old:
+        end_inflight(repo, data.get("id"))   # the commit never landed
+        return 0
+    if not landed_commit(repo, old, str(data.get("tree") or "")):
+        print(f"masons-mark: HEAD is not the interrupted commit (parent {old[:8]}): another commit\n"
+              "  landed since, so updating the index automatically could undo it. Check\n"
+              "  `git log` and `git status`, stage what the index should hold, then run\n"
+              f"  `masons-mark repair` again after deleting {_marker(repo)}.", file=sys.stderr)
+        return 1
+    if resync_shared_index(repo, old) != 0:
         return 1
     end_inflight(repo, data.get("id"))
     return 0

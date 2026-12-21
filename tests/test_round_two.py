@@ -71,7 +71,7 @@ def test_a_plain_commit_cannot_undo_a_commit_whose_index_update_is_pending(repo)
 def test_the_commit_command_leaves_no_in_flight_marker(repo, state):
     edit(repo, A, "line 3\n", "line 3 by A\n")
     assert lane(repo, A, "f.txt").returncode == EXIT_OK
-    assert not (state / "inflight.json").exists()
+    assert not L._inflight_path(repo).exists()
 
 
 # ── N3: an observer must not turn another session's open edit into "free" ────
@@ -375,7 +375,7 @@ def test_an_unfinished_update_is_repaired_before_the_next_commit_not_overwritten
     write(repo, "g.txt", "B's file\n")
     out = lane(repo, B, "g.txt")  # the next commit finishes A's update first
     assert out.returncode == EXIT_OK, out.stderr
-    assert not (state / "inflight.json").exists()
+    assert not L._inflight_path(repo).exists()
     assert git(repo, "diff", "--cached", "--quiet").returncode == 0, "no staged undo is left"
     assert "line 3 by A" in committed(repo)
 
@@ -389,14 +389,14 @@ def test_a_second_marker_is_refused_while_one_is_unresolved(repo):
 def test_repair_finishes_an_interrupted_update(repo, state):
     edit(repo, A, "line 3\n", "line 3 by A\n")
     _land_without_resync(repo)
-    data = json.loads((state / "inflight.json").read_text())
+    data = json.loads(L._inflight_path(repo).read_text())
     data["pid"] = 999999999  # that commit command has died
-    (state / "inflight.json").write_text(json.dumps(data))
+    L._inflight_path(repo).write_text(json.dumps(data))
     out = subprocess.run([sys.executable, "-m", "masons_mark", "repair"], cwd=repo,
                          capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert git(repo, "diff", "--cached", "--quiet").returncode == 0
-    assert not (state / "inflight.json").exists()
+    assert not L._inflight_path(repo).exists()
 
 
 def test_an_incomplete_index_write_never_replaces_the_index(repo, monkeypatch):
@@ -424,7 +424,7 @@ def test_a_failure_after_the_commit_keeps_the_marker_and_says_the_commit_exists(
     code = C.run(["-m", "x", "--repo", str(repo), "--", "f.txt"])
     assert code == EXIT_OK
     assert "line 3 by A" in committed(repo)
-    assert (state / "inflight.json").exists(), "kept, so the undo stays guarded"
+    assert L._inflight_path(repo).exists(), "kept, so the undo stays guarded"
 
 
 def test_moving_a_file_with_contested_lines_keeps_them_contested(repo):
