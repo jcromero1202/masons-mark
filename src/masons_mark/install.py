@@ -107,7 +107,7 @@ def _state(target: Path) -> str:
         return "ours" if recorded == _digest(lines[0] + "".join(lines[2:])) else "modified"
     name = target.name
     legacy = shim_text(name, ["x"])
-    legacy = "".join(l for l in legacy.splitlines(True) if not l.startswith(DIGEST_PREFIX))
+    legacy = "".join(ln for ln in legacy.splitlines(True) if not ln.startswith(DIGEST_PREFIX))
     head, _, body = legacy.partition(_runner(["x"]))
     match = _LEGACY_RUNNER.match(text, len(head)) if text.startswith(head) else None
     return "ours" if match and text[match.end():] == body else "modified"

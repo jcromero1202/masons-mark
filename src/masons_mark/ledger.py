@@ -1253,8 +1253,11 @@ def _inflight_path(repo: Path) -> Path:
 
 def _legacy_inflight_path(repo: Path) -> Path | None:
     """A 0.1.0 marker carries no worktree. It can only be the main worktree's."""
-    common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip("\n")
-    return state_root(repo) / "inflight.json" if common and common == _git_dir(repo) else None
+    raw = _git(repo, "rev-parse", "--git-common-dir").stdout.strip("\n")  # relative to repo
+    if not raw:
+        return None
+    common = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(str(repo), raw))
+    return state_root(repo) / "inflight.json" if common == os.path.realpath(_git_dir(repo)) else None
 
 
 def _marker(repo: Path) -> Path | None:

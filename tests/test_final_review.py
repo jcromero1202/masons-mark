@@ -13,7 +13,7 @@ import pytest
 
 from masons_mark import ledger as L
 
-from conftest import A, B, BASE, as_session, edit, git, mm
+from conftest import BASE, A, B, as_session, edit, git, mm
 
 SUBCOMMANDS = ("commit", "status", "claim", "repair", "install", "uninstall", "hook",
                "guard-staged", "guard-amend", "settle", "settle-rewrite")
@@ -382,8 +382,8 @@ def test_an_unedited_0_1_0_shim_is_still_recognised_and_upgraded(repo):
     hooks = _installed(repo)
     for name in I.HOOKS:   # rewrite each as 0.1.0 wrote it: no digest line
         path = hooks / name
-        path.write_text("".join(l for l in path.read_text().splitlines(True)
-                                if not l.startswith(I.DIGEST_PREFIX)))
+        path.write_text("".join(ln for ln in path.read_text().splitlines(True)
+                                if not ln.startswith(I.DIGEST_PREFIX)))
         assert I._state(path) == "ours"
     (hooks / "post-rewrite").write_text((hooks / "post-rewrite").read_text() + "echo mine\n")
     assert I._state(hooks / "post-rewrite") == "modified"
@@ -395,8 +395,10 @@ def test_an_unedited_0_1_0_shim_is_still_recognised_and_upgraded(repo):
 
 def test_a_quiet_sessions_contested_replacement_counts_its_removal(repo, state):
     import time
-    from conftest import shell_edit
+
     from test_round_two import payload
+
+    from conftest import shell_edit
     L.hook(payload(repo, B, "PreToolUse"))
     shell_edit(repo, "line 15\n", "line 15 by B\n")
     L.observe(repo, "f.txt", L.UNKNOWN)
