@@ -114,7 +114,9 @@ overwrite a hook it did not write; it prints the lines to add to your existing h
 instead (or use `--force`, which keeps your old hook as `<name>.masons-mark-backup`).
 Each shim records its own hash, so a shim you have edited (a local check appended,
 say) is not overwritten by a reinstall either: `--force` keeps it as
-`<name>.masons-mark-modified`. Copy your additions into the new shim.
+`<name>.masons-mark-modified`. Copy your additions into the new shim. A hook written
+by 0.1.0 has no hash, so it is never judged: `install` and `uninstall` keep it as
+`<name>.masons-mark-0.1.0` and leave it in place if that name is taken.
 It also refuses to write into a `core.hooksPath` directory outside the repository,
 because that would change every repository using it.
 
@@ -127,7 +129,7 @@ identity set before it starts, because an allow rule does not match a command th
 with a variable assignment:
 
 ```sh
-export MASONS_MARK_SESSION="nightly-docs-$(date +%Y%m%dT%H%M%S)-$$"   # unique per run
+export MASONS_MARK_SESSION="nightly-docs-$(python3 -c 'import uuid; print(uuid.uuid4())')"   # unique per run
 claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status)"
 ```
 
@@ -163,7 +165,7 @@ cannot say its commit finished normally: `git commit` was killed or failed while
 moved, or an error came after HEAD moved. Do not retry blindly (the same lines could be
 committed twice): check `git log -3 --stat`, then run `masons-mark repair`, which
 finishes the index when the commit is provably this command's and explains otherwise.
-Nothing is committed on any other non-zero exit. A commit that finished but whose index
+On any other non-zero exit this command made no commit. A commit that finished but whose index
 update did not still exits `0`, with a warning that names `masons-mark repair`.
 
 Every other command exits `2` on a usage error (an unknown option, a missing or extra
@@ -203,6 +205,11 @@ All settings are environment variables.
 These are the cases where Mason's Mark can be wrong or silent. Each one prints a note
 where it can.
 
+- **A staged line can lend its credit to a peer's identical line.** If you stage a line,
+  then remove it from the working file while keeping it staged, and a live peer adds
+  the same text elsewhere, the record holds one credit for both copies, and it is
+  yours. A plain commit can then stage the peer's copy. The record counts staged and
+  working copies together; separating them is planned for 0.1.2.
 - **Adjacent changes stop the commit.** When your change and another live session's
   change replace the same or neighbouring lines, `git diff` shows them as one block and
   nothing records which new line replaced which old one. The commit refuses (exit 5),

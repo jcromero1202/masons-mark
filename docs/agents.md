@@ -32,8 +32,8 @@ own lines look like someone else's. Two setups get that right:
   hooks, inherit it, and it wins over the payload id everywhere:
 
   ```sh
-  MASONS_MARK_SESSION="codex-$(date +%s)" codex
-  MASONS_MARK_SESSION="aider-$(date +%s)" aider
+  MASONS_MARK_SESSION="codex-$(python3 -c 'import uuid; print(uuid.uuid4())')" codex
+  MASONS_MARK_SESSION="aider-$(python3 -c 'import uuid; print(uuid.uuid4())')" aider
   ```
 
 Use a different value per running session, made of letters, digits and `._:@+-`. A
@@ -74,7 +74,7 @@ commands it needs before it starts. A literal, narrow setup:
 
 ```sh
 cd your-repo
-export MASONS_MARK_SESSION="nightly-docs-$(date +%Y%m%dT%H%M%S)-$$"   # unique per run
+export MASONS_MARK_SESSION="nightly-docs-$(python3 -c 'import uuid; print(uuid.uuid4())')"   # unique per run
 claude -p "Update the changelog. Commit with: masons-mark commit -m <message> -- <paths>" \
   --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status),Bash(git status),Bash(git diff *)"
 ```
