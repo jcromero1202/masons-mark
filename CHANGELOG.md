@@ -6,7 +6,7 @@ All notable changes to this project are recorded here. The format follows
 
 ## [0.1.1] - 2026-12-21
 
-A fix release after an independent review of 0.1.0 and three rounds of re-review.
+A fix release after an independent review of 0.1.0 and four rounds of re-review.
 Upgrading needs no migration in most repositories. `masons-mark install` replaces each
 hook 0.1.0 wrote and keeps the old one byte for byte as `<hook>.masons-mark-0.1.0`:
 0.1.0 recorded no hash, so whether you edited it cannot be told, and any addition of
