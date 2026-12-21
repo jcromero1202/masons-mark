@@ -155,3 +155,30 @@ def test_shared_staging_is_copied_only_from_a_single_resolved_entry(repo):
     _stash_conflict(repo)
     with pytest.raises(L.UnmergedEntry):
         L.resolved_entry(repo, "f.txt", dict(os.environ))
+
+
+# ── Finding 4: a claim never takes a known live peer's lines ──────────────────────────────
+
+def _move_with_peer_line(repo: Path) -> None:
+    edit(repo, B, "line 15\n", "line 15\nadded by B\n")      # a pure insertion: nothing stays in f.txt
+    L.touch_live(repo, B)
+    git(repo, "mv", "f.txt", "g.txt")
+    git(repo, "add", "g.txt")
+    L.scan_after_shell(repo, L.UNKNOWN)
+
+
+def test_claiming_a_moved_file_does_not_take_a_live_peers_line(repo):
+    _move_with_peer_line(repo)
+    head = git(repo, "rev-parse", "HEAD").stdout
+    out = mm(repo, "commit", "-m", "move", "--claim", "f.txt", "--", "f.txt", "g.txt",
+             env=as_session(A))
+    assert out.returncode == 5, out.stdout + out.stderr
+    assert git(repo, "rev-parse", "HEAD").stdout == head
+
+
+def test_adopting_the_peer_on_purpose_still_commits_the_move(repo):
+    _move_with_peer_line(repo)
+    out = mm(repo, "commit", "-m", "move", "--", "f.txt", "g.txt",
+             env={**as_session(A), "MASONS_MARK_ADOPT": B[:8]})
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "added by B" in git(repo, "show", "HEAD:g.txt").stdout

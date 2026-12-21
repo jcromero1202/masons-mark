@@ -874,11 +874,13 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     lost: Counter = Counter()
     for owners in gone.values():
         for owner in owners:
-            if claimed:
-                continue
+            # A claim takes unattributed and contested lines only. A known live peer's line
+            # that left with a moved file is taken by adoption alone (final review, finding 4).
             if _is_session(owner) and owner != me and not _adopted(owner, adopt) \
                     and is_live(repo, owner, now):
                 lost[owner] += 1
+            elif claimed:
+                continue
             elif owner.startswith(CONTESTED) and contested_owners.get(owner):
                 for name in contested_owners[owner] or ():
                     lost[name] += 1
