@@ -182,3 +182,42 @@ def test_adopting_the_peer_on_purpose_still_commits_the_move(repo):
              env={**as_session(A), "MASONS_MARK_ADOPT": B[:8]})
     assert out.returncode == 0, out.stdout + out.stderr
     assert "added by B" in git(repo, "show", "HEAD:g.txt").stdout
+
+
+# ── Finding 1: identical lines from two sessions never silently change owners ─────────────
+
+def _two_braces(repo: Path) -> None:
+    edit(repo, A, "line 3\n", "line 3\n}\n")
+    edit(repo, B, "line 17\n", "line 17\n}\n")
+    L.touch_live(repo, A)
+    L.touch_live(repo, B)
+
+
+def test_when_one_of_two_identical_lines_goes_the_survivor_is_contested_not_given_to_the_oldest(repo):
+    _two_braces(repo)
+    edit(repo, A, "line 3\n}\n", "line 3\n")              # A removes its own brace
+    owners = L.observe(repo, "f.txt", L.UNKNOWN)[L.line_key("+", "}")]
+    assert owners != [A] and all(o.startswith(L.CONTESTED) for o in owners), owners
+    mm(repo, "commit", "-m", "x", "--", "f.txt", env=as_session(A))
+    assert "}" not in git(repo, "show", "HEAD:f.txt").stdout.split("\n")   # B's brace stays B's
+
+
+def test_a_plain_commit_staging_only_the_peers_copy_of_a_shared_line_is_refused(repo):
+    _two_braces(repo)
+    text = BASE.replace("line 17\n", "line 17\n}\n")      # only B's occurrence staged
+    path = repo / "staged.tmp"
+    path.write_text(text)
+    sha = git(repo, "hash-object", "-w", str(path)).stdout.strip()
+    path.unlink()
+    git(repo, "update-index", "--cacheinfo", f"100644,{sha},f.txt")
+    assert L.guard_staged(repo, A) == L.EXIT_REFUSED
+
+
+def test_one_sessions_own_repeated_lines_still_commit(repo):
+    edit(repo, A, "line 3\n", "line 3\n}\n")
+    edit(repo, A, "line 17\n", "line 17\n}\n")
+    edit(repo, A, "line 3\n}\n", "line 3\n")
+    L.touch_live(repo, B)
+    out = mm(repo, "commit", "-m", "x", "--", "f.txt", env=as_session(A))
+    assert out.returncode == 0, out.stderr
+    assert "line 17\n}\n" in git(repo, "show", "HEAD:f.txt").stdout

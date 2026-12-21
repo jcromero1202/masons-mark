@@ -713,7 +713,14 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         merged: dict[str, list[str]] = {}
         for key in set(worktree) | set(staged):
             count = max(worktree[key], staged[key])
-            owners = list(lines.get(key, []))[:count]
+            old = list(lines.get(key, []))
+            owners = old[:count]
+            # Final review, finding 1: identical lines are counted, not located. When their
+            # count shrinks and the copies had different owners, which copy went cannot be
+            # told, so every survivor is contested among those owners. Keeping the oldest
+            # (or newest) owner only chooses which session silently loses its line.
+            if len(old) > count and len({o for o in old if o != UNKNOWN}) > 1:
+                owners = [_contested(*old)] * len(owners)
             fresh = max(0, worktree[key] - len(owners))   # new in the working file: the editor's
             owners.extend([fill] * fresh)
             owners.extend([staged_fill] * (count - len(owners)))  # seen only staged
@@ -831,6 +838,7 @@ class Verdict:
     contested: int = 0                    # lines that may be a live peer's: never free to commit
     contested_by: set[str] = field(default_factory=set)  # the live peers they may belong to
     contested_keys: set[str] = field(default_factory=set)  # keys with a blocking occurrence
+    ambiguous_keys: set[str] = field(default_factory=set)  # my keys whose text a live peer also owns
     vanished: dict[str, int] = field(default_factory=dict)  # live peer -> lines lost with the file
     removed: dict[str, int] = field(default_factory=dict)  # owner -> how many of its lines are removals
     unknown_removed: int = 0              # how many unattributed lines are removals
@@ -871,6 +879,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     ambiguous = 0
     contested = 0
     contested_keys: set[str] = set()
+    ambiguous_keys: set[str] = set()
     lost: Counter = Counter()
     for owners in gone.values():
         for owner in owners:
@@ -914,8 +923,10 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
                 removed[owner] += key.startswith("-")
         if mine_here and any(o in live_foreign for o in owners):
             ambiguous += mine_here
+            ambiguous_keys.add(key)
     return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
-                   contested_by, contested_keys, dict(lost), dict(removed), unknown_removed)
+                   contested_by, contested_keys, ambiguous_keys, dict(lost), dict(removed),
+                   unknown_removed)
 
 
 def count_lines(total: int, removed: int) -> str:
@@ -1379,6 +1390,10 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
         # A key with a contested occurrence is refused even when an allowed occurrence
         # of the same text exists: which of the two is staged cannot be told apart.
         over += sum(n for k, n in staged.items() if k in v.contested_keys and v.allowed.get(k))
+        # The same for text both I and a live peer wrote (final review, finding 1): staging
+        # "my" copy and staging theirs look identical in the index.
+        over += sum(n for k, n in staged.items() if k in v.ambiguous_keys
+                    and k not in v.contested_keys)
         if v.vanished and _index_entry(repo, rel, env=env) is None:
             over += sum(v.vanished.values())  # the deletion would discard their lines
         if over:
