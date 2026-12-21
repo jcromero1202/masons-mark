@@ -1323,17 +1323,14 @@ class UnreadableMarker(dict):
                 f"then delete that file:\n    rm {shlex.quote(self['path'])}")
 
 
-_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-
-
 def _valid_marker(data: object) -> bool:
     """The fields recovery and the reversal guard act on, with the types they need."""
     if not isinstance(data, dict):
         return False
     old, paths, tree = data.get("old"), data.get("paths"), data.get("tree", "")
-    return (isinstance(old, str) and bool(_OBJECT_ID.match(old))
+    return (isinstance(old, str) and bool(_OBJECT_ID.fullmatch(old))
             and isinstance(paths, list) and all(isinstance(p, str) and p for p in paths)
-            and isinstance(tree, str) and (not tree or bool(_OBJECT_ID.match(tree)))
+            and isinstance(tree, str) and (not tree or bool(_OBJECT_ID.fullmatch(tree)))
             and isinstance(data.get("git_dir", ""), str))
 
 
@@ -1559,11 +1556,14 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
         # Additions and removals are counted apart, from the staged lines themselves
         # (final review, finding 9): one replaced line is one of each, not "2 lines".
         over_removed = sum(n for k, n in refused.items() if k.startswith("-"))
-        if v.vanished and _index_entry(repo, rel, env=env) is None:
-            over += sum(v.vanished.values())  # the deletion would discard their lines
-        if over:
-            problems.append(f"  {rel}: {count_lines(over, over_removed)} staged here are not yours: "
-                            f"{_describe_foreign(repo, v)}"
+        # A staged deletion discards lines that are on record but no longer in the file;
+        # they are neither added nor removed lines (re-review, finding 9).
+        discarded = sum(v.vanished.values()) if v.vanished and _index_entry(repo, rel, env=env) is None else 0
+        if over or discarded:
+            what = [f"{count_lines(over, over_removed)} staged here are not yours"] if over else []
+            if discarded:
+                what.append(f"the deletion would discard {discarded} line(s) that are not yours")
+            problems.append(f"  {rel}: {'; '.join(what)}: {_describe_foreign(repo, v)}"
                             + (f"; {v.unknown} line(s) of unknown origin" if v.unknown else ""))
     if not problems:
         return 0

@@ -421,7 +421,7 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
         # Without it nothing can be proven later, so nothing is committed (re-review 4).
         wrote = _git(repo, "write-tree", env=genv)
         tree = wrote.stdout.strip()
-        if wrote.returncode != 0 or not L._OBJECT_ID.match(tree):
+        if wrote.returncode != 0 or not L._OBJECT_ID.fullmatch(tree):
             raise RuntimeError("could not read the tree to be committed")
         token = L.begin_inflight(repo, old_head, staged, tree=tree)
     except (OSError, RuntimeError) as exc:

@@ -214,7 +214,8 @@ def test_a_failed_tree_capture_commits_nothing(repo, monkeypatch):
 
 # ── Re-review 5: damaged markers keep protecting ───────────────────────────────────────────
 
-@pytest.mark.parametrize("content", ["{broken", "{}", '{"old": "zz", "paths": "f.txt"}'])
+@pytest.mark.parametrize("content", ["{broken", "{}", '{"old": "zz", "paths": "f.txt"}',
+                                     '{"old": "%s", "paths": ["f.txt"]}' % ("a" * 40 + "junk")])
 def test_a_damaged_marker_refuses_plain_commits_and_recovery(repo, content, capsys):
     L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"])
     marker = L._inflight_path(repo)
