@@ -137,7 +137,9 @@ claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),
 when a command is denied.
 
 To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
-hook they replaced. A shim you edited stays in place, named, and the command exits 1. If the hooks live in a directory outside the repository (a shared
+hook they replaced. A shim you edited stays in place, named, and the command exits 1. A
+hook written by 0.1.0 has no hash, so whether it was edited cannot be told: it is moved to
+`<hook>.masons-mark-0.1.0` instead, unless that name is taken. If the hooks live in a directory outside the repository (a shared
 `core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` entries from your agent settings,
 and, if you want the records gone too, the directory `uninstall` names.
 
@@ -165,8 +167,9 @@ cannot say its commit finished normally: `git commit` was killed or failed while
 moved, or an error came after HEAD moved. Do not retry blindly (the same lines could be
 committed twice): check `git log -3 --stat`, then run `masons-mark repair`, which
 finishes the index when the commit is provably this command's and explains otherwise.
-On any other non-zero exit this command made no commit. A commit that finished but whose index
-update did not still exits `0`, with a warning that names `masons-mark repair`.
+On any other non-zero exit HEAD did not move: this command made no commit. A commit that
+finished but whose index update did not still exits `0`, with a warning that names
+`masons-mark repair`; so does one whose interrupted-commit marker could not be removed.
 
 Every other command exits `2` on a usage error (an unknown option, a missing or extra
 argument) before it reads or writes anything. `claim` checks every path first: each
@@ -232,7 +235,7 @@ where it can.
   neither session can commit them until one of you commits, goes quiet, or takes the
   other's lines with `MASONS_MARK_ADOPT`. This costs refusals on files where two
   sessions add and remove repeated lines at once; it never commits a line as the wrong
-  session's without a `CHECK`.
+  session's without a `CHECK`, except in the staged-line case below.
 - **A path that is already staged is committed as staged.** After `git mv`, `git add -p`
   or any edit made after staging, the commit takes the staged version and leaves your
   later edits in the working tree. It prints a `NOTE` when the working tree still

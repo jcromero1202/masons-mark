@@ -432,7 +432,7 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     finished = False
     try:
         code, moved, finished = _commit_and_resync(repo, opts, cenv, env, old_head, result,
-                                                   copied, split, msg_args, tree, staged)
+                                                   copied, split, msg_args, tree)
         return code, moved
     except Exception as exc:  # noqa: BLE001 - the commit may exist; say so, keep the marker
         # Final review, finding 7: HEAD having moved is not proof that THIS command
@@ -464,12 +464,17 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
         except Exception:  # noqa: BLE001 - cannot tell: the marker stays
             unmoved = False
         if finished or unmoved:
-            L.end_inflight(repo, token)
+            try:
+                L.end_inflight(repo, token)
+            except Exception as exc:  # noqa: BLE001 - the outcome above stands (third re-review)
+                _say(f"could not remove the interrupted-commit marker ({type(exc).__name__}); the "
+                     "commit outcome above stands.\n  Plain commits refuse until `masons-mark "
+                     "repair` clears it.")
 
 
 def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_head: str,
                        result: L.StageResult | None, copied: list[str], split: list[str],
-                       msg_args: list[str], tree: str, staged: list[str]) -> tuple[int, bool, bool]:
+                       msg_args: list[str], tree: str) -> tuple[int, bool, bool]:
     """Commit, then move the shared index. Returns (code, head_moved, finished): finished
     is False when a commit was or may have been made and the shared index was not moved.
     head_moved (retry) is never True once `git commit` has run (re-review, finding 4)."""
@@ -499,25 +504,20 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
 
     new_head = L.head_sha(repo, env=env)
     parent = _git(repo, "rev-parse", "-q", "--verify", f"{new_head}^").stdout.strip()
-    if parent != old_head:
-        _say("WARNING: another commit landed between preparing and making this one, and the\n"
-             "  pre-commit hook that would have refused is not installed. Your commit may\n"
-             "  undo that commit's changes. Check `git show --stat HEAD`: any file there that\n"
-             "  you did not name was reverted by mistake; restore it with\n"
-             "  `git checkout HEAD~1 -- <file>` and commit it.")
-
     # Our own commit, even if another landed on top of it a moment later: only what it
-    # changed, within the paths it recorded, is moved (re-review, finding 2). A hook may
-    # have rewritten the tree (a formatter), so HEAD with the recorded parent is ours too.
-    # Anything less is not guessed (second re-review, finding 4).
+    # changed is moved (re-review, finding 2), including files a hook added to it (third
+    # re-review). A hook may have rewritten the tree (a formatter), so HEAD with the
+    # recorded parent is ours too. Anything less is not guessed (second re-review, 4).
     made = (L.landed_commit(repo, old_head, tree, env=env) or L._find_landed(repo, old_head, tree)
             or (new_head if parent == old_head else ""))
     if not made:
-        _say("committed, but this command cannot identify its own commit among the ones that\n"
-             "  just landed, so the shared index was not moved. Check `git log -3 --stat`, then\n"
+        _say(f"committed, but this command cannot identify its own commit among the ones that\n"
+             f"  just landed, so the shared index was not moved. Another commit may have landed\n"
+             f"  between preparing and making it: a commit of yours whose parent is not\n"
+             f"  {old_head[:8]} may undo that commit's changes. Check `git log -3 --stat`, then\n"
              "  run `masons-mark repair`, which finishes or explains.")
         return EXIT_INDETERMINATE, False, False
-    if L.resync_shared_index(repo, old_head, env=env, made=made, only=staged) != 0:
+    if L.resync_shared_index(repo, old_head, env=env, made=made) != 0:
         resync_failed = True  # keep the in-flight marker: the pre-commit guard reads it
         _say("WARNING: committed, but the shared index could not be moved to the new HEAD, so\n"
              "  it still holds the earlier version of the committed files. A plain `git commit`\n"

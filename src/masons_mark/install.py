@@ -99,6 +99,8 @@ def _state(target: Path) -> str:
     if len(lines) > 1 and lines[1].startswith(DIGEST_PREFIX):
         recorded = lines[1][len(DIGEST_PREFIX):].strip()
         return "ours" if recorded == _digest(lines[0] + "".join(lines[2:])) else "modified"
+    if any(ln.startswith(DIGEST_PREFIX) for ln in lines):
+        return "modified"  # a current shim with lines added above its hash (third re-review)
     # Second re-review, finding 5: a 0.1.0 shim may carry an edit that re-renders
     # cleanly (a wrapper in place of the command), so none is judged: each is kept.
     return "legacy"

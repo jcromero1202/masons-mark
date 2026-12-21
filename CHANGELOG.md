@@ -30,7 +30,8 @@ delete once `git status` shows the index matches HEAD.
 - Identical lines from two sessions no longer change owners silently. When one copy is
   removed, the remaining copies become uncertain instead of going to the oldest owner,
   and a plain `git commit` staging text that both this session and a live one wrote is
-  refused, because nothing can tell whose copy is staged.
+  refused, because nothing can tell whose copy is staged. One case remains, deferred to
+  0.1.2: a line staged and then removed from the working file (see Known limit below).
 - Interrupted-commit recovery is per worktree, records the commit's parent and tree,
   and moves the index only when that commit is found in the branch's history, and then
   only for the paths that commit changed (a later commit's paths, and other staging, are
@@ -44,9 +45,11 @@ delete once `git status` shows the index matches HEAD.
   marker; `masons-mark repair` finishes the index when the commit is provably its own
   (recorded parent and tree). Evidence that cannot be read (HEAD, for example) also
   exits 7. If the tree to commit cannot be read, nothing is committed. A pre-commit hook
-  that rewrites files (a formatter) still commits normally; the command reports its own
-  commit's id even when another commit lands right after it, and moves only the paths
-  it committed.
+  that rewrites or adds files (a formatter, a generator) still commits normally; the
+  command reports its own commit's id even when another commit lands right after it,
+  and moves the index for every path of its own commit, including files a hook added,
+  never for a commit that landed after it. A failure after the commit finished (removing
+  its marker, say) is a warning and does not change the exit.
 - Identical lines with an unknown or quiet owner no longer let a live session's copy be
   staged on another owner's credit: a shrinking count with mixed owners, unknown
   included, leaves its copies uncertain, and any allowed credit beside a live
@@ -55,9 +58,11 @@ delete once `git status` shows the index matches HEAD.
   was nothing to claim.
 - A file replaced by a directory of the same name is no longer reported as a conflict,
   and the commit command commits it.
-- `install` and `uninstall` no longer overwrite or delete a hook shim you edited. Each
-  shim records its own hash; an edited one is kept (`<hook>.masons-mark-modified` with
-  `--force`), and `uninstall` leaves it in place and exits 1.
+- `install` and `uninstall` no longer overwrite or delete a hook shim 0.1.1 wrote and you
+  then edited. Each shim records its own hash; an edited one (including lines added
+  above the hash) is kept (`<hook>.masons-mark-modified` with `--force`), and `uninstall`
+  leaves it in place and exits 1. A 0.1.0 shim has no hash and is kept as
+  `<hook>.masons-mark-0.1.0`.
 - The pre-commit refusal counts additions and removals separately ("1 added and 1
   removed line(s)"), names the lines a staged deletion would discard apart from both
   (each line once, however many sessions may have written it), and reports a quiet
