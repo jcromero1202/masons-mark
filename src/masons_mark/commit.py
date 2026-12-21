@@ -26,7 +26,8 @@ Exit codes, distinct so a caller can tell why:
     4  `git commit` failed or a hook blocked it, or the lock was held too long
     5  a named file holds another live session's lines and cannot be split safely
     6  ownership could not be established (internal error); nothing committed
-    7  an error came after HEAD moved, and HEAD is not provably this command's commit
+    7  `git commit` ended abnormally or failed after HEAD moved, or an error came after
+       HEAD moved: do not retry blindly (`masons-mark repair` finishes or explains)
        (another commit may have landed): check `git log` before retrying
 """
 
@@ -50,7 +51,7 @@ EXIT_STAGE_FAILED = 3
 EXIT_COMMIT_FAILED = 4
 EXIT_UNSPLITTABLE = 5
 EXIT_LEDGER_ERROR = 6
-EXIT_INDETERMINATE = 7  # HEAD moved and this command cannot prove the commit is its own
+EXIT_INDETERMINATE = 7  # HEAD moved and this command cannot say its commit finished normally
 LOCK_WAIT_SECS = 120
 HEAD_MOVED_RETRIES = 2
 WHOLE_TREE = {"-A", "-a", "--all"}
@@ -417,7 +418,11 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     msg_args = ["-F", opts.message_file] if opts.message_file else ["-m", opts.message]
     try:
         # The tree this commit will record, so recovery can prove which commit it is.
-        tree = _git(repo, "write-tree", env=genv).stdout.strip()
+        # Without it nothing can be proven later, so nothing is committed (re-review 4).
+        wrote = _git(repo, "write-tree", env=genv)
+        tree = wrote.stdout.strip()
+        if wrote.returncode != 0 or not L._OBJECT_ID.match(tree):
+            raise RuntimeError("could not read the tree to be committed")
         token = L.begin_inflight(repo, old_head, staged, tree=tree)
     except (OSError, RuntimeError) as exc:
         _say(f"could not record the commit in progress ({exc}); nothing was committed.")
@@ -425,7 +430,7 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     finished = False
     try:
         code, moved, finished = _commit_and_resync(repo, opts, cenv, env, old_head, result,
-                                                   copied, split, msg_args)
+                                                   copied, split, msg_args, tree)
         return code, moved
     except Exception as exc:  # noqa: BLE001 - the commit may exist; say so, keep the marker
         # Final review, finding 7: HEAD having moved is not proof that THIS command
@@ -454,14 +459,26 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
 
 def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_head: str,
                        result: L.StageResult | None, copied: list[str], split: list[str],
-                       msg_args: list[str]) -> tuple[int, bool, bool]:
+                       msg_args: list[str], tree: str) -> tuple[int, bool, bool]:
     """Commit, then move the shared index. Returns (code, head_moved, finished): finished
-    is False only when a commit was made and the shared index could not be moved."""
+    is False when a commit was or may have been made and the shared index was not moved.
+    head_moved (retry) is never True once `git commit` has run (re-review, finding 4)."""
     resync_failed = False
     done = subprocess.run(["git", "-C", str(repo), "commit", *msg_args], env=cenv)
     if done.returncode != 0:
         if L.head_sha(repo, env=env) != old_head:
-            return EXIT_COMMIT_FAILED, True, True
+            ours = L.landed_commit(repo, old_head, tree, env=env) or L._find_landed(repo, old_head, tree)
+            print(file=sys.stderr)
+            if ours:
+                _say(f"`git commit` exited {done.returncode}, but its commit WAS made ({ours[:8]}).\n"
+                     "  git did not finish normally, so its post-commit hook may not have run and\n"
+                     "  the shared index was not moved. Do not commit these files again; run\n"
+                     "  `masons-mark repair`, which finishes the index update.")
+            else:
+                _say(f"`git commit` exited {done.returncode} while HEAD moved to another commit.\n"
+                     "  Check `git log -3 --stat` before retrying: a blind retry can commit the\n"
+                     "  same lines twice. `masons-mark repair` then finishes or explains.")
+            return EXIT_INDETERMINATE, False, False
         print(file=sys.stderr)
         _say(f"`git commit` exited {done.returncode}; see the output above.")
         print("  Nothing was committed and the shared index is untouched (staging was "
@@ -479,7 +496,10 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
              "  you did not name was reverted by mistake; restore it with\n"
              "  `git checkout HEAD~1 -- <file>` and commit it.")
 
-    if L.resync_shared_index(repo, old_head, env=env) != 0:
+    # Our own commit, even if another landed on top of it a moment later: only what it
+    # changed is moved (re-review, finding 2).
+    made = L.landed_commit(repo, old_head, tree, env=env) or L._find_landed(repo, old_head, tree) or "HEAD"
+    if L.resync_shared_index(repo, old_head, env=env, made=made) != 0:
         resync_failed = True  # keep the in-flight marker: the pre-commit guard reads it
         _say("WARNING: committed, but the shared index could not be moved to the new HEAD, so\n"
              "  it still holds the earlier version of the committed files. A plain `git commit`\n"

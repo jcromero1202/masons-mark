@@ -153,24 +153,29 @@ def _run_commit(repo: Path, monkeypatch, fake_run) -> int:
     return C.run(["-m", "x", "--repo", str(repo), "--", "f.txt"])
 
 
-def test_git_killed_after_its_own_commit_landed_is_reported_and_never_retried(repo, monkeypatch, capsys):
+def test_git_killed_after_its_own_commit_landed_exits_7_keeps_the_marker_and_never_retries(repo, monkeypatch, capsys):
     from masons_mark import commit as C
     real = subprocess.run
     calls = []
 
     def killed_after_ref_update(args, *a, **k):
         if args[:1] == ["git"] and "commit" in args[3:4]:
-            calls.append(args)
-            real(args, *a, **k)
+            calls.append(args)    # the ref moves, then git dies before its post-commit hook
+            real(["git", "-c", "core.hooksPath=/nonexistent", *args[1:]], *a, **k)
             return subprocess.CompletedProcess(args, -9)
         return real(args, *a, **k)
 
     edit(repo, A, "line 3\n", "line 3 by A\n")
     code = _run_commit(repo, monkeypatch, killed_after_ref_update)
     assert len(calls) == 1, "never a second commit"
-    assert code == C.EXIT_OK, capsys.readouterr().err
+    assert code == C.EXIT_INDETERMINATE and "WAS made" in capsys.readouterr().err
     assert "line 3 by A" in git(repo, "show", "HEAD:f.txt").stdout
     assert git(repo, "rev-list", "--count", "HEAD").stdout.strip() == "2"
+    assert L._read_inflight(repo) is not None                       # kept for repair
+    monkeypatch.setattr(subprocess, "run", real)
+    assert mm(repo, "repair", env=as_session(A)).returncode == 0
+    assert L._read_inflight(repo) is None
+    assert git(repo, "diff", "--cached", "--quiet", "--", "f.txt").returncode == 0
 
 
 def test_git_failing_while_another_commit_lands_exits_7_and_keeps_the_marker(repo, monkeypatch):
