@@ -6,6 +6,7 @@ Each section names the finding it pins. Every test was written red against 0.1.0
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -314,3 +315,47 @@ def test_a_failure_while_another_commit_lands_is_reported_as_unknown_not_as_succ
     err = capsys.readouterr().err
     assert code == C.EXIT_INDETERMINATE, err
     assert "WAS made" not in err and "cannot tell" in err
+
+
+# ── Finding 8: a hook you edited is never overwritten or deleted ──────────────────────────
+
+def _installed(repo: Path) -> Path:
+    from masons_mark import install as I
+    git(repo, "config", "--unset", "core.hooksPath")
+    assert I.install(repo, cmd=[sys.executable, "-m", "masons_mark"]) == 0
+    return repo / ".git" / "hooks"
+
+
+def test_reinstall_keeps_a_local_check_added_to_the_shim(repo):
+    from masons_mark import install as I
+    hook = _installed(repo) / "pre-commit"
+    hook.write_text(hook.read_text().replace("exit 0\n", "./scripts/my_check.sh || exit 1\nexit 0\n"))
+    edited = hook.read_text()
+    assert I.install(repo, cmd=[sys.executable, "-m", "masons_mark"]) == 1
+    assert hook.read_text() == edited
+    assert I.install(repo, force=True, cmd=[sys.executable, "-m", "masons_mark"]) == 0
+    assert (hook.parent / ("pre-commit" + I.MODIFIED_SUFFIX)).read_text() == edited
+    assert I._state(hook) == "ours"
+
+
+def test_uninstall_leaves_an_edited_shim_and_says_so(repo, capsys):
+    from masons_mark import install as I
+    hook = _installed(repo) / "post-commit"
+    hook.write_text(hook.read_text() + "echo mine\n")
+    assert I.uninstall(repo) == 1
+    assert hook.exists() and "echo mine" in hook.read_text()
+    assert "edited" in capsys.readouterr().err
+
+
+def test_an_unedited_0_1_0_shim_is_still_recognised_and_upgraded(repo):
+    from masons_mark import install as I
+    hooks = _installed(repo)
+    for name in I.HOOKS:   # rewrite each as 0.1.0 wrote it: no digest line
+        path = hooks / name
+        path.write_text("".join(l for l in path.read_text().splitlines(True)
+                                if not l.startswith(I.DIGEST_PREFIX)))
+        assert I._state(path) == "ours"
+    (hooks / "post-rewrite").write_text((hooks / "post-rewrite").read_text() + "echo mine\n")
+    assert I._state(hooks / "post-rewrite") == "modified"
+    assert I.uninstall(repo) == 1
+    assert not (hooks / "pre-commit").exists() and (hooks / "post-rewrite").exists()
