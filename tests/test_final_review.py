@@ -384,3 +384,17 @@ def test_the_refusal_headline_counts_additions_and_removals_separately(repo, cap
     assert L.guard_staged(repo, A) == L.EXIT_REFUSED
     err = capsys.readouterr().err
     assert "f.txt: 1 added and 1 removed line(s) staged here are not yours" in err, err
+
+
+def test_the_commit_command_still_commits_a_line_both_sessions_wrote_with_a_check(repo):
+    from masons_mark import install as I
+    git(repo, "config", "--unset", "core.hooksPath")
+    assert I.install(repo, cmd=[sys.executable, "-m", "masons_mark"]) == 0
+    edit(repo, A, "line 3\n", "line 3\n\nA's line\n")
+    edit(repo, B, "line 17\n", "line 17\n\nB's line\n")
+    L.touch_live(repo, A)
+    L.touch_live(repo, B)
+    out = mm(repo, "commit", "-m", "x", "--", "f.txt", env=as_session(A))
+    assert out.returncode == 0 and "CHECK f.txt" in out.stderr, out.stderr
+    head = git(repo, "show", "HEAD:f.txt").stdout
+    assert "line 3\n\nA's line\n" in head and "B's line" not in head

@@ -1439,6 +1439,7 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
         return 0
     names = _ok(_git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames",
                      head_sha(repo, env=env) or EMPTY_TREE, env=env), "diff --cached")
+    from_split = bool((env.get("MASONS_MARK_EXPECT_HEAD") or "").strip())  # the commit command
     problems: list[str] = []
     for rel in _nul(names.stdout):
         if not has_state(repo, rel):
@@ -1457,9 +1458,13 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
             refused[k] = max(0, n - v.allowed.get(k, 0))
             # A key with a contested occurrence is refused even when an allowed occurrence
             # of the same text exists: which of the two is staged cannot be told apart.
-            # The same for text both I and a live peer wrote (final review, finding 1):
-            # staging "my" copy and staging theirs look identical in the index.
-            if v.allowed.get(k) and (k in v.contested_keys or k in v.ambiguous_keys):
+            # The same for text both I and a live peer wrote, in a PLAIN commit (final
+            # review, finding 1): staging "my" copy and staging theirs look identical in
+            # the index. The commit command built its index from its own split, which
+            # took only my count of that text and prints a CHECK, so it is not refused:
+            # two sessions adding a blank line to one file is the ordinary case.
+            if v.allowed.get(k) and (k in v.contested_keys
+                                     or (k in v.ambiguous_keys and not from_split)):
                 refused[k] = n
         over = sum(refused.values())
         # Additions and removals are counted apart, from the staged lines themselves
