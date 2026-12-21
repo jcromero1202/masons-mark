@@ -1349,16 +1349,51 @@ def repair_inflight(repo: Path) -> int:
     if (head_sha(repo) or EMPTY_TREE) == old:
         end_inflight(repo, data.get("id"))   # the commit never landed
         return 0
-    if not landed_commit(repo, old, str(data.get("tree") or "")):
-        print(f"masons-mark: HEAD is not the interrupted commit (parent {old[:8]}): another commit\n"
-              "  landed since, so updating the index automatically could undo it. Check\n"
-              "  `git log` and `git status`, stage what the index should hold, then run\n"
-              f"  `masons-mark repair` again after deleting {_marker(repo)}.", file=sys.stderr)
+    tree = str(data.get("tree") or "")
+    made = landed_commit(repo, old, tree) or _find_landed(repo, old, tree)
+    if not made:
+        print(f"masons-mark: the interrupted commit (parent {old[:8]}) is not in this branch's\n"
+              "  recent history (reset, rebased or replaced), so updating the index\n"
+              "  automatically could undo other work. Check `git log` and `git status`, stage\n"
+              "  what the index should hold, then delete "
+              f"{_marker(repo)}.", file=sys.stderr)
         return 1
+    paths = [str(p) for p in data.get("paths") or []]
+    undone: list[str] = []
+    if paths and made != head_sha(repo):
+        genv = dict(os.environ)
+        try:
+            before, after = _tree_map(repo, old, paths, genv), _tree_map(repo, made, paths, genv)
+            now = _tree_map(repo, head_sha(repo) or EMPTY_TREE, paths, genv)
+            undone = [p for p in paths if after.get(p) != before.get(p) and now.get(p) == before.get(p)]
+        except GitError:
+            pass
     if resync_shared_index(repo, old) != 0:
         return 1
+    if undone:
+        shown = ", ".join(undone[:5]) + (f" (+{len(undone) - 5} more)" if len(undone) > 5 else "")
+        print(f"masons-mark: a later commit undid what {made[:8]} changed in {shown}: it was made\n"
+              "  from the index that still held the earlier version. Check `git log -p -- "
+              f"{undone[0]}`\n  and restore the change if it was not meant to go.",
+              file=sys.stderr)
     end_inflight(repo, data.get("id"))
     return 0
+
+
+def _find_landed(repo: Path, old: str, tree: str, depth: int = 200) -> str:
+    """The interrupted commit when later commits landed on top of it: the first-parent
+    ancestor of HEAD whose parent is `old` and whose tree is the recorded one. A later
+    commit does not make the interrupted one unprovable (finding 3 must not wedge the
+    commit command for everyone); only its absence from history does."""
+    out = _git(repo, "rev-list", "--first-parent", f"--max-count={depth}", "--parents", "HEAD")
+    if out.returncode != 0:
+        return ""
+    for line in out.stdout.splitlines():
+        sha, *parents = line.split()
+        if parents[:1] == [old] and (not tree or _git(
+                repo, "rev-parse", "-q", "--verify", f"{sha}^{{tree}}").stdout.strip() == tree):
+            return sha
+    return ""
 
 
 def _pid_alive(pid: object) -> bool:

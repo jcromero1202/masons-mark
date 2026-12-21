@@ -263,14 +263,44 @@ def test_an_unreadable_marker_is_kept_and_repair_says_so(repo):
     assert marker.exists() and "cannot be read" in out.stderr
 
 
-def test_repair_will_not_resync_against_a_head_it_cannot_prove_is_the_interrupted_commit(repo):
+def _interrupted(repo: Path) -> str:
+    """A commit made through a private index whose shared-index update never ran."""
     old = git(repo, "rev-parse", "HEAD").stdout.strip()
     edit(repo, A, "line 3\n", "line 3 by A\n")
-    L.begin_inflight(repo, old, ["f.txt"])
-    _private_commit(repo, old)
+    tree = _private_commit(repo, old)
+    L.begin_inflight(repo, old, ["f.txt"], tree=tree)
+    return old
+
+
+def test_a_later_commit_on_top_does_not_wedge_repair(repo):
+    _interrupted(repo)
     (repo / "g.txt").write_text("later\n")
     git(repo, "add", "g.txt")
-    git(repo, "commit", "-qm", "a later commit by someone else")
+    git(repo, "commit", "-qm", "someone else's file", "--", "g.txt")   # keeps HEAD's f.txt
+    out = mm(repo, "repair", env=as_session(A))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert git(repo, "diff", "--cached", "--quiet").returncode == 0
+    assert L._read_inflight(repo) is None
+
+
+def test_a_later_commit_that_undid_the_change_is_reported_not_reapplied(repo):
+    _interrupted(repo)
+    (repo / "g.txt").write_text("later\n")
+    git(repo, "add", "g.txt")
+    git(repo, "commit", "-qm", "whole stale index")                     # reverts f.txt
+    index_before = (repo / ".git" / "index").read_bytes()
+    out = mm(repo, "repair", env=as_session(A))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert (repo / ".git" / "index").read_bytes() == index_before
+    assert "undid" in out.stderr and "f.txt" in out.stderr
+    assert L._read_inflight(repo) is None
+
+
+def test_repair_will_not_resync_when_the_interrupted_commit_is_not_in_history(repo):
+    old = _interrupted(repo)
+    tree = git(repo, "rev-parse", f"{old}^{{tree}}").stdout.strip()
+    other = git(repo, "commit-tree", tree, "-p", old, "-m", "elsewhere").stdout.strip()
+    git(repo, "update-ref", "HEAD", other)                                # the commit is gone
     index_before = (repo / ".git" / "index").read_bytes()
     out = mm(repo, "repair", env=as_session(A))
     assert out.returncode == 1, out.stdout + out.stderr
