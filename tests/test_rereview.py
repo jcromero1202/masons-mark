@@ -268,8 +268,10 @@ def test_a_check_inserted_into_a_0_1_0_runner_line_is_preserved(repo):
         lines[at] = edited
         hook.write_text("".join(lines))
         assert I._state(hook) == "modified", edited
+    isolated = ("import sys; sys.path.insert(0, '/opt/lib/src'); "
+                "from masons_mark.cli import main; sys.exit(main())")
     for cmd in ([sys.executable, "-m", "masons_mark"], ["/opt/bin/masons-mark"],
-                I.default_command()):
+                [sys.executable, "-I", "-c", isolated], I.default_command()):
         hook.write_text("".join(ln for ln in I.shim_text("pre-commit", cmd).splitlines(True)
                                 if not ln.startswith(I.DIGEST_PREFIX)))
         assert I._state(hook) == "ours", cmd

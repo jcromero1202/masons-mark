@@ -89,7 +89,7 @@ _LEGACY_RUNNER = re.compile(
     r'mm\(\) \{\n  if \[ -x [^\n]+ \]; then (?P<call>[^\n]+) "\$@"\n'
     r'  elif command -v masons-mark >/dev/null 2>&1; then masons-mark "\$@"\n'
     r'  else return 0\n  fi\n\}\n')
-_LEGACY_CODE = re.compile(r"import sys; sys\.path\.insert\(0, (?:'[^'\\]*'|\"[^\"\\]*\"\)); "
+_LEGACY_CODE = re.compile(r"import sys; sys\.path\.insert\(0, (?:'[^'\\]*'|\"[^\"\\]*\")\); "
                           r"from masons_mark\.cli import main; sys\.exit\(main\(\)\)\Z")
 
 
