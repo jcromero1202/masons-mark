@@ -1418,9 +1418,9 @@ def repair_inflight(repo: Path) -> int:
     tree = str(data.get("tree") or "")
     made = landed_commit(repo, old, tree) or _find_landed(repo, old, tree)
     if not made:
-        print(f"masons-mark: the interrupted commit (parent {old[:8]}) is not in this branch's\n"
-              "  recent history (reset, rebased or replaced), so updating the index\n"
-              "  automatically could undo other work. Check `git log` and `git status`, stage\n"
+        print(f"masons-mark: the interrupted commit (parent {old[:8]}) cannot be identified in\n"
+              "  this branch (a hook changed what it committed, or the branch was reset, rebased\n"
+              "  or replaced), so updating the index automatically could undo other work. Check `git log` and `git status`, stage\n"
               "  what the index should hold, then delete "
               f"{_marker(repo)}.", file=sys.stderr)
         return 1
@@ -1494,6 +1494,23 @@ def guard_reversal(repo: Path, env: Mapping[str, str] | None = None) -> int:
     head = head_sha(repo, env=genv) or EMPTY_TREE
     if head == old:
         return 0
+    # Fourth re-review: a commit that cannot be identified (a hook changed what it
+    # committed and another commit landed at once) may have committed paths this marker
+    # does not name. Nothing proves a plain commit safe, so refuse until it is checked.
+    tree = str(data.get("tree") or "")
+    try:
+        made = landed_commit(repo, old, tree, env=genv) or _find_landed(repo, old, tree)
+    except GitError:
+        made = ""
+    if not made:
+        running = ("It may still be finishing: retry in a moment. If it is not, check"
+                   if _pid_alive(data.get("pid")) else "It is not running. Check")
+        print(f"masons-mark: refusing this commit: the commit made by a `masons-mark commit` "
+              f"(parent {old[:8]})\n  cannot be identified in this branch (a hook may have changed "
+              "what it committed, or another\n  commit landed at once), so this commit could undo "
+              f"part of it. {running}\n  `git log -3 --stat` and `git status`, stage what the index "
+              f"should hold, then delete\n  {_marker(repo)}.", file=sys.stderr)
+        return EXIT_REFUSED
     try:
         before = _tree_map(repo, old, paths, genv)
         now = _tree_map(repo, head, paths, genv)

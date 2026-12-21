@@ -48,8 +48,10 @@ delete once `git status` shows the index matches HEAD.
   that rewrites or adds files (a formatter, a generator) still commits normally; the
   command reports its own commit's id even when another commit lands right after it,
   and moves the index for every path of its own commit, including files a hook added,
-  never for a commit that landed after it. A failure after the commit finished (removing
-  its marker, say) is a warning and does not change the exit.
+  never for a commit that landed after it. When a hook changed what was committed AND
+  another commit landed at once, the command cannot identify its commit: it exits 7, and
+  plain commits refuse, naming the marker to delete after checking. An error raised while
+  removing the marker after a finished commit is a warning and does not change the exit.
 - Identical lines with an unknown or quiet owner no longer let a live session's copy be
   staged on another owner's credit: a shrinking count with mixed owners, unknown
   included, leaves its copies uncertain, and any allowed credit beside a live
@@ -60,9 +62,9 @@ delete once `git status` shows the index matches HEAD.
   and the commit command commits it.
 - `install` and `uninstall` no longer overwrite or delete a hook shim 0.1.1 wrote and you
   then edited. Each shim records its own hash; an edited one (including lines added
-  above the hash) is kept (`<hook>.masons-mark-modified` with `--force`), and `uninstall`
-  leaves it in place and exits 1. A 0.1.0 shim has no hash and is kept as
-  `<hook>.masons-mark-0.1.0`.
+  above or below the hash, as long as the hash line itself is there) is kept (`<hook>.masons-mark-modified` with `--force`), and `uninstall`
+  leaves it in place and exits 1. A 0.1.0 shim, or a shim whose hash line was removed or
+  replaced, cannot be judged and is kept byte for byte as `<hook>.masons-mark-0.1.0`.
 - The pre-commit refusal counts additions and removals separately ("1 added and 1
   removed line(s)"), names the lines a staged deletion would discard apart from both
   (each line once, however many sessions may have written it), and reports a quiet

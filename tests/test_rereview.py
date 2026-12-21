@@ -495,3 +495,43 @@ def test_a_current_shim_with_a_line_inserted_above_its_digest_counts_as_edited(r
     assert I._state(hook) == "modified"
     assert I.install(repo, cmd=[sys.executable, "-m", "masons_mark"]) != 0
     assert hook.read_text() == edited
+
+
+# ── Fourth re-review: a hook rewrite followed at once by a peer commit ────────
+
+
+def test_an_unidentifiable_commit_refuses_plain_commits_until_checked(repo, tmp_path, monkeypatch, capsys):
+    from masons_mark import commit as C
+    (repo / "g.txt").write_text("g\n")
+    git(repo, "add", "g.txt")
+    git(repo, "commit", "-q", "-m", "g")
+    hooks = tmp_path / "gen-hooks"
+    hooks.mkdir()
+    (hooks / "pre-commit").write_text("#!/bin/sh\nprintf 'generated\\n' >> g.txt && git add g.txt\n")
+    (hooks / "pre-commit").chmod(0o755)
+    git(repo, "config", "core.hooksPath", str(hooks))
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    git(repo, "add", "f.txt")                       # already staged, as in the review
+    real_run = subprocess.run
+
+    def then_peer(args, *a, **k):
+        done = real_run(args, *a, **k)
+        if args[:1] == ["git"] and "commit" in args[3:4] and done.returncode == 0:
+            env = {**os.environ, "GIT_INDEX_FILE": str(repo / ".git" / "peer-index")}
+            git(repo, "read-tree", "HEAD", env=env)
+            (repo / ".git" / "peer.blob").write_text("peer\n")
+            blob = git(repo, "hash-object", "-w", str(repo / ".git" / "peer.blob")).stdout.strip()
+            git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},peer.txt", env=env)
+            tree = git(repo, "write-tree", env=env).stdout.strip()
+            peer = git(repo, "commit-tree", tree, "-p", "HEAD", "-m", "peer").stdout.strip()
+            git(repo, "update-ref", "HEAD", peer)
+        return done
+
+    assert _run_commit(repo, monkeypatch, then_peer) == C.EXIT_INDETERMINATE
+    monkeypatch.setattr(subprocess, "run", real_run)
+    marker = L._marker(repo)
+    assert marker is not None and marker.exists()
+    capsys.readouterr()
+    # The index still holds g's pre-hook version; a plain commit now would undo it.
+    assert L.guard_reversal(repo, {**os.environ, "MASONS_MARK_SESSION": B}) == L.EXIT_REFUSED
+    assert str(marker) in capsys.readouterr().err
