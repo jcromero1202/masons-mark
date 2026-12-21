@@ -245,7 +245,9 @@ def _copy_shared_staging(repo: Path, paths: list[str], genv: dict, skip: set[str
             mode, sha = meta[0], meta[1]
             done = _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{sha},{f}", env=genv)
         else:
-            done = _git(repo, "rm", "-q", "--cached", "--ignore-unmatch", "--", f, env=genv)
+            # The exact entry only: `f` may now be a directory whose files are staged
+            # (second re-review, finding 6), and `rm --cached` refuses or recurses there.
+            done = _git(repo, "update-index", "--force-remove", "--", f, env=genv)
         if done.returncode != 0:
             raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
         copied.append(f)
@@ -430,13 +432,17 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     finished = False
     try:
         code, moved, finished = _commit_and_resync(repo, opts, cenv, env, old_head, result,
-                                                   copied, split, msg_args, tree)
+                                                   copied, split, msg_args, tree, staged)
         return code, moved
     except Exception as exc:  # noqa: BLE001 - the commit may exist; say so, keep the marker
         # Final review, finding 7: HEAD having moved is not proof that THIS command
         # committed; another session may have. Only the recorded parent and tree prove it.
-        head = L.head_sha(repo, env=env)
-        ours = L.landed_commit(repo, old_head, tree, env=env)
+        # Second re-review, finding 4: evidence that cannot be read proves nothing either.
+        try:
+            head: str | None = L.head_sha(repo, env=env)
+            ours = L.landed_commit(repo, old_head, tree, env=env)
+        except Exception:  # noqa: BLE001 - unreadable evidence: exit 7, keep the marker
+            head, ours = None, ""
         if ours:
             _say(f"{type(exc).__name__}: {exc}.\n  The commit WAS made ({ours[:8]}), but the shared "
                  "index was not updated. `masons-mark repair`\n  (or the next `masons-mark "
@@ -453,13 +459,17 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
              "lines twice. `masons-mark repair` then finishes or explains.")
         return EXIT_INDETERMINATE, False
     finally:
-        if finished or L.head_sha(repo, env=env) == old_head:
+        try:
+            unmoved = L.head_sha(repo, env=env) == old_head
+        except Exception:  # noqa: BLE001 - cannot tell: the marker stays
+            unmoved = False
+        if finished or unmoved:
             L.end_inflight(repo, token)
 
 
 def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_head: str,
                        result: L.StageResult | None, copied: list[str], split: list[str],
-                       msg_args: list[str], tree: str) -> tuple[int, bool, bool]:
+                       msg_args: list[str], tree: str, staged: list[str]) -> tuple[int, bool, bool]:
     """Commit, then move the shared index. Returns (code, head_moved, finished): finished
     is False when a commit was or may have been made and the shared index was not moved.
     head_moved (retry) is never True once `git commit` has run (re-review, finding 4)."""
@@ -497,9 +507,17 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
              "  `git checkout HEAD~1 -- <file>` and commit it.")
 
     # Our own commit, even if another landed on top of it a moment later: only what it
-    # changed is moved (re-review, finding 2).
-    made = L.landed_commit(repo, old_head, tree, env=env) or L._find_landed(repo, old_head, tree) or "HEAD"
-    if L.resync_shared_index(repo, old_head, env=env, made=made) != 0:
+    # changed, within the paths it recorded, is moved (re-review, finding 2). A hook may
+    # have rewritten the tree (a formatter), so HEAD with the recorded parent is ours too.
+    # Anything less is not guessed (second re-review, finding 4).
+    made = (L.landed_commit(repo, old_head, tree, env=env) or L._find_landed(repo, old_head, tree)
+            or (new_head if parent == old_head else ""))
+    if not made:
+        _say("committed, but this command cannot identify its own commit among the ones that\n"
+             "  just landed, so the shared index was not moved. Check `git log -3 --stat`, then\n"
+             "  run `masons-mark repair`, which finishes or explains.")
+        return EXIT_INDETERMINATE, False, False
+    if L.resync_shared_index(repo, old_head, env=env, made=made, only=staged) != 0:
         resync_failed = True  # keep the in-flight marker: the pre-commit guard reads it
         _say("WARNING: committed, but the shared index could not be moved to the new HEAD, so\n"
              "  it still holds the earlier version of the committed files. A plain `git commit`\n"
@@ -518,7 +536,7 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
                  "index (for example after `git mv` or `git add -p`).\n  The working tree still "
                  f"differs from it. If the rest is yours, `git add {rel}` and commit again.")
 
-    short = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    short = _git(repo, "rev-parse", "--short", made).stdout.strip()
     branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
     _say(f"committed {short} on {branch}.")
     return EXIT_OK, False, not resync_failed

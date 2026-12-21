@@ -246,8 +246,7 @@ def test_repair_in_another_worktree_leaves_this_worktrees_marker_and_index_alone
     git(other, "add", "f.txt")
     staged_before = git(other, "diff", "--cached").stdout
     edit(repo, A, "line 3\n", "line 3 by A\n")
-    L.begin_inflight(repo, old, ["f.txt"])
-    _private_commit(repo, old)
+    L.begin_inflight(repo, old, ["f.txt"], tree=_private_commit(repo, old))
     out = mm(other, "repair", env=as_session(B))
     assert out.returncode == 0, out.stderr
     assert git(other, "diff", "--cached").stdout == staged_before     # the other index untouched
@@ -255,7 +254,8 @@ def test_repair_in_another_worktree_leaves_this_worktrees_marker_and_index_alone
 
 
 def test_an_unreadable_marker_is_kept_and_repair_says_so(repo):
-    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"])
+    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"],
+                     tree=git(repo, "rev-parse", "HEAD^{tree}").stdout.strip())
     marker = L._inflight_path(repo)
     marker.write_text("{not json")
     out = mm(repo, "repair", env=as_session(A))
@@ -316,7 +316,7 @@ def test_a_marker_left_by_0_1_0_still_guards_and_is_finished_in_the_main_worktre
     legacy = state / "inflight.json"
     legacy.write_text(json.dumps({"id": "x", "pid": 999999999, "old": old, "paths": ["f.txt"]}))
     with pytest.raises(RuntimeError):
-        L.begin_inflight(repo, old, ["f.txt"])                   # still unresolved
+        L.begin_inflight(repo, old, ["f.txt"], tree=git(repo, "rev-parse", "HEAD^{tree}").stdout.strip())  # still unresolved
     _private_commit(repo, old)
     assert mm(repo, "repair", env=as_session(A)).returncode == 0
     assert not legacy.exists()
@@ -377,18 +377,24 @@ def test_uninstall_leaves_an_edited_shim_and_says_so(repo, capsys):
     assert "edited" in capsys.readouterr().err
 
 
-def test_an_unedited_0_1_0_shim_is_still_recognised_and_upgraded(repo):
+def test_a_0_1_0_shim_is_never_judged_and_uninstall_sets_it_aside(repo):
+    # Second re-review, finding 5: whether a 0.1.0 shim was edited cannot be proven, so
+    # every one is kept byte for byte under its own name.
     from masons_mark import install as I
     hooks = _installed(repo)
     for name in I.HOOKS:   # rewrite each as 0.1.0 wrote it: no digest line
         path = hooks / name
         path.write_text("".join(ln for ln in path.read_text().splitlines(True)
                                 if not ln.startswith(I.DIGEST_PREFIX)))
-        assert I._state(path) == "ours"
+        assert I._state(path) == "legacy"
     (hooks / "post-rewrite").write_text((hooks / "post-rewrite").read_text() + "echo mine\n")
-    assert I._state(hooks / "post-rewrite") == "modified"
-    assert I.uninstall(repo) == 1
-    assert not (hooks / "pre-commit").exists() and (hooks / "post-rewrite").exists()
+    edited = (hooks / "post-rewrite").read_text()
+    assert I._state(hooks / "post-rewrite") == "legacy"
+    assert I.uninstall(repo) == 0
+    for name in I.HOOKS:
+        assert not (hooks / name).exists()
+        assert (hooks / (name + I.LEGACY_SUFFIX)).exists()
+    assert (hooks / ("post-rewrite" + I.LEGACY_SUFFIX)).read_text() == edited
 
 
 # ── Finding 9: a replacement reads as one added and one removed line, everywhere ──────────

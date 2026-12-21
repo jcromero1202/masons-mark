@@ -847,6 +847,7 @@ class Verdict:
     vanished: dict[str, int] = field(default_factory=dict)  # live peer -> lines lost with the file
     removed: dict[str, int] = field(default_factory=dict)  # owner -> how many of its lines are removals
     unknown_removed: int = 0              # how many unattributed lines are removals
+    discarded: int = 0                    # lines (not authors) a deletion would discard
 
     @property
     def shared(self) -> bool:
@@ -886,6 +887,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     contested_keys: set[str] = set()
     ambiguous_keys: set[str] = set()
     lost: Counter = Counter()
+    discarded = 0
     for owners in gone.values():
         for owner in owners:
             # A claim takes unattributed and contested lines only. A known live peer's line
@@ -893,11 +895,13 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
             if _is_session(owner) and owner != me and not _adopted(owner, adopt) \
                     and is_live(repo, owner, now):
                 lost[owner] += 1
+                discarded += 1
             elif claimed:
                 continue
             elif owner.startswith(CONTESTED) and contested_owners.get(owner):
                 for name in contested_owners[owner] or ():
                     lost[name] += 1
+                discarded += 1  # one line, however many sessions may have written it
     for key, owners in lines.items():
         allowed_before = allowed[key]
         for owner in owners:
@@ -935,7 +939,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
             ambiguous_keys.add(key)
     return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
                    contested_by, contested_keys, ambiguous_keys, dict(lost), dict(removed),
-                   unknown_removed)
+                   unknown_removed, discarded)
 
 
 def count_lines(total: int, removed: int) -> str:
@@ -1201,6 +1205,17 @@ def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None
             if os.path.exists(index_path):
                 shutil.copyfile(index_path, copy)
             cenv = {**env, "GIT_INDEX_FILE": copy}
+            # Second re-review, finding 3: a conflict's stages are not "unstaged", and
+            # collapsing them into one entry would resolve someone's merge. Wait for it.
+            conflicted = _nul(_ok(_git(repo, "ls-files", "-u", "-z", "--", *paths, env=cenv),
+                                  "ls-files -u").stdout)
+            if conflicted:
+                names = sorted({rec.partition("\t")[2] for rec in conflicted})
+                print(f"masons-mark: {', '.join(names[:5])} {'has' if len(names) == 1 else 'have'} "
+                      "unresolved conflict entries in the index, so the shared index was\n"
+                      "  not updated. Resolve the conflict (`git status`), then run "
+                      "`masons-mark repair`.", file=sys.stderr)
+                return 1
             index = _index_map(repo, paths, cenv)
             intent = intent_to_add(repo, paths, cenv)
             records = []
@@ -1290,11 +1305,14 @@ def _marker(repo: Path) -> Path | None:
     return None
 
 
-def begin_inflight(repo: Path, old_head: str, paths: list[str], tree: str = "") -> str:
-    """Record a commit about to be made: its parent (`old_head`) and, when known, the tree
-    it will commit, so recovery can prove which commit it is. Returns the marker's id.
+def begin_inflight(repo: Path, old_head: str, paths: list[str], *, tree: str) -> str:
+    """Record a commit about to be made: its parent (`old_head`), the tree it will commit
+    and its paths, so recovery can prove which commit it is. Returns the marker's id.
     Refuses (RuntimeError) while an earlier commit's marker is unresolved: run
-    `repair_inflight` first."""
+    `repair_inflight` first. A marker without a tree or paths protects nothing, so one is
+    never written (ValueError)."""
+    if not _OBJECT_ID.fullmatch(tree or "") or not paths:
+        raise ValueError("an interrupted-commit marker needs the commit's tree and paths")
     state_dir(repo)
     if _marker(repo) is not None:
         raise RuntimeError("an earlier commit's shared-index update is unfinished")
@@ -1323,15 +1341,19 @@ class UnreadableMarker(dict):
                 f"then delete that file:\n    rm {shlex.quote(self['path'])}")
 
 
-def _valid_marker(data: object) -> bool:
-    """The fields recovery and the reversal guard act on, with the types they need."""
+def _valid_marker(data: object, *, legacy: bool, git_dir: str) -> bool:
+    """Every field recovery and the reversal guard act on, present and well formed
+    (second re-review, finding 2). A current marker must name this worktree and the tree
+    it committed; only a 0.1.0 marker, which never recorded them, may lack them."""
     if not isinstance(data, dict):
         return False
     old, paths, tree = data.get("old"), data.get("paths"), data.get("tree", "")
-    return (isinstance(old, str) and bool(_OBJECT_ID.fullmatch(old))
-            and isinstance(paths, list) and all(isinstance(p, str) and p for p in paths)
-            and isinstance(tree, str) and (not tree or bool(_OBJECT_ID.fullmatch(tree)))
-            and isinstance(data.get("git_dir", ""), str))
+    if not (isinstance(old, str) and _OBJECT_ID.fullmatch(old)
+            and isinstance(paths, list) and paths
+            and all(isinstance(p, str) and p for p in paths)
+            and isinstance(tree, str) and (not tree or _OBJECT_ID.fullmatch(tree))):
+        return False
+    return legacy or (bool(tree) and data.get("git_dir") == git_dir)
 
 
 def _read_inflight(repo: Path) -> dict | None:
@@ -1345,7 +1367,9 @@ def _read_inflight(repo: Path) -> dict | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return UnreadableMarker(path=str(path))
-    return data if _valid_marker(data) else UnreadableMarker(path=str(path))
+    legacy = path == _legacy_inflight_path(repo)
+    return data if _valid_marker(data, legacy=legacy, git_dir=_git_dir(repo)) \
+        else UnreadableMarker(path=str(path))
 
 
 def end_inflight(repo: Path, token: str | None = None) -> None:
@@ -1387,11 +1411,7 @@ def repair_inflight(repo: Path) -> int:
     if isinstance(data, UnreadableMarker):
         print(data.explain(), file=sys.stderr)
         return 1
-    if data.get("git_dir") and data["git_dir"] != _git_dir(repo):
-        print("masons-mark: the interrupted-commit marker belongs to another worktree; "
-              "run repair there.", file=sys.stderr)
-        return 1
-    old = str(data.get("old") or EMPTY_TREE)
+    old = str(data["old"])
     if (head_sha(repo) or EMPTY_TREE) == old:
         end_inflight(repo, data.get("id"))   # the commit never landed
         return 0
@@ -1472,7 +1492,7 @@ def guard_reversal(repo: Path, env: Mapping[str, str] | None = None) -> int:
     old, paths = str(data["old"]), [str(p) for p in data["paths"]]
     genv = dict(env)
     head = head_sha(repo, env=genv) or EMPTY_TREE
-    if head == old or not paths:
+    if head == old:
         return 0
     try:
         before = _tree_map(repo, old, paths, genv)
@@ -1558,7 +1578,7 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
         over_removed = sum(n for k, n in refused.items() if k.startswith("-"))
         # A staged deletion discards lines that are on record but no longer in the file;
         # they are neither added nor removed lines (re-review, finding 9).
-        discarded = sum(v.vanished.values()) if v.vanished and _index_entry(repo, rel, env=env) is None else 0
+        discarded = v.discarded if v.vanished and _index_entry(repo, rel, env=env) is None else 0
         if over or discarded:
             what = [f"{count_lines(over, over_removed)} staged here are not yours"] if over else []
             if discarded:

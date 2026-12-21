@@ -50,13 +50,13 @@ def test_a_split_is_exact_under_a_nondefault_inter_hunk_context(repo):
 def test_a_plain_commit_cannot_undo_a_commit_whose_index_update_is_pending(repo):
     old = git(repo, "rev-parse", "HEAD").stdout.strip()
     edit(repo, A, "line 3\n", "line 3 by A\n")
-    L.begin_inflight(repo, old, ["f.txt"])
     blob = git(repo, "hash-object", "-w", "f.txt").stdout.strip()
     idx = str(repo / ".git" / "private-index")
     env = {**os.environ, "GIT_INDEX_FILE": idx}
     git(repo, "read-tree", "HEAD", env=env)
     git(repo, "update-index", "--cacheinfo", f"100644,{blob},f.txt", env=env)
     tree = git(repo, "write-tree", env=env).stdout.strip()
+    L.begin_inflight(repo, old, ["f.txt"], tree=tree)
     new = git(repo, "commit-tree", tree, "-p", old, "-m", "A").stdout.strip()
     git(repo, "update-ref", "HEAD", new)  # committed; the shared index still holds `old`
     write(repo, "g.txt", "B's own file\n")
@@ -359,12 +359,12 @@ def test_the_hook_says_once_when_the_shell_exports_another_identity(repo):
 def _land_without_resync(repo: Path, rel: str = "f.txt") -> str:
     """Commit `rel` as the commit command does, but stop before the shared index moves."""
     old = git(repo, "rev-parse", "HEAD").stdout.strip()
-    L.begin_inflight(repo, old, [rel])
     blob = git(repo, "hash-object", "-w", rel).stdout.strip()
     env = {**os.environ, "GIT_INDEX_FILE": str(repo / ".git" / "private-index")}
     git(repo, "read-tree", "HEAD", env=env)
     git(repo, "update-index", "--cacheinfo", f"100644,{blob},{rel}", env=env)
     tree = git(repo, "write-tree", env=env).stdout.strip()
+    L.begin_inflight(repo, old, [rel], tree=tree)
     git(repo, "update-ref", "HEAD", git(repo, "commit-tree", tree, "-p", old, "-m", "A").stdout.strip())
     return old
 
@@ -381,9 +381,10 @@ def test_an_unfinished_update_is_repaired_before_the_next_commit_not_overwritten
 
 
 def test_a_second_marker_is_refused_while_one_is_unresolved(repo):
-    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"])
+    head_tree = git(repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"], tree=head_tree)
     with pytest.raises(RuntimeError):
-        L.begin_inflight(repo, "x", ["g.txt"])
+        L.begin_inflight(repo, "x", ["g.txt"], tree=head_tree)
 
 
 def test_repair_finishes_an_interrupted_update(repo, state):

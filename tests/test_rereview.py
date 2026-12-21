@@ -217,7 +217,8 @@ def test_a_failed_tree_capture_commits_nothing(repo, monkeypatch):
 @pytest.mark.parametrize("content", ["{broken", "{}", '{"old": "zz", "paths": "f.txt"}',
                                      '{"old": "%s", "paths": ["f.txt"]}' % ("a" * 40 + "junk")])
 def test_a_damaged_marker_refuses_plain_commits_and_recovery(repo, content, capsys):
-    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"])
+    L.begin_inflight(repo, git(repo, "rev-parse", "HEAD").stdout.strip(), ["f.txt"],
+                     tree=git(repo, "rev-parse", "HEAD^{tree}").stdout.strip())
     marker = L._inflight_path(repo)
     marker.write_text(content)
     (repo / "g.txt").write_text("x\n")
@@ -248,33 +249,39 @@ def test_a_claim_with_nothing_to_claim_exits_3(repo):
     assert mm(repo, "claim", "f.txt", env=as_session(A)).returncode == 3
 
 
-# ── Re-review 7: an edited 0.1.0 runner line is an edit ────────────────────────────────────
+# ── Re-review 7 (second re-review 5): a 0.1.0 shim is kept, never judged ───────────────────
 
-def test_a_check_inserted_into_a_0_1_0_runner_line_is_preserved(repo):
+def test_install_keeps_every_0_1_0_shim_and_the_users_own_earlier_hook(repo):
     from masons_mark import install as I
     git(repo, "config", "--unset", "core.hooksPath")
+    hooks = repo / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / "pre-commit.masons-mark-backup").write_text("#!/bin/sh\necho users-own\n")
+    wrapper = I.shim_text("pre-commit", ["/opt/team/check-and-run"])
+    old = "".join(ln for ln in wrapper.splitlines(True) if not ln.startswith(I.DIGEST_PREFIX))
+    (hooks / "pre-commit").write_text(old)
     assert I.install(repo, cmd=[sys.executable, "-m", "masons_mark"]) == 0
-    hook = repo / ".git" / "hooks" / "pre-commit"
-    legacy = "".join(ln for ln in hook.read_text().splitlines(True) if not ln.startswith(I.DIGEST_PREFIX))
-    hook.write_text(legacy)
-    assert I._state(hook) == "ours"
-    lines = legacy.splitlines(True)
-    at = next(i for i, ln in enumerate(lines) if ln.startswith("  if [ -x "))
-    original = lines[at]
-    for edited in (original.replace("then ", "then ./local-check || exit 1; ", 1),
-                   original.replace(' "$@"', ' "$@"; ./local-check', 1),
-                   original.replace("then ", "then echo ", 1),
-                   original.replace(' "$@"', ' --extra "$@"', 1)):
-        lines[at] = edited
-        hook.write_text("".join(lines))
-        assert I._state(hook) == "modified", edited
-    isolated = ("import sys; sys.path.insert(0, '/opt/lib/src'); "
-                "from masons_mark.cli import main; sys.exit(main())")
-    for cmd in ([sys.executable, "-m", "masons_mark"], ["/opt/bin/masons-mark"],
-                [sys.executable, "-I", "-c", isolated], I.default_command()):
-        hook.write_text("".join(ln for ln in I.shim_text("pre-commit", cmd).splitlines(True)
-                                if not ln.startswith(I.DIGEST_PREFIX)))
-        assert I._state(hook) == "ours", cmd
+    assert (hooks / ("pre-commit" + I.LEGACY_SUFFIX)).read_text() == old        # byte for byte
+    assert (hooks / "pre-commit.masons-mark-backup").read_text().endswith("users-own\n")
+    assert I._state(hooks / "pre-commit") == "ours"
+    assert I.uninstall(repo) == 0
+    assert (hooks / "pre-commit").read_text().endswith("users-own\n")       # restored
+    assert (hooks / ("pre-commit" + I.LEGACY_SUFFIX)).read_text() == old
+
+
+def test_a_taken_0_1_0_backup_name_refuses_and_leaves_the_shim(repo, capsys):
+    from masons_mark import install as I
+    git(repo, "config", "--unset", "core.hooksPath")
+    hooks = repo / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    old = "".join(ln for ln in I.shim_text("pre-commit", ["/opt/bin/masons-mark"]).splitlines(True)
+                  if not ln.startswith(I.DIGEST_PREFIX))
+    (hooks / "pre-commit").write_text(old)
+    (hooks / ("pre-commit" + I.LEGACY_SUFFIX)).write_text("taken\n")
+    assert I.install(repo, cmd=[sys.executable, "-m", "masons_mark"]) == 1
+    assert (hooks / "pre-commit").read_text() == old
+    assert (hooks / ("pre-commit" + I.LEGACY_SUFFIX)).read_text() == "taken\n"
+    assert I.uninstall(repo) == 1 and (hooks / "pre-commit").read_text() == old
 
 
 # ── Re-review 8: a file replaced by a directory of the same name ───────────────────────────
@@ -302,3 +309,118 @@ def test_the_refusal_names_lines_a_deletion_would_discard_separately(repo, capsy
     assert L.guard_staged(repo, A) == L.EXIT_REFUSED
     err = capsys.readouterr().err
     assert "would discard 1 line(s)" in err and "1 added" not in err, err
+
+
+# ── Second re-review ──────────────────────────────────────────────────────────────────────
+# Each test below was red against be55bda.
+
+def _marker_with(repo: Path, **fields) -> Path:
+    import json
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    L.begin_inflight(repo, old, ["f.txt"], tree=git(repo, "rev-parse", "HEAD^{tree}").stdout.strip())
+    path = L._inflight_path(repo)
+    data = json.loads(path.read_text())
+    data.update(fields)
+    for k in [k for k, v in fields.items() if v is None]:
+        data.pop(k)
+    path.write_text(json.dumps(data))
+    return path
+
+
+@pytest.mark.parametrize("fields", [{"paths": []}, {"tree": None}, {"tree": ""},
+                                    {"git_dir": "/elsewhere/.git"}, {"git_dir": None}])
+def test_an_incomplete_current_marker_refuses_and_names_the_file(repo, fields, capsys):
+    marker = _marker_with(repo, **fields)
+    (repo / "g.txt").write_text("x\n")
+    git(repo, "add", "g.txt")
+    assert L.guard_staged(repo, A) == L.EXIT_REFUSED
+    assert f"rm {marker}" in capsys.readouterr().err
+    out = mm(repo, "repair", env=as_session(A))
+    assert out.returncode == 1 and f"rm {marker}" in out.stderr and marker.exists()
+
+
+def test_repair_refuses_while_an_affected_path_is_in_conflict(repo):
+    old = git(repo, "rev-parse", "HEAD").stdout.strip()
+    old_blob = git(repo, "rev-parse", "HEAD:f.txt").stdout.strip()
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    tree = _private_commit(repo, old)
+    L.begin_inflight(repo, old, ["f.txt"], tree=tree)
+    zero = "0" * 40
+    records = f"0 {zero}\tf.txt\0" + "".join(f"100644 {old_blob} {n}\tf.txt\0" for n in (1, 2, 3))
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"],
+                   input=records.encode(), check=True)
+    stages = git(repo, "ls-files", "-s", "f.txt").stdout
+    out = mm(repo, "repair", env=as_session(A))
+    assert out.returncode == 1 and "conflict" in out.stderr, out.stderr
+    assert git(repo, "ls-files", "-s", "f.txt").stdout == stages      # untouched
+    assert L._read_inflight(repo) is not None
+
+
+def test_an_unreadable_head_after_git_ran_exits_7_and_keeps_the_marker(repo, monkeypatch):
+    from masons_mark import commit as C
+    real_run, real_head = subprocess.run, L.head_sha
+    state = {"ran": False}
+
+    def killed(args, *a, **k):
+        if args[:1] == ["git"] and "commit" in args[3:4]:
+            state["ran"] = True
+            real_run(["git", "-c", "core.hooksPath=/nonexistent", *args[1:]], *a, **k)
+            return subprocess.CompletedProcess(args, -9)
+        return real_run(args, *a, **k)
+
+    def head(*a, **k):
+        if state["ran"]:
+            raise L.GitError("cannot read HEAD")
+        return real_head(*a, **k)
+
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    monkeypatch.setattr(L, "head_sha", head)
+    assert _run_commit(repo, monkeypatch, killed) == C.EXIT_INDETERMINATE
+    monkeypatch.setattr(L, "head_sha", real_head)
+    monkeypatch.setattr(subprocess, "run", real_run)
+    assert L._read_inflight(repo) is not None
+
+
+def test_a_hook_that_rewrites_staged_files_still_commits_and_resyncs(repo, tmp_path):
+    hooks = tmp_path / "fmt-hooks"
+    hooks.mkdir()
+    (hooks / "pre-commit").write_text("#!/bin/sh\nprintf 'formatted\\n' >> f.txt && git add f.txt\n")
+    (hooks / "pre-commit").chmod(0o755)
+    git(repo, "config", "core.hooksPath", str(hooks))
+    edit(repo, A, "line 3\n", "line 3 by A\n")
+    out = mm(repo, "commit", "-m", "x", "--", "f.txt", env=as_session(A))
+    assert out.returncode == 0, out.stderr
+    head = git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    assert f"committed {head}" in out.stderr
+    assert "formatted" in git(repo, "show", "HEAD:f.txt").stdout
+    assert L._read_inflight(repo) is None
+    assert git(repo, "ls-files", "-s", "f.txt").stdout.split()[1] == \
+        git(repo, "rev-parse", "HEAD:f.txt").stdout.strip()
+
+
+@pytest.mark.parametrize("children", [["a"], ["a", "b"]])
+def test_the_commit_command_commits_a_file_replaced_by_a_directory(repo, children):
+    git(repo, "rm", "-q", "--cached", "f.txt")
+    (repo / "f.txt").unlink()
+    (repo / "f.txt").mkdir()
+    for c in children:
+        (repo / "f.txt" / c).write_text(c + "\n")
+        git(repo, "add", f"f.txt/{c}")
+    out = mm(repo, "commit", "-m", "dir", "--", "f.txt", env=as_session(A))
+    assert out.returncode == 0, out.stderr
+    listed = git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.split()
+    assert sorted(listed) == sorted(f"f.txt/{c}" for c in children)
+
+
+def test_one_discarded_contested_line_is_counted_once(repo, state, capsys):
+    edit(repo, B, "line 15\n", "line 15\nshared\n")
+    edit(repo, Q, "line 16\n", "line 16\nshared\n")
+    L.touch_live(repo, B)
+    L.touch_live(repo, Q)
+    shell_edit(repo, "line 16\nshared\n", "line 16\n")   # one copy goes: the survivor is !B,Q
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    os.remove(repo / "f.txt")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    git(repo, "rm", "-q", "--cached", "f.txt")
+    assert L.guard_staged(repo, A) == L.EXIT_REFUSED
+    assert "would discard 1 line(s)" in capsys.readouterr().err

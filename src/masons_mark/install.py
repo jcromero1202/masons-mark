@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -16,6 +15,7 @@ MARKER = "# masons-mark hook shim"
 HOOKS = ("pre-commit", "post-commit", "post-rewrite")
 BACKUP_SUFFIX = ".masons-mark-backup"
 MODIFIED_SUFFIX = ".masons-mark-modified"
+LEGACY_SUFFIX = ".masons-mark-0.1.0"   # a 0.1.0 shim, kept byte for byte
 DIGEST_PREFIX = "# masons-mark digest: sha256:"
 
 
@@ -84,43 +84,10 @@ def _with_digest(text: str) -> str:
     return f"{first}\n{DIGEST_PREFIX}{_digest(text)}\n{rest}"
 
 
-# A 0.1.0 shim carries no digest. Its only variable part is the command in `mm()`.
-_LEGACY_RUNNER = re.compile(
-    r'mm\(\) \{\n  if \[ -x [^\n]+ \]; then (?P<call>[^\n]+) "\$@"\n'
-    r'  elif command -v masons-mark >/dev/null 2>&1; then masons-mark "\$@"\n'
-    r'  else return 0\n  fi\n\}\n')
-_LEGACY_CODE = re.compile(r"import sys; sys\.path\.insert\(0, (?:'[^'\\]*'|\"[^\"\\]*\")\); "
-                          r"from masons_mark\.cli import main; sys\.exit\(main\(\)\)\Z")
-
-
-def _generated_command(cmd: list[str]) -> bool:
-    """Only the command shapes masons-mark itself writes (re-review, finding 7): an
-    absolute console script, `python -m masons_mark`, or the isolated `-I -c` form."""
-    if not cmd or not os.path.isabs(cmd[0]):
-        return False
-    return (len(cmd) == 1 or cmd[1:] == ["-m", "masons_mark"]
-            or (len(cmd) == 4 and cmd[1:3] == ["-I", "-c"] and bool(_LEGACY_CODE.match(cmd[3]))))
-
-
-def _legacy_runner_is_generated(text: str, start: int) -> int:
-    """The end of an unedited 0.1.0 `mm()` runner beginning at `start`, else -1. The
-    command is parsed, checked against the generated shapes, and the runner re-rendered
-    from it must reproduce the text exactly, so nothing can be added inside it."""
-    match = _LEGACY_RUNNER.match(text, start)
-    if not match:
-        return -1
-    try:
-        cmd = shlex.split(match.group("call"))
-    except ValueError:
-        return -1
-    if not _generated_command(cmd) or _runner(cmd) != match.group(0):
-        return -1
-    return match.end()
-
-
 def _state(target: Path) -> str:
     """"absent", "ours" (exactly as masons-mark wrote it), "modified" (written by
-    masons-mark, then edited) or "foreign"."""
+    masons-mark, then edited), "legacy" (written by 0.1.0, which recorded no digest, so
+    whether it was edited cannot be told) or "foreign"."""
     if not (target.exists() or target.is_symlink()):
         return "absent"
     if target.is_symlink() or not target.is_file():
@@ -132,12 +99,24 @@ def _state(target: Path) -> str:
     if len(lines) > 1 and lines[1].startswith(DIGEST_PREFIX):
         recorded = lines[1][len(DIGEST_PREFIX):].strip()
         return "ours" if recorded == _digest(lines[0] + "".join(lines[2:])) else "modified"
-    name = target.name
-    legacy = shim_text(name, ["x"])
-    legacy = "".join(ln for ln in legacy.splitlines(True) if not ln.startswith(DIGEST_PREFIX))
-    head, _, body = legacy.partition(_runner(["x"]))
-    end = _legacy_runner_is_generated(text, len(head)) if text.startswith(head) else -1
-    return "ours" if end >= 0 and text[end:] == body else "modified"
+    # Second re-review, finding 5: a 0.1.0 shim may carry an edit that re-renders
+    # cleanly (a wrapper in place of the command), so none is judged: each is kept.
+    return "legacy"
+
+
+def _set_aside_legacy(target: Path, verb: str) -> bool:
+    """Move a 0.1.0 shim to `<hook>.masons-mark-0.1.0`. False (and nothing moved) when
+    that name is taken: an earlier copy is never overwritten."""
+    kept = target.with_name(target.name + LEGACY_SUFFIX)
+    if kept.exists() or kept.is_symlink():
+        print(f"masons-mark {verb}: {target} was written by masons-mark 0.1.0 and {kept} "
+              "already exists,\n  so it was left in place. Move that file away and retry.",
+              file=sys.stderr)
+        return False
+    os.rename(target, kept)
+    print(f"masons-mark {verb}: kept the hook masons-mark 0.1.0 wrote as {kept}. If you had "
+          "added\n  anything to it, copy that into your hook.", file=sys.stderr)
+    return True
 
 
 def hook_lines(name: str) -> str:
@@ -216,10 +195,13 @@ def install(repo: Path, *, force: bool = False, cmd: list[str] | None = None) ->
         return 1
     cmd = cmd or default_command()
     hooks_dir.mkdir(parents=True, exist_ok=True)
-    refused, edited = [], []
+    refused, edited, blocked = [], [], False
     for name in HOOKS:
         target = hooks_dir / name
         state = _state(target)
+        if state == "legacy" and not _set_aside_legacy(target, "install"):
+            blocked = True
+            continue
         if state == "modified":
             if not force:
                 edited.append(name)
@@ -250,6 +232,8 @@ def install(repo: Path, *, force: bool = False, cmd: list[str] | None = None) ->
               "edited, so it was not replaced.\n  Re-run with --force to install the new hook "
               f"(your edited copy is kept as {name}{MODIFIED_SUFFIX}),\n  then copy your "
               "additions into it.", file=sys.stderr)
+    if blocked and not (refused or edited):
+        return 1
     if refused or edited:
         for name in refused:
             print(f"masons-mark install: {hooks_dir / name} exists and was not written by "
@@ -282,7 +266,14 @@ def uninstall(repo: Path, *, force: bool = False) -> int:
     for name in HOOKS:
         target = hooks_dir / name
         backup = target.with_name(name + BACKUP_SUFFIX)
-        if _state(target) == "modified":
+        state = _state(target)
+        if state == "legacy":
+            if not _set_aside_legacy(target, "uninstall"):
+                left_edited = True
+            elif backup.exists() or backup.is_symlink():
+                os.rename(backup, target)
+                print(f"masons-mark uninstall: restored your earlier {name}")
+        elif state == "modified":
             left_edited = True
             print(f"masons-mark uninstall: left {target} in place: it was edited after "
                   "masons-mark wrote it.\n  Remove the masons-mark lines from it yourself"
