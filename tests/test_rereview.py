@@ -16,7 +16,7 @@ import pytest
 
 from masons_mark import ledger as L
 
-from conftest import A, B, BASE, as_session, edit, git, mm, shell_edit
+from conftest import BASE, A, B, as_session, edit, git, mm, shell_edit
 
 Q = "cccccccc-3333-4333-8333-333333333333"
 

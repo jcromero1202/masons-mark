@@ -74,14 +74,15 @@ commands it needs before it starts. A literal, narrow setup:
 
 ```sh
 cd your-repo
-export MASONS_MARK_SESSION=nightly-docs   # one name per concurrent run
+export MASONS_MARK_SESSION="nightly-docs-$(date +%Y%m%dT%H%M%S)-$$"   # unique per run
 claude -p "Update the changelog. Commit with: masons-mark commit -m <message> -- <paths>" \
   --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status),Bash(git status),Bash(git diff *)"
 ```
 
 `MASONS_MARK_SESSION` is read first everywhere, by the edit hook and by the commit
 command alike, so exporting it before launch makes both agree on who the run is, and
-two runs started side by side stay apart. Allow only the masons-mark commands the run
+two runs started side by side stay apart. Give every run its own id: a run that
+reuses an earlier run's id inherits that run's uncommitted lines as its own. Allow only the masons-mark commands the run
 needs; avoid an unrestricted `Bash` permission. The same rules can live in
 `permissions.allow` in `.claude/settings.json`, and the hooks from that file run in
 headless mode too.
@@ -90,8 +91,10 @@ headless mode too.
 variable assignment, other than a short list of known-safe variables
 ([permissions documentation](https://code.claude.com/docs/en/permissions)). So
 `MASONS_MARK_ADOPT=3f2a masons-mark commit ...` does not match
-`Bash(masons-mark commit *)` and is refused in a headless run. Set such variables before
-launching instead (`export MASONS_MARK_ADOPT=...`), or allow that exact command. If
+`Bash(masons-mark commit *)` and is refused in a headless run. Allow that exact command,
+assignment included, for the one run that is meant to take that work over. Do not export
+`MASONS_MARK_ADOPT` for a whole run: every commit in it would then take that session's
+lines, not only the one you meant. If
 `masons-mark commit` refuses with "no session identity", `MASONS_MARK_SESSION` was not
 exported in the shell that started `claude`.
 

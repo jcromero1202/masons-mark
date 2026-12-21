@@ -127,7 +127,7 @@ identity set before it starts, because an allow rule does not match a command th
 with a variable assignment:
 
 ```sh
-export MASONS_MARK_SESSION=nightly-docs
+export MASONS_MARK_SESSION="nightly-docs-$(date +%Y%m%dT%H%M%S)-$$"   # unique per run
 claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status)"
 ```
 
@@ -158,17 +158,19 @@ Push as a separate step.
 Exit codes: `0` committed, `2` usage error or a merge/rebase in progress, `3` nothing to
 stage or a git step failed, `4` the commit failed or a hook refused it (its output is
 shown verbatim), `5` a shared file cannot be split safely (the message says why and
-what to do), `6` ownership could not be established, `7` an error came after HEAD
-moved and the command cannot prove the new HEAD is its own commit (another session may
-have committed at that moment; check `git log` before retrying, or the same lines can be
-committed twice). Nothing is committed on any other non-zero exit. A commit that was
-made but whose index update did not finish still exits `0`, with a warning that names
-`masons-mark repair`.
+what to do), `6` ownership could not be established, `7` HEAD moved and the command
+cannot say its commit finished normally: `git commit` was killed or failed while HEAD
+moved, or an error came after HEAD moved. Do not retry blindly (the same lines could be
+committed twice): check `git log -3 --stat`, then run `masons-mark repair`, which
+finishes the index when the commit is provably this command's and explains otherwise.
+Nothing is committed on any other non-zero exit. A commit that finished but whose index
+update did not still exits `0`, with a warning that names `masons-mark repair`.
 
 Every other command exits `2` on a usage error (an unknown option, a missing or extra
 argument) before it reads or writes anything. `claim` checks every path first: each
 must be a file inside the repository (existing, or a tracked deletion) and not ignored;
 a directory, a `.git` path or a misspelt name stops it with `2` and nothing is claimed.
+A claim that found no unattributed or uncertain lines exits `3`.
 
 `masons-mark status` prints one line per other session, for people to read:
 
@@ -245,6 +247,10 @@ where it can.
   the new path are not tracked as theirs: committing only the new path, or a copy made
   with `cp`, carries them as the committer's. Check `masons-mark status` before moving
   a file someone else is working in.
+- **A commit git did not finish is not settled.** When `git commit` is killed after it
+  moved HEAD but before its post-commit hook ran (exit `7`), that commit's lines keep
+  their credits until the file is next observed; `repair` moves the index but does not
+  settle the commit, because settling twice would take credits from lines still open.
 - **`--no-verify` skips both guards.** This is a coordination aid between cooperating
   agents. It does not stop anyone who wants to get around it. See [SECURITY.md](SECURITY.md).
 - **A session id identifies a session, not a subagent.** Subagents that share their

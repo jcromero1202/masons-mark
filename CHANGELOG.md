@@ -6,9 +6,13 @@ All notable changes to this project are recorded here. The format follows
 
 ## [0.1.1] - 2026-12-21
 
-A fix release after an independent review of 0.1.0. Upgrading needs no migration: an
-unedited 0.1.0 hook is recognised and replaced by `masons-mark install`, and an
-interrupted-commit marker left by 0.1.0 is still honoured.
+A fix release after two rounds of independent review of 0.1.0. Upgrading needs no
+migration in most repositories: a 0.1.0 hook in exactly the form 0.1.0 wrote is
+recognised and replaced by `masons-mark install` (an edited one is kept), and an
+interrupted-commit marker left by 0.1.0 is honoured when the repository has no linked
+worktrees. With linked worktrees such a marker cannot be placed, because 0.1.0 did not
+record its worktree: it is kept, commits refuse, and the message names the file to
+delete once `git status` shows the index matches HEAD.
 
 ### Fixed
 
@@ -27,17 +31,28 @@ interrupted-commit marker left by 0.1.0 is still honoured.
   and a plain `git commit` staging text that both this session and a live one wrote is
   refused, because nothing can tell whose copy is staged.
 - Interrupted-commit recovery is per worktree, records the commit's parent and tree,
-  and moves the index only when that commit is found in the branch's history. A later
-  commit that undid the change is reported, not re-applied. An unreadable marker is
-  kept and reported.
-- When an error comes after HEAD moved, the commit command no longer claims a commit
-  another session made: it proves the commit by parent and tree, or exits 7.
+  and moves the index only when that commit is found in the branch's history, and then
+  only for the paths that commit changed (a later commit's paths, and other staging, are
+  left alone). A root commit is found too. A later commit that undid the change is
+  reported, not re-applied. A damaged or incomplete marker keeps protecting: plain
+  commits and recovery refuse and name the file to check and delete.
+- Once `git commit` has run, a moved HEAD is never retried. If git ended abnormally
+  (killed, for example) or failed while HEAD moved, the command exits 7 and keeps the
+  marker; `masons-mark repair` finishes the index when the commit is provably its own
+  (recorded parent and tree). If the tree to commit cannot be read, nothing is committed.
+- Identical lines with an unknown or quiet owner no longer let a live session's copy be
+  staged on another owner's credit: a shrinking count with mixed owners, unknown
+  included, leaves its copies uncertain, and any allowed credit beside a live
+  session's copy of the same text makes that text uncertain in a plain commit.
+- `claim` refuses an ignored file (0.1.0's check could not tell) and exits 3 when there
+  was nothing to claim.
+- A file replaced by a directory of the same name is no longer reported as a conflict.
 - `install` and `uninstall` no longer overwrite or delete a hook shim you edited. Each
   shim records its own hash; an edited one is kept (`<hook>.masons-mark-modified` with
   `--force`), and `uninstall` leaves it in place and exits 1.
 - The pre-commit refusal counts additions and removals separately ("1 added and 1
-  removed line(s)"), and a quiet session's contested replacement is reported the same
-  way.
+  removed line(s)"), names the lines a staged deletion would discard apart from both,
+  and reports a quiet session's contested replacement the same way.
 
 ### Changed
 
