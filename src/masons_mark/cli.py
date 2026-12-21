@@ -148,8 +148,16 @@ def _claimable(repo: Path, raw: str) -> str:
         L._git(repo, "cat-file", "-e", f"HEAD:{rel}").returncode == 0
     if not full.exists() and not full.is_symlink() and not tracked:
         raise Usage(f"{raw} does not exist and is not a tracked deletion")
-    if not tracked and L._git(repo, "check-ignore", "-q", "--", rel).returncode == 0:
-        raise Usage(f"{raw} is gitignored")
+    if not tracked:
+        # Re-review, finding 6: check-ignore refuses literal pathspecs (exit 128), which
+        # read as "not ignored". Ask it plainly, and treat anything but a yes/no as a no-go.
+        env = {k: v for k, v in os.environ.items() if k != "GIT_LITERAL_PATHSPECS"}
+        ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--", rel],
+                                 capture_output=True, env=env, timeout=30).returncode
+        if ignored == 0:
+            raise Usage(f"{raw} is gitignored")
+        if ignored != 1:
+            raise Usage(f"could not tell whether {raw} is gitignored")
     return rel
 
 
@@ -220,10 +228,16 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
                   file=sys.stderr)
             return 2
         rels = [_claimable(repo, raw) for raw in opts["paths"]]   # all checked before any claim
+        total = 0
         for rel in rels:
             added, removed = L.claim(repo, rel, me)
+            total += added + removed
             print(f"masons-mark: {rel}: {added} added and {removed} removed unattributed line(s) "
                   f"now belong to {L.session_label(me)}")
+        if not total:
+            print("masons-mark claim: nothing to claim (no unattributed or contested lines).",
+                  file=sys.stderr)
+            return 3
         return 0
     print(USAGE, end="", file=sys.stderr)
     return 2
