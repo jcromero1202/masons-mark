@@ -157,7 +157,7 @@ def _claimable(repo: Path, raw: str) -> str:
         if ignored == 0:
             raise Usage(f"{raw} is gitignored")
         if ignored != 1:
-            raise Usage(f"could not tell whether {raw} is gitignored")
+            raise Usage(f"could not check whether git ignores {raw}")
     return rel
 
 

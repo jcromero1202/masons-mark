@@ -239,7 +239,7 @@ def test_claiming_an_ignored_file_is_refused_and_nothing_is_claimed(repo):
     (repo / "uv.lock").write_text("x\n")
     shell_edit(repo, "line 3\n", "line 3 by shell\n")
     out = mm(repo, "claim", "f.txt", "uv.lock", env=as_session(A))
-    assert out.returncode == 2 and "ignored" in out.stderr, out.stderr
+    assert out.returncode == 2 and "uv.lock is gitignored" in out.stderr, out.stderr
     owners = L.observe(repo, "f.txt", L.UNKNOWN)[L.line_key("+", "line 3 by shell")]
     assert owners == [L.UNKNOWN]
 
