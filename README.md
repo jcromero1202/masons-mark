@@ -84,7 +84,7 @@ committing only its own line. It ends with `PASS` or `FAIL`. Abridged output:
 ```
 == Alpha tries a plain 'git add + git commit': the pre-commit guard refuses
   masons-mark: this commit would ship another live session's uncommitted lines:
-    app.py: 2 staged line(s) are not yours: 1 added and 1 removed line(s) from session beta-session-2222 (active 12 s ago)
+    app.py: 1 added and 1 removed line(s) staged here are not yours: 1 added and 1 removed line(s) from session beta-session-2222 (active 12 s ago)
 
 == Alpha commits through the lane: only alpha's line goes in
   masons-mark: app.py: split. Committing your lines only; leaving 1 added and 1 removed line(s) from session beta-session-2222 (active 12 s ago) in the working tree.

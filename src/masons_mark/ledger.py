@@ -911,6 +911,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
                     if not claimed:
                         for name in _participants(owner) - {me}:
                             auto[name] += 1  # its possible authors have all gone quiet
+                            removed[name] += key.startswith("-")
                 else:
                     contested += 1
                     contested_keys.add(key)
@@ -1451,18 +1452,23 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
             staged = Counter({_blob_key(entry[1]) if entry else "~deleted": 1})
         else:
             staged = _keys(hunks)
-        over = sum(max(0, n - v.allowed.get(k, 0)) for k, n in staged.items())
-        # A key with a contested occurrence is refused even when an allowed occurrence
-        # of the same text exists: which of the two is staged cannot be told apart.
-        over += sum(n for k, n in staged.items() if k in v.contested_keys and v.allowed.get(k))
-        # The same for text both I and a live peer wrote (final review, finding 1): staging
-        # "my" copy and staging theirs look identical in the index.
-        over += sum(n for k, n in staged.items() if k in v.ambiguous_keys
-                    and k not in v.contested_keys)
+        refused: Counter = Counter()
+        for k, n in staged.items():
+            refused[k] = max(0, n - v.allowed.get(k, 0))
+            # A key with a contested occurrence is refused even when an allowed occurrence
+            # of the same text exists: which of the two is staged cannot be told apart.
+            # The same for text both I and a live peer wrote (final review, finding 1):
+            # staging "my" copy and staging theirs look identical in the index.
+            if v.allowed.get(k) and (k in v.contested_keys or k in v.ambiguous_keys):
+                refused[k] = n
+        over = sum(refused.values())
+        # Additions and removals are counted apart, from the staged lines themselves
+        # (final review, finding 9): one replaced line is one of each, not "2 lines".
+        over_removed = sum(n for k, n in refused.items() if k.startswith("-"))
         if v.vanished and _index_entry(repo, rel, env=env) is None:
             over += sum(v.vanished.values())  # the deletion would discard their lines
         if over:
-            problems.append(f"  {rel}: {over} staged line(s) are not yours: "
+            problems.append(f"  {rel}: {count_lines(over, over_removed)} staged here are not yours: "
                             f"{_describe_foreign(repo, v)}"
                             + (f"; {v.unknown} line(s) of unknown origin" if v.unknown else ""))
     if not problems:

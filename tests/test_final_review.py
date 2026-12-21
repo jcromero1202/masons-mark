@@ -359,3 +359,28 @@ def test_an_unedited_0_1_0_shim_is_still_recognised_and_upgraded(repo):
     assert I._state(hooks / "post-rewrite") == "modified"
     assert I.uninstall(repo) == 1
     assert not (hooks / "pre-commit").exists() and (hooks / "post-rewrite").exists()
+
+
+# ── Finding 9: a replacement reads as one added and one removed line, everywhere ──────────
+
+def test_a_quiet_sessions_contested_replacement_counts_its_removal(repo, state):
+    import time
+    from conftest import shell_edit
+    from test_round_two import payload
+    L.hook(payload(repo, B, "PreToolUse"))
+    shell_edit(repo, "line 15\n", "line 15 by B\n")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    old = time.time() - L.DEFAULT_LIVE_TTL_SECS - 60
+    os.utime(state / "live" / L._digest(B), (old, old))
+    v = L.evaluate(repo, "f.txt", A)
+    assert v.auto_adopted == {B: 2} and v.removed == {B: 1}
+    assert L.count_lines(2, v.removed[B]) == "1 added and 1 removed line(s)"
+
+
+def test_the_refusal_headline_counts_additions_and_removals_separately(repo, capsys):
+    edit(repo, B, "line 15\n", "line 15 by B\n")
+    L.touch_live(repo, B)
+    git(repo, "add", "f.txt")
+    assert L.guard_staged(repo, A) == L.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "f.txt: 1 added and 1 removed line(s) staged here are not yours" in err, err
