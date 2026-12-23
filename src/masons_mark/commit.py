@@ -84,6 +84,15 @@ def _say(text: str) -> None:
     print(f"masons-mark: {text}", file=sys.stderr)
 
 
+def _say_if_possible(text: str) -> None:
+    """`_say` for a warning after a landed commit: a closed stderr must not change the exit.
+    Unbuffered, because Python also fails at exit when it cannot flush what `print` left."""
+    try:
+        os.write(2, L._enc(f"masons-mark: {text}\n"))
+    except OSError:
+        pass
+
+
 def parse_args(argv: list[str]) -> Options:
     opts = Options()
     rest = list(argv)
@@ -315,9 +324,10 @@ def run(argv: list[str]) -> int:
     git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir").stdout.strip("\n"))
     lock = _lock(repo)
     if lock is None:
-        _say(f"another session held the commit lock for {lock_wait_secs()} s. Nothing was "
-             "committed; retry.\n  If this repository's hooks are slow, set MASONS_MARK_LOCK_WAIT "
-             "to more seconds.")
+        wait = lock_wait_secs()
+        more = ("" if wait == MAX_LOCK_WAIT_SECS else "\n  If this repository's hooks are slow, set "
+                f"MASONS_MARK_LOCK_WAIT to more seconds (at most {MAX_LOCK_WAIT_SECS}).")
+        _say(f"another session held the commit lock for {wait} s. Nothing was committed; retry.{more}")
         return EXIT_COMMIT_FAILED
     try:
         for attempt in range(HEAD_MOVED_RETRIES + 1):
@@ -354,7 +364,7 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     genv = {**env, "GIT_INDEX_FILE": priv_index}
     if L.repair_inflight(repo) != 0:
-        _say("an earlier commit's shared-index update is still unfinished and could not be\n"
+        _say("an earlier commit is still unfinished and could not be\n"
              "  completed (see the message above). Nothing was committed. Retry, or run\n"
              "  `masons-mark repair` to see why.")
         return EXIT_LEDGER_ERROR, False
@@ -479,9 +489,10 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
             try:
                 L.end_inflight(repo, token)
             except Exception as exc:  # noqa: BLE001 - the outcome above stands (third re-review)
-                _say(f"could not remove the interrupted-commit marker ({type(exc).__name__}); the "
-                     "commit outcome above stands.\n  Run `masons-mark repair`; if it cannot delete "
-                     "the file either, it names the file to delete.\n  Until then commits may refuse.")
+                _say_if_possible(
+                    f"could not remove the interrupted-commit marker ({type(exc).__name__}); the "
+                    "commit outcome above stands.\n  Run `masons-mark repair`; if it cannot delete "
+                    "the file either, it names the file to delete.\n  Until then commits may refuse.")
 
 
 def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_head: str,

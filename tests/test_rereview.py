@@ -446,7 +446,7 @@ def test_files_a_hook_adds_to_the_commit_are_moved_in_the_shared_index_too(repo,
         assert git(repo, "diff", "--cached", "--quiet", "--", rel).returncode == 0, rel
 
 
-def test_a_failure_while_removing_the_marker_does_not_undo_a_successful_commit(repo, monkeypatch, capsys):
+def test_a_failure_while_removing_the_marker_does_not_undo_a_successful_commit(repo, monkeypatch, capfd):
     from masons_mark import commit as C
 
     def broken(*a, **k):
@@ -457,7 +457,7 @@ def test_a_failure_while_removing_the_marker_does_not_undo_a_successful_commit(r
     monkeypatch.setenv("MASONS_MARK_SESSION", A)
     assert C.run(["-m", "x", "--repo", str(repo), "--", "f.txt"]) == C.EXIT_OK
     assert "line 3 by A" in git(repo, "show", "HEAD:f.txt").stdout
-    assert "repair" in capsys.readouterr().err
+    assert "repair" in capfd.readouterr().err
 
 
 def test_a_peer_commit_on_top_of_ours_gets_no_advice_to_restore_from_HEAD_1(repo, monkeypatch, capsys):

@@ -24,8 +24,9 @@ there is nothing to install again.
 ### Known limits
 
 - Now documented, and the same in 0.1.1: another session's shell edits can go out with your
-  commit when no session has edit-tool lines in the file; a write no hook sees, made to the
-  same file during your edit-tool call, is credited to you; a commit hook that stages files
+  commit when no other live session has edit-tool lines in the file; a write no hook sees,
+  made to the same file during your edit-tool call, is credited to you unless another session's
+  edit of it was open too; a commit hook that stages files
   can add a peer's lines.
 - A line staged and then removed from the working file can still lend its credit to a peer's
   identical line (see the README).
