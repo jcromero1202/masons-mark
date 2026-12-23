@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -123,8 +124,8 @@ def parse(cmd: str, args: list[str]) -> dict:
             literal = True
         elif cmd == "claim" and arg == "--from" and not literal:
             opts["source"] = rest.pop(0) if rest else ""
-            if len(opts["source"]) < T.MIN_PREFIX:
-                raise Usage(f"--from needs at least {T.MIN_PREFIX} characters of the other session's id")
+            if not opts["source"]:
+                raise Usage(f"--from needs the other session's id, or at least its first {T.MIN_PREFIX} characters")
         elif cmd == "wait" and arg == "--alone" and not literal:
             opts["alone"] = True
         elif cmd == "wait" and arg == "--timeout" and not literal:
@@ -205,6 +206,8 @@ def _agent_hook(payload: dict) -> int:
     # Turns decide first: a refused edit must not be recorded as an open one.
     refusal, _ = _turns_event(payload) if event == "PreToolUse" else ("", "")
     if refusal:
+        with contextlib.suppress(OSError, RuntimeError):
+            T.still_here(payload)
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": event, "permissionDecision": "deny",
             "permissionDecisionReason": refusal}}))
@@ -279,8 +282,12 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         return 0
     if cmd == "status":
         print(L.status(repo, me))
-        if turns := T.status(repo, me):
-            print(turns)
+        try:
+            if turns := T.status(repo, me):
+                print(turns)
+        except Exception as exc:  # noqa: BLE001 - the ledger's own report stands
+            print(f"masons-mark status: turn-taking skipped after internal error "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 0
     if cmd in ("claim", "wait"):
         if not me:

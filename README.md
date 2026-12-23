@@ -70,7 +70,7 @@ They take turns instead: **first come, first served, one file at a time.**
 
 - The first open session to change a file through the shell has it until the change is committed.
   Another session's command, or edit-tool call, that names the file is refused before it runs.
-  Commands that only read the file are never refused, and other files stay free.
+  A command that only reads the file goes ahead, and other files stay free.
 - The refusal says who has the file and what to do: work on something else and run
   `masons-mark wait <file>` in the background, which ends when it is your turn. Or ask that session
   to commit, or to run `masons-mark claim <file>`. After a claim both can change the file with
@@ -78,15 +78,16 @@ They take turns instead: **first come, first served, one file at a time.**
 - Two sessions that use only the edit tool on a file share it, as before. They never wait.
 - A command can hide what it writes (`python3 build.py`). The disk is compared after every command,
   so the change is still found. If only one session's running commands could have made it, that
-  session has the file. If two could have, both are told, and neither can commit the file until
-  one of them has looked at the diff and claimed it.
+  session has the file. If two could have, the one whose command just ended is told at once and the
+  other at its commit. Neither can commit the file until one of them has looked at the diff and claimed it.
 - A commit, through `masons-mark commit` or plain `git commit`, is refused while it holds a file
   that another open session changed, or may have changed, through the shell.
 
 A session is "open" until it ends, its agent's process is gone, or it has made no tool call for
 6 hours. Turns only add refusals, and only when they can name another open session. A file whose
 writer is not known is treated exactly as before. They need the hook settings of this release
-(see [Install](#install)); with the settings of 0.1.x nothing changes. `MASONS_MARK_TURNS=0` turns
+(see [Install](#install)), and start in a working tree with the first session that has them. From then
+on a commit by any session there is checked, also one that still runs with the settings of 0.1.x. `MASONS_MARK_TURNS=0` turns
 them off.
 
 ### Quiet sessions and failures
@@ -266,6 +267,9 @@ where it can.
   a possibility: if your command names a file while another session's command writes the
   same file without naming it, the change is taken for yours. A command left running in the
   background (a server, a watcher) is a known writer only of files its command names.
+- **A file that exists only in the index has no turn.** If a session writes a file through the shell, stages it
+  and then removes or restores the working copy, nothing on disk shows the change any more. Another session's
+  plain `git commit` can take the staged copy along, as in 0.1.2.
 - **Turns can refuse too much.** Changing one line of a file through the shell keeps every other
   session out of the whole file until it is committed or claimed. `git stash`, `git reset --hard` and
   other commands that change the whole tree are refused while another open session has uncommitted

@@ -51,6 +51,8 @@ CALL_MAX_SECS = 24 * 3600       # a call whose end was never seen stops counting
 IDLE_SECS = 300                 # a holder that stopped this long ago will not commit by itself
 WAIT_SECS = 3600
 BIG_FILE = 64 * 1024 * 1024     # above this, size and time stand for the content
+SCAN_BYTES = 256 * 1024 * 1024  # one look reads no more than this; size and time stand for the rest
+TRANSCRIPT_BYTES = 32 * 1024 * 1024   # nor more than this of a transcript; the next look goes on from there
 START_SLACK_SECS = 2.0          # `ps` rounds start times, and two readings can differ by one
 MIN_PREFIX = 6
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "busybox"})
@@ -290,13 +292,18 @@ def _answered(call: State) -> bool:
     try:
         with open(call["log"], "rb") as log:
             log.seek(call["from"])
-            new = log.read()
+            mark, end = call["id"].encode(), call["from"] + TRANSCRIPT_BYTES
+            for line in log:
+                if not line.endswith(b"\n"):
+                    break   # still being written
+                call["from"] += len(line)
+                if mark in line and (b'"tool_result"' in line or b'_output"' in line):
+                    return True
+                if call["from"] >= end:
+                    break
     except OSError:
-        return False
-    whole = new[:new.rfind(b"\n") + 1]
-    call["from"] += len(whole)
-    mark = call["id"].encode()
-    return any(mark in line and (b'"tool_result"' in line or b'_output"' in line) for line in whole.splitlines())
+        pass
+    return False
 
 
 def _writers(state: State, rel: str, opened: set[str]) -> tuple[set[str], bool, bool]:
@@ -316,41 +323,58 @@ def _writers(state: State, rel: str, opened: set[str]) -> tuple[set[str], bool, 
 
 def _scan(repo: Path, state: State, procs: Processes, only: Iterable[str] = ()) -> list[str]:
     """Bring the turns up to date with the disk; return the files that changed since the last look.
-    `only`: the files an edit tool just wrote. Nothing else is looked at then: what else changed
-    belongs to a shell call, and the next look finds it."""
+    `only`: the files an edit tool just wrote. Nothing else is looked at then, and no call is
+    retired: what else changed belongs to a shell call, and the next look finds it."""
     now, turns, calls = time.time(), state["turns"], state["calls"]
     opened = _open(state, procs)
+    present, wanted = set(), set(only)
     for call in calls.values():
-        if not call["returned"] and _answered(call):
+        if not wanted and not call["returned"] and _answered(call):
             call.update(returned=True, left=[])
     # Which leftovers still run is read BEFORE the disk, and they are dropped after it: what one
     # wrote just before it ended is still laid to its call.
     over = [k for k, c in calls.items() if now - c["at"] > CALL_MAX_SECS or c["sid"] not in state["sessions"]
-            or (c["returned"] and not any(procs.alive(p) for p in c["left"]))]
-    dirty = _dirty(repo)
-    present, wanted = set(dirty), set(only)
+            or (c["returned"] and not any(procs.alive(p) for p in c["left"]))] if not wanted else []
+    dirty, files, size = _dirty(repo), 0, 0
+
+    def read(rel: str, sig: list[int]) -> str:
+        """The file's print, or "" when this look has read enough."""
+        nonlocal files, size
+        cost = sig[2] if sig and sig[2] <= BIG_FILE else 0
+        if files >= L.DIRTY_SCAN_CAP or size + cost > SCAN_BYTES:
+            return ""
+        files, size = files + 1, size + cost
+        return _content(repo / rel)
+
+    present.update(dirty)
     for rel in [r for r in turns if r not in present and (not wanted or r in wanted)]:
-        turn = turns.pop(rel)
-        if _content(repo / rel) != turn["print"] and not turn["print"].startswith("stat:"):
+        turn, sig = turns.pop(rel), _stat(repo / rel)
+        if turn["stat"] == sig or turn["print"].startswith("stat:"):
+            continue   # committed as it was
+        if read(rel, sig) != turn["print"]:
             state["aside"][rel] = {**turn, "until": now + ASIDE_SECS}   # reverted or stashed, not committed
     state["aside"] = {r: t for r, t in state["aside"].items() if t["until"] > now}
-    fresh, moved, hashed = state.pop("fresh", False), [], 0
+    fresh, moved = state.pop("fresh", False), []
     for rel in dirty:
         if wanted and rel not in wanted:
             continue
         turn, sig = turns.get(rel), _stat(repo / rel)
         if turn and turn["stat"] == sig:
             continue
-        if (turn["print"].startswith("stat:") if turn else hashed >= L.DIRTY_SCAN_CAP):
-            seen = f"stat:{sig}"   # too many changed files to read them all
-        else:
-            seen, hashed = _content(repo / rel), hashed + 1
+        # A file once known by its size and time only stays so: its content then was never read.
+        seen = "" if turn and turn["print"].startswith("stat:") else read(rel, sig)
+        seen = seen or f"stat:{sig}"
         if turn and turn["print"] == seen:
             turn["stat"] = sig
             continue
         back = state["aside"].get(rel)
         if not turn and back and back["print"] == seen:   # a stash or a revert came back as it was
-            turns[rel] = {k: v for k, v in state["aside"].pop(rel).items() if k != "until"} | {"stat": sig}
+            turn = turns[rel] = {k: v for k, v in state["aside"].pop(rel).items() if k != "until"} | {"stat": sig}
+            able, _, _ = _writers(state, rel, opened)
+            back = {c["sid"] for c in calls.values() if c.get("restores")}   # `git stash pop` is nobody's writing
+            if able - back - {*turn["shell"], *turn["doubt"]}:   # or somebody else wrote the same thing again
+                turn.update(shell={}, doubt=sorted({*turn["shell"], *turn["doubt"], *able}))
+                moved.append(rel)
             continue
         turn = turns.setdefault(rel, {"shell": {}, "doubt": []})
         turn.update(print=seen, stat=sig)
@@ -452,8 +476,8 @@ def _transcript(payload: dict) -> tuple[str, int]:
 
 def _new_call(payload: dict, me: str, level: int, names: Iterable[str], hints: Iterable[str], edit: bool) -> State:
     log, size = _transcript(payload)
-    return {"sid": me, "at": time.time(), "edit": edit, "level": level, "names": sorted(names)[:200],
-            "hints": sorted(hints)[:200], "returned": False, "left": [], "agent": bool(payload.get("agent_id")),
+    return {"sid": me, "at": time.time(), "edit": edit, "level": level, "names": sorted(names),
+            "hints": sorted(hints), "returned": False, "left": [], "agent": bool(payload.get("agent_id")),
             "id": str(payload.get("tool_use_id") or ""), "log": log, "from": size}
 
 
@@ -465,6 +489,15 @@ def _targets(payload: dict, given: dict) -> dict[Path, list[str]]:
         if repo is not None and (rel := shell.relative(raw, cwd, str(repo))):
             found.setdefault(repo, []).append(rel)
     return found
+
+
+def still_here(payload: dict) -> None:
+    """Tell the ledger that this session is alive, as its own hook does for a call that goes ahead."""
+    given = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    cwd = str(payload.get("cwd") or os.getcwd())
+    paths = [os.path.join(cwd, p) for p in L.edited_paths(given)] if payload.get("tool_name") in L.EDIT_TOOLS else []
+    for repo in {L.repo_of(Path(p)) for p in paths or [str(given.get("workdir") or cwd)]} - {None}:
+        L.touch_live(repo, L.current_session(os.environ, str(payload.get("session_id") or "")))
 
 
 def hook(payload: dict, env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -506,7 +539,7 @@ def _shell_event(payload: dict, me: str, event: str, command: str, cwd: str) -> 
         if repo is None or (event != "PreToolUse" and not active(repo)):
             continue
         reach = shell.reach(command, cwd, str(repo))
-        call = _new_call(payload, me, reach.level, reach.names, reach.hints, edit=False)
+        call = {**_new_call(payload, me, reach.level, reach.names, reach.hints, edit=False), "restores": reach.restores}
         key = L._digest(me, call["id"] or command)
         if event == "PreToolUse":
             refusals.append(_before(repo, me, key, call, whole_tree=reach.whole_tree))
@@ -649,19 +682,32 @@ def claim(repo: Path, rel: str, me: str, source: str = "") -> tuple[str, tuple[i
     `source`: the id prefix of a session whose change is taken over on purpose."""
     if is_off() or not active(repo):
         return "", L.claim(repo, rel, me), False
-    procs = Processes()
-    with _locked(repo) as state:
-        _scan(repo, state, procs)
-        turn = state["turns"].get(rel) or {"shell": {}, "doubt": []}
-        others = [s for s in turn["shell"] if s != me and not (source and s.startswith(source))]
-        if now := sorted(set(others) & _open(state, procs)):
-            return (f"{rel} was changed through the shell by {_names(now)}, which is still open. Let it commit, or "
-                    f"agree with it first and then run: masons-mark claim --from {now[0][:8]} {_quoted([rel])}"), (0, 0), False
-        moved = L.claim(repo, rel, me)
-        settled = bool(turn["shell"] or turn["doubt"])
-        turn.update(shell={}, doubt=[])
-        state["reserved"].pop(rel, None)
-    return "", moved, settled
+    moved, tried, settled = None, False, False
+    try:
+        procs = Processes()
+        with _locked(repo) as state:
+            _scan(repo, state, procs)
+            turn = state["turns"].get(rel) or {"shell": {}, "doubt": []}
+            others = [s for s in turn["shell"] if s != me and not _is_named(s, source)]
+            if now := sorted(set(others) & _open(state, procs)):
+                return (f"{rel} was changed through the shell by {_names(now)}, which is still open. Let it commit, or "
+                        f"agree with it first and then run: masons-mark claim --from {now[0][:8]} {_quoted([rel])}"), (0, 0), False
+            tried = True
+            moved = L.claim(repo, rel, me)
+            settled = bool(turn["shell"] or turn["doubt"])
+            turn.update(shell={}, doubt=[])
+            state["reserved"].pop(rel, None)
+            return "", moved, settled
+    except Exception as exc:  # noqa: BLE001 - the ledger's own claim does not depend on turns
+        if tried and moved is None:
+            raise   # the ledger's error, not one of turns
+        print(f"masons-mark claim: turn-taking skipped after internal error {type(exc).__name__}: {exc}", file=sys.stderr)
+    return "", L.claim(repo, rel, me) if moved is None else moved, settled
+
+
+def _is_named(sid: str, source: str) -> bool:
+    """Whether `--from <source>` means this session: its whole id, or enough of its start."""
+    return sid == source or (len(source) >= MIN_PREFIX and sid.startswith(source))
 
 
 def _circle(repo: Path, state: State, me: str, paths: Iterable[str], alone: bool, opened: set[str]) -> list[str]:
@@ -683,16 +729,22 @@ def wait(repo: Path, paths: list[str], me: str, *, alone: bool = False, limit: f
     """Return when it is this session's turn: 0 its turn, 3 it has to act itself, 4 gave up."""
     if is_off() or not active(repo):
         return 0, "Turn-taking is not in use in this working tree; there is nothing to wait for."
-    pid, began, looked = str(os.getpid()), time.time(), None
+    pid, began, looked, end = str(os.getpid()), time.time(), None, time.monotonic() + limit
     try:
         while True:
             if _signs(repo, paths, began + limit) != looked:
-                if (answer := _look(repo, paths, me, alone, limit, pid, began)) is not None:
-                    return answer
-                looked = _signs(repo, paths, began + limit)
+                left = end - time.monotonic()
+                try:
+                    if (answer := _look(repo, paths, me, alone, limit, pid, began, min(LOCK_WAIT_SECS, max(left, step)))) is not None:
+                        return answer
+                    looked = _signs(repo, paths, began + limit)
+                except TimeoutError:   # busy: look again at the next step
+                    if left <= 0:
+                        return 4, (f"The turn record stayed busy, so it is not known whose turn {', '.join(paths)} is. "
+                                   "Wait again.")
             time.sleep(step)
     finally:
-        with contextlib.suppress(Exception), _locked(repo) as state:
+        with contextlib.suppress(Exception), _locked(repo, step) as state:
             state["waits"].pop(pid, None)
 
 
@@ -702,42 +754,39 @@ def _signs(repo: Path, paths: list[str], end: float) -> tuple:
     return (*(_stat(repo / p) for p in paths), _stat(_state_path(repo)), int(now // 15), now > end)
 
 
-def _look(repo: Path, paths: list[str], me: str, alone: bool, limit: float, pid: str, began: float
-          ) -> tuple[int, str] | None:
+def _look(repo: Path, paths: list[str], me: str, alone: bool, limit: float, pid: str, began: float,
+          lock_wait: float) -> tuple[int, str] | None:
     procs = Processes()
-    try:
-        with _locked(repo) as state:
-            if (mine := state["sessions"].get(me)) and time.time() - mine["seen"] > 60:
-                mine["seen"] = time.time()   # a session that waits is not gone
-            _scan(repo, state, procs)
-            opened = _open(state, procs) | {me}
-            if text := _unsettled(state, paths, me):
-                return 3, text
-            if ring := _circle(repo, state, me, paths, alone, opened):
-                return 3, (f"Waiting would never end: {_names(ring)} already waits for a file you hold. Move first: "
-                           "commit what is complete, or run `masons-mark claim <your file>`, then wait again.")
-            state["waits"].setdefault(pid, {"sid": me, "paths": paths, "alone": alone, "at": began,
-                                            "start": procs.start(int(pid)), "told": []})
-            held = {p: who for p in paths if (who := _blockers(repo, state, p, me, alone, opened))}
-            ahead = [w for p, w in state["waits"].items() if p != pid and w["sid"] != me and w["at"] < began
-                     and set(w["paths"]) & set(paths)]
-            if not held and not ahead:
-                if shared := [p for p in paths if _blockers(repo, state, p, me, True, opened)]:
-                    return 0, (f"You can change {', '.join(shared)} now, with the edit tool only: another session has "
-                               "lines in it. Read it again first. For the shell, wait again with --alone.")
-                for rel in paths:
-                    state["reserved"][rel] = {"sid": me, "until": time.time() + RESERVE_SECS}
-                return 0, (f"Your turn: {', '.join(paths)}. Read it again first, it may have changed. "
-                           f"Kept for you for {RESERVE_SECS // 60} minutes.")
-            holders = sorted({s for who in held.values() for s in who})
-            stopped = [s for s in holders if (idle := state["sessions"][s].get("idle"))
-                       and time.time() - max(idle, began) > IDLE_SECS]
-            if stopped or time.time() - began > limit:
-                who = _names(stopped or holders or sorted({w["sid"] for w in ahead}))
-                return 4, (f"{who} {'has stopped working without committing' if stopped else 'still has'} "
-                           f"{', '.join(held or paths)}. Ask it to commit, or to run `masons-mark claim`, then wait again.")
-    except TimeoutError:
-        pass   # busy: look again at the next step
+    with _locked(repo, lock_wait) as state:
+        if (mine := state["sessions"].get(me)) and time.time() - mine["seen"] > 60:
+            mine["seen"] = time.time()   # a session that waits is not gone
+        _scan(repo, state, procs)
+        opened = _open(state, procs) | {me}
+        if text := _unsettled(state, paths, me):
+            return 3, text
+        if ring := _circle(repo, state, me, paths, alone, opened):
+            return 3, (f"Waiting would never end: {_names(ring)} already waits for a file you hold. Move first: "
+                       "commit what is complete, or run `masons-mark claim <your file>`, then wait again.")
+        state["waits"].setdefault(pid, {"sid": me, "paths": paths, "alone": alone, "at": began,
+                                        "start": procs.start(int(pid)), "told": []})
+        held = {p: who for p in paths if (who := _blockers(repo, state, p, me, alone, opened))}
+        ahead = [w for p, w in state["waits"].items() if p != pid and w["sid"] != me and w["at"] < began
+                 and set(w["paths"]) & set(paths)]
+        if not held and not ahead:
+            if shared := [p for p in paths if _blockers(repo, state, p, me, True, opened)]:
+                return 0, (f"You can change {', '.join(shared)} now, with the edit tool only: another session has "
+                           "lines in it. Read it again first. For the shell, wait again with --alone.")
+            for rel in paths:
+                state["reserved"][rel] = {"sid": me, "until": time.time() + RESERVE_SECS}
+            return 0, (f"Your turn: {', '.join(paths)}. Read it again first, it may have changed. "
+                       f"Kept for you for {RESERVE_SECS // 60} minutes.")
+        holders = sorted({s for who in held.values() for s in who})
+        stopped = [s for s in holders if (idle := state["sessions"][s].get("idle"))
+                   and time.time() - max(idle, began) > IDLE_SECS]
+        if stopped or time.time() - began > limit:
+            who = _names(stopped or holders or sorted({w["sid"] for w in ahead}))
+            return 4, (f"{who} {'has stopped working without committing' if stopped else 'still has'} "
+                       f"{', '.join(held or paths)}. Ask it to commit, or to run `masons-mark claim`, then wait again.")
     return None
 
 

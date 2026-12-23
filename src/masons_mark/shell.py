@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -31,10 +32,9 @@ READERS = frozenset("""
 """.split())
 #: How some of them do write files after all.
 READER_WRITES = {
-    "awk": r"\s-i\s*inplace", "gawk": r"\s-i\s*inplace", "yq": r"\s(?:-\w*i|--inplace)", "tsc": r"^(?!.*--noEmit)",
+    "awk": r"\s-i\s*inplace|print[^;}]*>", "gawk": r"\s-i\s*inplace|print[^;}]*>", "yq": r"\s(?:-\w*i|--inplace)", "tsc": r"^(?!.*--noEmit)",
     "curl": r"\s(?:-\w*O|--remote-name)", "gzip": r"^(?!.*\s-\w*[clt])", "gh": r"\s(?:checkout|clone|download|sync)\b",
     "docker": r"\s(?:run|exec|compose|cp|build|start)\b", "podman": r"\s(?:run|exec|compose|cp|build|start)\b"}
-_OUTPUT = re.compile(r"\s(?:-\w*o|--output)(?:[ =]\s*|(?=\S))['\"]?([^\s'\"]+)")
 #: Python modules run with `python -m` that leave repository files alone.
 READER_MODULES = frozenset({"pytest", "unittest", "json.tool", "py_compile", "pyflakes", "mypy", "site",
                             "timeit", "masons_mark", "compileall"})
@@ -59,11 +59,20 @@ _WRITTEN = re.compile(r"(?:cat|tee)\s*(>{0,2})\s*['\"]?([^\s'\"<>|;&]+)['\"]?\s*
                       r"(.*?)\n[ \t]*\4[ \t]*(?=\n|$)", re.DOTALL)
 _SINGLE_QUOTED = re.compile(r"""(?P<keep>"(?:\\.|[^"\\])*"|\\.)|'[^']*'""", re.DOTALL)
 _PATH_IN_CODE = re.compile(r"(?<=['\"])[\w.@+/-]{3,300}(?=['\"])")
-_REDIRECT = re.compile(r"(?<![<>=\-])>{1,2}\|?\s*(?!&)['\"]?([^\s'\"|;&<>()]+)")
+_QUOTED = r"""\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+_NAME = rf"(?:{_QUOTED}|[^\s'\"\\|;&<>()])+"   # one word that may be a file name, quotes and all
+#: `keep` is quoted text, where neither a `#` nor a `>` means anything to the shell.
+_COMMENT = re.compile(rf"(?P<keep>{_QUOTED})|(?<![^\s;|&()])#[^\n]*", re.DOTALL)
+_REDIRECT = re.compile(rf"(?P<keep>{_QUOTED})|(?:(?<!\S)\d+)?(?<!>)>(?:>|\||&(?!\s*[\d-]))?[ \t]*(?P<to>{_NAME})", re.DOTALL)
+_INPUT = re.compile(rf"(?P<keep>{_QUOTED})|(?:(?<!\S)\d+)?<{{1,3}}[ \t]*{_NAME}", re.DOTALL)
+_OUTPUT = re.compile(rf"\s(?:-\w*o|--output)(?:[ =]\s*|(?=\S))({_NAME})", re.DOTALL)
+_UNREADABLE = re.compile(r"[$*?`\[{]")   # the shell turns these into something else
 _PIECE = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^;|&\n'"\\])+""", re.DOTALL)
 _WORD = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+""", re.DOTALL)
 _ASSIGN = re.compile(r"(?:^|[;&\n(])\s*(?:export\s+)?(\w+)=(?:([^\s'\"$`;&|()\\]+)|(['\"])([^'\"$`\\\n]+)\3)(?=[\s;&)]|$)")
-_CD = re.compile(r"^\s*cd\s+['\"]?([^\s'\";&]+)['\"]?\s*(?:&&|;|\n)")
+_CD = re.compile(rf"^\s*cd\s+({_NAME})\s*(?:&&|;|\n)", re.DOTALL)
+#: A quoted name with a suffix that `_PATH_IN_CODE` does not take: one with a space, or put together.
+_ODD_PATH = re.compile(r"""(['"])(?=[^'"\n]*[^'"\n\w.@+/-])[^'"\n]*\.\w{1,8}\1""")
 _SKIP_WORD = re.compile(r"\w+=.*|-?\d+[smh]?|--?\w[\w-]*(?:=\S*)?|[)}]+", re.DOTALL)
 _CODE_READ_OPEN = re.compile(r"open\([^)\n]*,\s*(?:mode=)?['\"]rb?t?['\"]")
 _CODE_WRITES = re.compile(r"write_text|write_bytes|\.write\(|\.writelines\(|\.touch\(|\.unlink\(|\.rename\(|\.rmdir\("
@@ -75,6 +84,8 @@ _CODE_IMPORT = re.compile(r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import|import[ 
 _WHOLE_TREE = re.compile(
     r"\bgit\s+(?:-\S+\s+)*(?:stash(?!\s+(?:list|show|drop|pop|apply|branch)\b)|reset\s+--(?:hard|merge|keep)"
     r"|clean\s+-\w*f|checkout\s+(?:-f\s+)?(?:--\s+)?\.(?:\s|$)|restore\s+(?:-\S+\s+)*\.(?:\s|$))")
+#: A command that does nothing but bring stashed changes back.
+_UNSTASH = re.compile(r"\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?git\s+stash\s+(?:pop|apply)(?:\s+(?:-q|--quiet|--index|[\w@{}.]+))*\s*")
 _ROOT = "@checkout@"   # stands for the repository's absolute path, whose own characters must not be read
 
 
@@ -84,6 +95,7 @@ class Reach:
     names: set[str] = field(default_factory=set)   # repository-relative files or folders it writes
     hints: set[str] = field(default_factory=set)   # folders a script mentions: a possible writer, never a reason to refuse
     whole_tree: bool = False                       # `git stash`, `git reset --hard` and the like
+    restores: bool = False                         # only `git stash pop`: it writes what somebody wrote before
 
 
 def relative(path: str, cwd: str, root: str) -> str | None:
@@ -98,10 +110,24 @@ def relative(path: str, cwd: str, root: str) -> str | None:
     return None if rel == ".git" or rel.startswith(".git" + os.sep) else rel
 
 
+def _plain(word: str) -> str:
+    """A word as the program gets it, without the quotes and backslashes the shell removes."""
+    try:
+        return " ".join(shlex.split(word))
+    except ValueError:
+        return word.strip("'\"")
+
+
+def _first_cd(command: str) -> str:
+    start = _CD.match(command)
+    folder = _plain(start[1]) if start else ""
+    return "" if _UNREADABLE.search(folder) else folder
+
+
 def start_dir(command: str, cwd: str) -> str:
     """Where a command that opens with `cd <folder> &&` does its work."""
-    start = _CD.match(command)
-    return os.path.join(cwd, os.path.expanduser(start.group(1))) if start else cwd
+    folder = _first_cd(command)
+    return os.path.join(cwd, os.path.expanduser(folder)) if folder else cwd
 
 
 def covers(name: str, rel: str) -> bool:
@@ -116,7 +142,7 @@ class _Reader:
 
     def outside(self, name: str) -> bool:
         """An absolute path that is certainly not in the repository, variables and all."""
-        fixed = re.split(r"[$*?`]", name, maxsplit=1)[0]
+        fixed = _UNREADABLE.split(name, maxsplit=1)[0]
         return (fixed.startswith("/") and ".." not in name and not self.root.startswith(fixed)
                 and relative(fixed.rstrip("/") + "/x", self.cwd, self.root) is None)
 
@@ -126,7 +152,7 @@ class _Reader:
             return ANYTHING
         if not _CODE_WRITES.search(_CODE_READ_OPEN.sub("", text)):
             return READS
-        return ANYTHING if _CODE_FINDS.search(text) else NAMED
+        return ANYTHING if _CODE_FINDS.search(text) or _ODD_PATH.search(text) else NAMED
 
     def _imports_local(self, text: str) -> bool:
         """Whether the code imports a module of this repository, which may do the writing."""
@@ -161,7 +187,7 @@ class _Reader:
             return READS, set()
         program = words[0].strip("'\"").rsplit("/", 1)[-1]
         rest = [w for w in words[1:] if not re.match(r"\d*[<>]", w)]
-        plain = [w.strip("'\"") for w in rest if not w.startswith("-")]
+        plain = [_plain(w) for w in rest if not w.startswith("-")]
         if program == "xargs":
             level, _ = self.piece(" ".join(rest), bodies)
             return (ANYTHING if level else READS), set()   # which files, only its input knows
@@ -178,7 +204,8 @@ class _Reader:
         if program == "find":
             return (ANYTHING if re.search(r"-delete|-exec|-ok|-fprint|-fls", piece) else READS), set()
         if program in ("curl", "sort") and (to := _OUTPUT.search(piece)):
-            return (READS, set()) if self.outside(to[1]) else (ANYTHING if "$" in to[1] else NAMED, {to[1]})
+            name = _plain(to[1])
+            return (READS, set()) if self.outside(name) else (ANYTHING if _UNREADABLE.search(name) else NAMED, {name})
         if program in READERS:
             return (ANYTHING if re.search(READER_WRITES.get(program, r"(?!)"), piece) else READS), set()
         if program == "git":
@@ -198,7 +225,11 @@ class _Reader:
             if program in ("sed", "gsed", "perl"):
                 if not (plain := self._edited(rest)):
                     return ANYTHING, set()
-            if any(re.search(r"[$*?`]", w) and not self.outside(w)
+                if any(re.match(r"-\w*?i.|--in-place=", w) and not re.fullmatch(r"-\w*i", w) for w in rest):
+                    return ANYTHING, set(plain)   # and a backup beside each of them
+            if program in ("cp", "mv", "ln", "install") and any(re.match(r"-\w*t|--target-dir", w) for w in rest):
+                return ANYTHING, set()
+            if any(_UNREADABLE.search(w) and not self.outside(w)
                    for w in (plain[-1:] if program in LAST_ARGUMENT else plain)):
                 return ANYTHING, set()
             return NAMED, self._written(program, plain)
@@ -216,13 +247,15 @@ class _Reader:
                 given = skip = True
             elif word.startswith("-"):
                 given = given or bool(re.match(r"-e.|--(?:expression|file)=", word))
-            elif name := word.strip("'\""):
+            elif name := _plain(word):
                 files.append(name)
         return files if given else files[1:]
 
     def _written(self, program: str, plain: list[str]) -> set[str]:
         """The files a writer's arguments name. Copying or moving into a folder writes that one
         file in it, not everything the folder holds."""
+        if program == "ln" and len(plain) == 1:
+            return {os.path.basename(plain[0].rstrip("/"))}
         if program not in ("cp", "ln", "install", "mv") or len(plain) < 2:
             return set(plain[-1:] if program in LAST_ARGUMENT else plain)
         *sources, target = plain
@@ -233,16 +266,17 @@ class _Reader:
         return into | (set(sources) if program == "mv" else set())
 
     def _git(self, plain: list[str], piece: str) -> tuple[int, set[str]]:
-        if there := re.search(r"\sgit\s+-C\s+['\"]?([^\s'\"]+)", " " + piece):
-            folder = os.path.join(self.cwd, os.path.expanduser(there[1]))
+        if there := re.search(rf"\sgit\s+-C\s+({_NAME})", " " + piece):
+            inner = _plain(there[1])
+            folder = os.path.join(self.cwd, os.path.expanduser(inner))
             if "$" not in folder and relative(folder + "/x", self.cwd, self.root) is None:
                 return READS, set()   # another repository
-            plain = [*plain[1:2], *(os.path.join(there[1], n) for n in plain[2:])]
+            plain = [*plain[1:2], *(os.path.join(inner, n) for n in plain[2:])]
         verb, names = (plain[0], plain[1:]) if plain else ("", [])
         if verb in GIT_READERS or not verb or (verb == "stash" and names[:1] in (["list"], ["show"], ["drop"])):
             return READS, set()
         if verb in ("mv", "rm") or (verb in ("restore", "checkout") and " -- " in piece):
-            return (ANYTHING if any(re.search(r"[$*?`]", n) for n in names) else NAMED), set(names)
+            return (ANYTHING if any(_UNREADABLE.search(n) for n in names) else NAMED), set(names)
         return ANYTHING, set()
 
     def _python(self, piece: str, rest: list[str], bodies: list[str]) -> tuple[int, set[str]]:
@@ -257,7 +291,7 @@ class _Reader:
         if "-m" in kept:
             module = (kept[kept.index("-m") + 1:] or [""])[0]
             return (READS if module in READER_MODULES else ANYTHING), set()
-        plain = [w.strip("'\"") for w in kept if not w.startswith("-")]
+        plain = [_plain(w) for w in kept if not w.startswith("-")]
         if plain and plain[0] in self.scripts:   # what is on disk now is not what will run
             return self.code(self.scripts[plain[0]]), set()
         if plain:
@@ -312,23 +346,26 @@ def reach(command: str, cwd: str, root: str) -> Reach:
     text = _WRITTEN.sub(set_aside, text)
     documents = list(_HEREDOC.finditer(text))
     bodies = [m[4] for m in documents]
-    shell = _HEREDOC.sub(lambda m: m[3] + "\n", text)
+    shell = _COMMENT.sub(lambda m: m["keep"] or "", _HEREDOC.sub(lambda m: m[3] + "\n", text))
     unquoted = [m[4].replace("'", "") for m in documents if not m[1]]   # these run what they substitute
-    redirects = _REDIRECT.findall(re.sub(r"'[^']*'", "''", shell))
+    inside = list(_substitutions("\n".join([shell, *unquoted])))
+    redirects = [_plain(m["to"]) for part in (shell, *inside) for m in _REDIRECT.finditer(part) if m["to"]]
     for target in redirects:
         reader.scripts.setdefault(target, "exec()")   # rewritten in a way this cannot read, before it may run
     found.update(redirects)
-    pieces = [*_PIECE.findall(shell),
-              *(p for sub in _substitutions("\n".join([shell, *unquoted])) for p in _PIECE.findall(sub))]
-    # Where a redirect goes cannot be read when it hangs on a variable set elsewhere.
-    level = ANYTHING if any("$" in t and not reader.outside(t.replace(_ROOT, root)) for t in redirects) else READS
+    pieces = [p for part in (shell, *inside) for p in _PIECE.findall(
+        _INPUT.sub(lambda m: m["keep"] or " ", _REDIRECT.sub(lambda m: m["keep"] or " ", part)))]
+    # Where a redirect goes cannot be read when it hangs on a variable set elsewhere, and nothing
+    # can be read for certain when a quote has no partner.
+    level = ANYTHING if any(_UNREADABLE.search(t) and not reader.outside(t.replace(_ROOT, root)) for t in redirects) \
+        or re.search(r"['\"]", re.sub(_QUOTED, "", shell, flags=re.DOTALL)) else READS
     for piece in pieces:
         kind, names = reader.piece(piece.replace(_ROOT, root), bodies)
         found |= {n.replace(root + "/", _ROOT + "/") for n in names}
         level = max(level, kind)
 
     def resolve(name: str) -> str | None:
-        if not name or "$" in name:
+        if not name or _UNREADABLE.search(name):
             return None
         return relative(name.replace(_ROOT, root), root if name.startswith(_ROOT) else cwd, root)
 
@@ -348,5 +385,10 @@ def reach(command: str, cwd: str, root: str) -> Reach:
         found |= files
         hints = {named[q] for q in folders}
     names = {rel for n in found if (rel := resolve(n))}
+    # After a second change of folder, a relative name is not where it seems to be.
+    moves = sum(_words(p)[:1] in (["cd"], ["pushd"], ["popd"]) for p in pieces)
+    if moves > bool(_first_cd(command)) and any(not n.startswith((_ROOT, "/", "~")) for n in found):
+        level = ANYTHING
     here = relative(os.path.join(cwd or root, "x"), root, root) is not None
-    return Reach(level, names, hints, whole_tree=here and bool(_WHOLE_TREE.search(shell)))
+    return Reach(level, names, hints, whole_tree=here and bool(_WHOLE_TREE.search(shell)),
+                 restores=bool(_UNSTASH.fullmatch(command)))

@@ -8,8 +8,8 @@ All notable changes to this project are recorded here. The format follows
 
 Two sessions no longer change one file through the shell at the same time. The git hooks and the
 ownership records are unchanged. **The agent settings changed:** merge
-`examples/claude-code-settings.json` or `examples/codex-hooks.json` again. Until you do,
-this release behaves as 0.1.2.
+`examples/claude-code-settings.json` or `examples/codex-hooks.json` again. Until a session with the
+new settings works in a tree, this release behaves there as 0.1.2.
 
 ### Added
 

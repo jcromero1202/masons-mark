@@ -501,7 +501,7 @@ def test_a_claim_cannot_take_an_open_sessions_file_unless_it_is_named(tree):
     assert done.returncode == 5 and "session aaaaaaaa" in done.stderr
     done = tree.mm(B, "claim", "f.txt")
     assert done.returncode == 1 and "claim --from aaaaaaaa f.txt" in done.stderr
-    assert tree.mm(B, "claim", "--from", "aaa", "f.txt").returncode == 2
+    assert tree.mm(B, "claim", "--from", "aaa", "f.txt").returncode == 1
     assert tree.mm(B, "claim", "--from", "aaaaaaaa", "f.txt").returncode == 0
     assert tree.commit(B, "f.txt").returncode == 0
     assert "by A" in tree.committed()
@@ -775,7 +775,7 @@ LEVELS = {"reads": shell.READS, "named": shell.NAMED, "anything": shell.ANYTHING
     ("bash -c 'echo x > f.txt; cat g.txt'", "named", {"f.txt"}), ('bash -lc "cd docs && rm a.md"', "named", {"docs/a.md"}),
     ("sh -c './tool'", "anything", set()), ("echo x > $NOWHERE", "anything", set()), ("echo x > /elsewhere/$NAME", "reads", set()),
     ("sed -i -e s/a/b/ -e 's|c*|d|' f.txt g.txt", "named", {"f.txt", "g.txt"}), ("perl -0pi -e 's/a/b/' f.txt", "named", {"f.txt"}),
-    ("sed -i s/a/b/ $F g.txt", "anything", set()), ("sed -ie s/a/b/ f.txt", "named", {"f.txt"}),
+    ("sed -i s/a/b/ $F g.txt", "anything", set()), ("sed -ie s/a/b/ f.txt", "anything", {"f.txt"}),
     ("sed -i s/a/b/ not-there.txt", "named", {"not-there.txt"}), ("perl -pi -e s/a/b/ not-there.txt", "named", {"not-there.txt"}),
     ("sed -i s/a/b/", "anything", set()),
     ("curl -so f.txt x", "named", {"f.txt"}), ("curl -s x -o {out}/x | sort -o{out}/y", "reads", set()), ("curl -sO x", "anything", set()),
