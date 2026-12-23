@@ -133,11 +133,12 @@ def hook_lines(name: str) -> str:
 
 def claude_settings(cmd: list[str] | None = None) -> dict:
     hook_cmd = "masons-mark hook" if cmd is None else shlex.join([*cmd, "hook"])
-    entry = {"type": "command", "command": hook_cmd, "timeout": 10}
+    entry = {"type": "command", "command": hook_cmd, "timeout": 20}
     return {
         "hooks": {
-            "PreToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [entry]}],
-            "PostToolUse": [{"matcher": "Edit|Write|MultiEdit|Bash", "hooks": [entry]}],
+            **{event: [{"matcher": "Edit|Write|MultiEdit|Bash", "hooks": [entry]}]
+               for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure")},
+            **{event: [{"hooks": [entry]}] for event in ("Stop", "SessionEnd")},
         }
     }
 

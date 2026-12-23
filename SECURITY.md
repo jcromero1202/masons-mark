@@ -13,6 +13,9 @@ work by accident.
   plain `git add` + `git commit`.
 - Another session's staged files riding along in a commit (the commit command builds
   each commit in a private index).
+- Two open sessions changing one file through the shell at the same time, when the agent sends its
+  shell calls to the hook and the command shows which file it writes (see "Taking turns in the
+  shell" in the README).
 - `git commit --amend` rewriting a commit that another session made, or a commit that
   is already on a remote-tracking branch (a push by URL that updates no local
   `origin/...` ref is not seen).
@@ -26,7 +29,7 @@ work by accident.
 ## What it does NOT protect against
 
 - **Anyone who wants to get around it.** `git commit --no-verify` skips both guards.
-  `MASONS_MARK_OFF=1`, `MASONS_MARK_ADOPT=any` and `MASONS_MARK_ALLOW_AMEND=1` are
+  `MASONS_MARK_OFF=1`, `MASONS_MARK_TURNS=0`, `MASONS_MARK_ADOPT=any`, `masons-mark claim --from` and `MASONS_MARK_ALLOW_AMEND=1` are
   deliberate overrides. Deleting the hook files or the state directory removes it.
 - **Forged identity.** A session's identity is an environment variable. Any process can
   set any value.
@@ -54,7 +57,17 @@ file inside the repository is recorded against that file, because that is the fi
 edit changed. File content is never stored. Paths are stored as hashes, with one
 exception: while `masons-mark commit` is finishing a commit, `inflight.json` lists the
 committed paths in clear text, and it stays until the commit's index update is
-complete (`masons-mark repair` completes an interrupted one). The default state
+complete (`masons-mark repair` completes an interrupted one).
+
+Turns keep one more file per working tree, in `turns/`. It holds, in clear text, the names of the
+files with uncommitted changes, a SHA-1 of each such file's content, session ids, process
+numbers with their start times, the machine's name, and the path of the agent's transcript. While a
+command runs it also holds the words of that command that look like file names. It never
+holds the rest of the command or a file's content. To find out whether a call that sent no closing event is
+over, the hook looks in that session's own transcript for the call's id; to see what a command left
+running, it reads the process list with `ps`. Neither is stored.
+
+The default state
 directory is inside `.git`, so it is never committed.
 
 ## Reporting a problem

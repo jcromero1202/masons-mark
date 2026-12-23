@@ -6,8 +6,9 @@ Mason's Mark has two halves, and they reach agents differently.
   the repository, whoever makes it: Claude Code, Codex, any other agent, a script, or
   you at a terminal. They need only to know who is committing (see
   [Session identity](#session-identity)).
-- **The edit hook** (`masons-mark hook`) is what attributes lines as they are written.
-  It needs an agent that can run a command before and after each file edit.
+- **The agent hook** (`masons-mark hook`) is what attributes lines as they are written, and what
+  makes sessions take turns in the shell. It needs an agent that can run a command before and
+  after each file edit and each shell command.
 
 An agent with no edit hook still works. Its edits are recorded as unknown, which is
 harmless in a file no other live session is editing. In a shared file the commit stops
@@ -60,12 +61,24 @@ installed, which is the safer choice when the agent's `PATH` may differ from you
 - `PostToolUse` on `Bash` scans the dirty files and records any shell change as unknown.
   It never credits a shell change to the session that ran the command, because two
   sessions' shell commands overlap in time and the change may belong to the other one.
+- `PreToolUse` on `Bash` starts [turns](../README.md#taking-turns-in-the-shell). A command, or an
+  edit, that names a file another open session has is refused. Without this event turns stay off.
+- `PostToolUseFailure`, `Stop` and `SessionEnd` tell turns that a call, a reply or a session is
+  over. Without them a failed command counts as running until the session's transcript shows its
+  result, and a closed session keeps its files until its process is gone.
 
-The hook always exits 0 and prints nothing unless it has a note for the agent.
+The hook always exits 0. It prints nothing unless it has a note for the agent or refuses a call. A refusal is
+this JSON on stdout, which Claude Code and Codex both read:
+
+```json
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                        "permissionDecisionReason": "masons-mark: nothing was run, ..."}}
+```
 
 It helps to tell the agent, in `CLAUDE.md` or similar, to commit with
 `masons-mark commit -m "<message>" -- <paths>` and to prefer its edit tools over `sed`
-in files another session is working on.
+in files another session is working on. Tell it also to run `masons-mark wait` in the background
+when a file is taken, and never to write the file another way.
 
 ### Headless runs (`claude -p`)
 
@@ -106,7 +119,8 @@ project, or `~/.codex/hooks.json`) and ask you to trust a new hook before it run
 into that file. Codex edits files with its `apply_patch` tool and sends the patch text,
 not a file path; `masons-mark hook` reads the file names from the patch headers. Check
 your version's documentation if the hook does not fire; older versions sent hook events
-for shell commands only.
+for shell commands only. A version that does not know `permissionDecision` runs the command anyway;
+the change is then found afterwards.
 
 For the commit side, Codex's commands need the same identity as its hook payload. If
 your Codex version does not export one to the commands it runs, start Codex with
@@ -131,7 +145,11 @@ file edit:
 ```
 
 Then the same payload with `"hook_event_name": "PostToolUse"`. After a shell command,
-send `"tool_name": "Bash"` with `"hook_event_name": "PostToolUse"`. `file_path` may be
+send `"tool_name": "Bash"` with `"hook_event_name": "PostToolUse"`. For
+[turns](../README.md#taking-turns-in-the-shell), send the shell command before it runs as well, with
+`"hook_event_name": "PreToolUse"`, its text in `tool_input.command` and the same `tool_use_id` before and
+after, and do not run a call the hook answers with `"permissionDecision": "deny"`. Send `Stop`
+when the agent finishes a reply and `SessionEnd` when it closes. `file_path` may be
 relative to `cwd`. Instead of `file_path`, `tool_input.command` may hold an
 `apply_patch`-style patch (`*** Begin Patch` ... `*** Update File: <path>`). Tool names
 other than `Edit`, `Write`, `MultiEdit`, `apply_patch` and `Bash` only mark the session
@@ -149,8 +167,9 @@ masons-mark commit -m "<message>" -- <paths>  # never git add -A, never --amend
 git push                                      # a separate step
 ```
 
-If the commit stops with exit 5, read the message. Most often another session changed
-lines right next to yours. Its commit stops for the same reason, so waiting does not
+If the commit stops with exit 5, read the message. It may name a session that changed the file
+through the shell: leave the file out, or wait for that session with `masons-mark wait <path>`.
+Otherwise another session most often changed lines right next to yours. Its commit stops for the same reason, so waiting does not
 help: agree which of you commits both changes, and that session runs the commit with
 `MASONS_MARK_ADOPT=<the other's id prefix>`. If the message says lines are uncertain
 and you know they are yours, re-run with `--claim <path>`.

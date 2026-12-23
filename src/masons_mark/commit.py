@@ -24,7 +24,8 @@ Exit codes, distinct so a caller can tell why:
     2  usage error, or a merge/rebase/cherry-pick is in progress (nothing committed)
     3  nothing could be staged from the given paths, or a git step failed
     4  `git commit` failed or a hook blocked it, or the lock was held too long
-    5  a named file holds another live session's lines and cannot be split safely
+    5  a named file holds another live session's lines and cannot be split safely, or
+       another open session changed it through the shell
     6  ownership could not be established (internal error); nothing committed
     7  `git commit` ended abnormally or failed after HEAD moved, or an error came after
        HEAD moved: do not retry blindly (`masons-mark repair` finishes or explains)
@@ -44,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import ledger as L
+from . import turns as T
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -422,6 +424,16 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
         _say("nothing staged from the given paths; no commit made.")
         print(f"  Paths were: {' '.join(paths)}", file=sys.stderr)
         return EXIT_STAGE_FAILED, False
+    try:
+        refused, notes = T.commit_check(repo, staged, me, claims, env)
+    except Exception as exc:  # noqa: BLE001 - turns only add refusals; the ledger's split stands
+        refused, notes = [], [f"turn-taking skipped after internal error {type(exc).__name__}: {exc}"]
+    if refused:
+        _say("REFUSED: " + T.explain_commit(refused) + ("" if me else "\n  This command has no session "
+             "identity: set MASONS_MARK_SESSION if the change is yours.") + "\n  Nothing was committed.")
+        return EXIT_UNSPLITTABLE, False
+    for note in notes:
+        _say(f"NOTE {note}")
     _say(f"staged {len(staged)} file(s):")
     for s in staged:
         print(f"  {s}", file=sys.stderr)

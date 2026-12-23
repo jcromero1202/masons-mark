@@ -54,7 +54,8 @@ CONTESTED = "!"   # prefix: "!a,b" = written while sessions a and b had edits op
 DEFAULT_LIVE_TTL_SECS = 6 * 3600
 PENDING_TTL_SECS = 120          # an edit hook pair (before/after) is open at most this long
 STATE_TAG = ".masons-mark-state"
-STATE_ENTRIES = {STATE_TAG, "files", "live", "commits", "warned", "inflight.json", "inflight"}
+STATE_ENTRIES = {STATE_TAG, "files", "live", "commits", "warned", "inflight.json", "inflight",
+                 "turns"}
 EXIT_REFUSED = 1  # the ONLY code a caller treats as a block; anything else is fail-open
 DIRTY_SCAN_CAP = 300
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

@@ -18,7 +18,7 @@ refused.
 It is a small Python tool (standard library only, Python 3.10 or newer) plus three git
 hook shims.
 
-> Status: 0.1.2, a small fix release. The design has run
+> Status: 0.2.0 adds [turns for shell edits](#taking-turns-in-the-shell). The design has run
 > daily on a busy shared repository, but this standalone package is new. Read [Known limits](#known-limits) before you rely on it.
 
 ## The problem
@@ -62,12 +62,41 @@ duplicate, or you simply want to watch one tree. Mason's Mark is for that case.
    belong to another live session, and refuses `--amend` when HEAD is not your own
    unpushed commit.
 
+### Taking turns in the shell
+
+A hook can see which lines an edit tool wrote. It cannot see that for `sed`, a formatter or a
+script, so two sessions that change one file through the shell cannot be told apart afterwards.
+They take turns instead: **first come, first served, one file at a time.**
+
+- The first open session to change a file through the shell has it until the change is committed.
+  Another session's command, or edit-tool call, that names the file is refused before it runs.
+  Commands that only read the file are never refused, and other files stay free.
+- The refusal says who has the file and what to do: work on something else and run
+  `masons-mark wait <file>` in the background, which ends when it is your turn. Or ask that session
+  to commit, or to run `masons-mark claim <file>`. After a claim both can change the file with
+  the edit tool, and their lines are kept apart as usual.
+- Two sessions that use only the edit tool on a file share it, as before. They never wait.
+- A command can hide what it writes (`python3 build.py`). The disk is compared after every command,
+  so the change is still found. If only one session's running commands could have made it, that
+  session has the file. If two could have, both are told, and neither can commit the file until
+  one of them has looked at the diff and claimed it.
+- A commit, through `masons-mark commit` or plain `git commit`, is refused while it holds a file
+  that another open session changed, or may have changed, through the shell.
+
+A session is "open" until it ends, its agent's process is gone, or it has made no tool call for
+6 hours. Turns only add refusals, and only when they can name another open session. A file whose
+writer is not known is treated exactly as before. They need the hook settings of this release
+(see [Install](#install)); with the settings of 0.1.x nothing changes. `MASONS_MARK_TURNS=0` turns
+them off.
+
+### Quiet sessions and failures
+
 A session is "live" for 6 hours after its last tool call. Lines of a session that has
 gone quiet are adopted by whoever commits them, with a printed note.
 
 The hooks fail open. If Mason's Mark crashes or is missing, a plain `git commit` goes
 through as if it were not installed; only a positive finding of another live session's
-lines blocks it. The `masons-mark commit` command is the opposite: when it cannot
+lines, or of its turn, blocks it. The `masons-mark commit` command is the opposite: when it cannot
 establish whose lines are whose, it commits nothing and tells you why.
 
 ## 60-second demo
@@ -95,14 +124,14 @@ still uncommitted in the working tree:
   -    return "bye"
   +    return "goodbye for now"
 
-PASS: two sessions, one file, two clean commits.
+PASS: two sessions, one file, two clean commits, and turns in the shell.
 ```
 
 ## Install
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.1.2
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.1.2
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.2.0
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.2.0
 cd your-repo
 masons-mark install
 ```
@@ -125,7 +154,8 @@ Then wire up your agent. For Claude Code, merge
 [`examples/claude-code-settings.json`](examples/claude-code-settings.json) into
 `.claude/settings.json`. For Codex, merge
 [`examples/codex-hooks.json`](examples/codex-hooks.json) into `.codex/hooks.json`. For
-other agents, see [docs/agents.md](docs/agents.md). A headless run (`claude -p`) needs its
+other agents, see [docs/agents.md](docs/agents.md). **Upgrading from 0.1.x:** the git hooks stay as they are,
+but the agent settings changed. Merge the example again, or shell edits get no turns. A headless run (`claude -p`) needs its
 identity set before it starts, because an allow rule does not match a command that begins
 with a variable assignment:
 
@@ -151,6 +181,7 @@ masons-mark status                          # who else is working here, and in w
 masons-mark commit -m "Fix the parser" -- src/parser.py tests/test_parser.py
 masons-mark commit -F msg.txt -- src/       # a directory covers the files under it
 masons-mark claim src/parser.py             # "the unattributed lines here are mine"
+masons-mark wait src/parser.py              # returns when it is your turn (run it in the background)
 masons-mark repair                          # finish a commit that was interrupted
 masons-mark <command> --help               # each command's own usage; changes nothing
 ```
@@ -162,8 +193,8 @@ Push as a separate step.
 
 Exit codes: `0` committed, `2` usage error or a merge/rebase in progress, `3` nothing to
 stage or a git step failed, `4` the commit failed or a hook refused it (its output is
-shown verbatim), `5` a shared file cannot be split safely (the message says why and
-what to do), `6` ownership could not be established, `7` HEAD moved and the command
+shown verbatim), `5` a shared file cannot be split safely, or another open session changed
+it through the shell (the message says why and what to do), `6` ownership could not be established, `7` HEAD moved and the command
 cannot say its commit finished normally: `git commit` was killed or failed while HEAD
 moved, or an error came after HEAD moved. Do not retry blindly (the same lines could be
 committed twice): check `git log -3 --stat`, then run `masons-mark repair`, which
@@ -179,16 +210,25 @@ Every other command exits `2` on a usage error (an unknown option, a missing or 
 argument) before it reads or writes anything. `claim` checks every path first: each
 must be a file inside the repository (existing, or a tracked deletion) and not ignored;
 a directory, a `.git` path or a misspelt name stops it with `2` and nothing is claimed.
-A claim that found no unattributed or uncertain lines exits `3`.
+A claim that found no unattributed or uncertain lines exits `3`. A claim of a file that another
+open session changed through the shell exits `1`, unless you name that session:
+`masons-mark claim --from <its id prefix> <path>` takes its change over.
+
+`masons-mark wait` exits `0` when you can go ahead (its text says whether the edit tool or
+the shell), `3` when waiting would not end and you have to act yourself, and `4` when the other
+session still has the file after an hour (`--timeout <seconds>` changes that) or has stopped
+working without committing. `--alone` waits until the shell can be used.
 
 `masons-mark status` prints one line per other session, for people to read:
 
 ```
 Other sessions in this working tree (working = tool call in the last 15 min; live until 6 h quiet):
 - Claude Code session 3f2a9c1b: working, last tool call 2 min ago; open lines in 2 file(s): src/app.py, tests/test_app.py
+File turns (one session at a time changes a file through the shell):
+- src/app.py: changed through the shell by session 3f2a9c1b
 ```
 
-or `No other session is live or owns uncommitted lines in this working tree.` The format
+or `No other session is live or owns uncommitted lines in this working tree.` The turns are listed only when there are any. The format
 may change between releases; do not parse it.
 
 ## Configuration
@@ -202,6 +242,7 @@ All settings are environment variables.
 | `MASONS_MARK_ADOPT` | Comma-separated session-id prefixes (or `any`) whose lines you take over on purpose. |
 | `MASONS_MARK_CLAIM` | Comma-separated paths whose unattributed lines are yours, for one commit. |
 | `MASONS_MARK_ENFORCE` | `0` makes the staged-line guard report without blocking. |
+| `MASONS_MARK_TURNS` | `0` turns off turns for shell edits: no command is refused and no commit is stopped for one. |
 | `MASONS_MARK_ALLOW_AMEND` | `1` skips the amend guard for one command. |
 | `MASONS_MARK_LIVE_TTL` | Seconds a session stays live after its last tool call. Default 21600 (6 h). |
 | `MASONS_MARK_LOCK_WAIT` | Seconds `commit` and `repair` wait for another commit to finish, from 1 to 86400; any other value means the default, 120. Your commit hooks run under that lock, so raise it if they are slow. |
@@ -213,11 +254,26 @@ All settings are environment variables.
 These are the cases where Mason's Mark can be wrong or silent. Each one prints a note
 where it can.
 
-- **A peer's shell edits can go out with your commit.** A change made through the shell has no
-  known author. When no other live session has edit-tool lines in a file, your commit of that
-  file takes every such line in it, including one another session wrote with `sed` or a
-  script. (A path that is already staged is committed as staged, see below.) Have your agents use their edit tools, or read the diff before you commit a file
-  that several sessions work in.
+- **A peer's shell edits can still go out with your commit in some cases.** The ownership record
+  has no author for a change made through the shell. When no other live session has edit-tool lines in a
+  file, your commit of that file takes every such line in it. (A path that is already staged is
+  committed as staged, see below.) [Turns](#taking-turns-in-the-shell) refuse that commit when the writer is an open
+  session and is known. They cannot when turns are off or not wired up for one of the
+  sessions, when the change was made by a program no hook sees, when its session has ended, or in
+  the cases below.
+- **Turns read a command's text to stop it, and that is a heuristic.** A command that hides which
+  file it writes is not stopped; the change is found afterwards. And a name counts for more than
+  a possibility: if your command names a file while another session's command writes the
+  same file without naming it, the change is taken for yours. A command left running in the
+  background (a server, a watcher) is a known writer only of files its command names.
+- **Turns can refuse too much.** Changing one line of a file through the shell keeps every other
+  session out of the whole file until it is committed or claimed. `git stash`, `git reset --hard` and
+  other commands that change the whole tree are refused while another open session has uncommitted
+  work a turn or the ownership record knows of. And when two commands that could each write anything
+  overlap in time, a file changed in that time needs a claim.
+- **Without `ps`, or in another container,** nobody can see that an agent has died. Its turn then
+  lasts until 6 hours after its last tool call, or until someone uses `claim --from`. Turns
+  belong to one working tree; a linked worktree has its own.
 - **An unseen write during your edit is credited to you.** What changed in a file between
   the hook before your edit-tool call and the hook after it is yours. If a process no hook
   sees (a formatter in another terminal, a peer's script) writes the same file in that time,
@@ -261,10 +317,11 @@ where it can.
   differs. Run `git add <path>` first if the whole file is yours. In a file shared with
   a live session, a partial staging stops the commit instead, because the split would
   ignore it.
-- **Shell edits have no author.** A change made by `sed`, a formatter or a script is
-  recorded as unknown. In a file where another live session has
+- **Shell edits have no author in the ownership record.** A change made by `sed`, a formatter or a script is
+  recorded as unknown, whoever's turn it was. In a file where another live session has
   edit-tool lines the commit stops (exit 5) until you claim it. `claim` hands over every
-  unknown or uncertain line in the file, including one another session wrote; it never
+  unknown or uncertain line in the file, including one another session wrote, unless
+  turns know that the writer is still open; it never
   takes a line a known live session wrote, even after that session moved the file. That
   needs `MASONS_MARK_ADOPT`.
 - **New, binary, deleted and symlinked files cannot be split.** If one is shared with a live
