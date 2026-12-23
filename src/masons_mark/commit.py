@@ -52,7 +52,8 @@ EXIT_COMMIT_FAILED = 4
 EXIT_UNSPLITTABLE = 5
 EXIT_LEDGER_ERROR = 6
 EXIT_INDETERMINATE = 7  # HEAD moved and this command cannot say its commit finished normally
-LOCK_WAIT_SECS = 120
+DEFAULT_LOCK_WAIT_SECS = 120
+MAX_LOCK_WAIT_SECS = 24 * 3600
 HEAD_MOVED_RETRIES = 2
 WHOLE_TREE = {"-A", "-a", "--all"}
 
@@ -185,10 +186,20 @@ def _git(repo: Path, *args: str, env: dict | None = None, input_text: str | None
                                        L._dec(out.stderr))
 
 
+def lock_wait_secs() -> int:
+    """How long to wait for another commit's lock: MASONS_MARK_LOCK_WAIT, 1 second to a day,
+    else 120 s. Hooks run under the lock, so a repository with slow hooks needs more."""
+    try:
+        value = int((os.environ.get("MASONS_MARK_LOCK_WAIT") or "").strip())
+        return value if 0 < value <= MAX_LOCK_WAIT_SECS else DEFAULT_LOCK_WAIT_SECS
+    except ValueError:
+        return DEFAULT_LOCK_WAIT_SECS
+
+
 def _lock(repo: Path):
     path = L.git_common_dir(repo) / "masons-mark-commit.lock"
     fh = open(path, "a+")
-    deadline = time.monotonic() + LOCK_WAIT_SECS
+    deadline = time.monotonic() + lock_wait_secs()
     while True:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -304,8 +315,9 @@ def run(argv: list[str]) -> int:
     git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir").stdout.strip("\n"))
     lock = _lock(repo)
     if lock is None:
-        _say(f"another session held the commit lock for {LOCK_WAIT_SECS} s. Nothing was "
-             "committed; retry.")
+        _say(f"another session held the commit lock for {lock_wait_secs()} s. Nothing was "
+             "committed; retry.\n  If this repository's hooks are slow, set MASONS_MARK_LOCK_WAIT "
+             "to more seconds.")
         return EXIT_COMMIT_FAILED
     try:
         for attempt in range(HEAD_MOVED_RETRIES + 1):
@@ -468,8 +480,8 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
                 L.end_inflight(repo, token)
             except Exception as exc:  # noqa: BLE001 - the outcome above stands (third re-review)
                 _say(f"could not remove the interrupted-commit marker ({type(exc).__name__}); the "
-                     "commit outcome above stands.\n  Plain commits refuse until `masons-mark "
-                     "repair` clears it.")
+                     "commit outcome above stands.\n  Run `masons-mark repair`; if it cannot delete "
+                     "the file either, it names the file to delete.\n  Until then commits may refuse.")
 
 
 def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_head: str,

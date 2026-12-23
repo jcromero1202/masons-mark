@@ -18,7 +18,7 @@ refused.
 It is a small Python tool (standard library only, Python 3.10 or newer) plus three git
 hook shims.
 
-> Status: 0.1.1, a fix release after an independent review of 0.1.0. The design has run
+> Status: 0.1.2, a small fix release. The design has run
 > daily on a busy shared repository, but this standalone package is new. Read [Known limits](#known-limits) before you rely on it.
 
 ## The problem
@@ -101,8 +101,8 @@ PASS: two sessions, one file, two clean commits.
 ## Install
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.1.1
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.1.1
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.1.2
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.1.2
 cd your-repo
 masons-mark install
 ```
@@ -169,10 +169,9 @@ moved, or an error came after HEAD moved. Do not retry blindly (the same lines c
 committed twice): check `git log -3 --stat`, then run `masons-mark repair`, which
 finishes the index when the commit is provably this command's and explains otherwise.
 On any other non-zero exit this command made no commit. A commit that finished but whose
-index update did not still exits `0`, with a warning that names `masons-mark repair`. An
-unexpected exception while removing its interrupted-commit marker afterwards is also a
-warning that leaves the exit unchanged; a file-system error deleting the marker file is
-swallowed silently, as in 0.1.0 (see Known limits). When this command
+index update did not still exits `0`, with a warning that names `masons-mark repair`. Failing to
+delete its interrupted-commit marker afterwards is also a warning that leaves the exit
+unchanged; `masons-mark repair` then names the file to delete. When this command
 cannot identify its own commit (exit 7), plain commits refuse, naming the marker to delete
 once you have checked `git log` and staged what the index should hold.
 
@@ -205,6 +204,7 @@ All settings are environment variables.
 | `MASONS_MARK_ENFORCE` | `0` makes the staged-line guard report without blocking. |
 | `MASONS_MARK_ALLOW_AMEND` | `1` skips the amend guard for one command. |
 | `MASONS_MARK_LIVE_TTL` | Seconds a session stays live after its last tool call. Default 21600 (6 h). |
+| `MASONS_MARK_LOCK_WAIT` | Seconds `commit` and `repair` wait for another commit to finish, from 1 to 86400. Default 120. Your commit hooks run under that lock, so raise it if they are slow. |
 | `MASONS_MARK_LABELS` | `0` turns off the lookup that labels a session as Claude Code or Codex. |
 | `MASONS_MARK_OFF` | `1` turns everything off: no recording, no guards, whole-file commits. |
 
@@ -213,16 +213,24 @@ All settings are environment variables.
 These are the cases where Mason's Mark can be wrong or silent. Each one prints a note
 where it can.
 
-- **A marker file that cannot be deleted is not reported.** A file-system error while
-  deleting an interrupted-commit marker (a permission error, say) is swallowed silently,
-  as in 0.1.0; the marker stays, the next `masons-mark commit` asks for
-  `masons-mark repair` and plain commits are checked against it until it is removed by
-  hand. Reporting it is planned for 0.1.2.
+- **A peer's shell edits can go out with your commit.** A change made through the shell has no
+  known author. When no other live session has edit-tool lines in a file, your commit of that
+  file takes every such line in it, including one another session wrote with `sed` or a
+  script. Have your agents use their edit tools, or read the diff before you commit a file
+  that several sessions work in.
+- **An unseen write during your edit is credited to you.** What changed in a file between
+  the hook before your edit-tool call and the hook after it is yours. If a process no hook
+  sees (a formatter in another terminal, a peer's script) writes the same file in that time,
+  its lines are credited to you too.
+- **A commit hook that stages files can add a peer's lines.** The commit command checks
+  ownership and then runs your commit hooks. A hook that runs `git add` on a file
+  (a formatter, say) stages the whole working file, including lines another live session
+  has in it. Prefer hooks that check and do not stage.
 - **A staged line can lend its credit to a peer's identical line.** If you stage a line,
   then remove it from the working file while keeping it staged, and a live peer adds
   the same text elsewhere, the record holds one credit for both copies, and it is
   yours. A plain commit can then stage the peer's copy. The record counts staged and
-  working copies together; separating them is planned for 0.1.2.
+  working copies together.
 - **Adjacent changes stop the commit.** When your change and another live session's
   change replace the same or neighbouring lines, `git diff` shows them as one block and
   nothing records which new line replaced which old one. The commit refuses (exit 5),
@@ -253,8 +261,8 @@ where it can.
   a live session, a partial staging stops the commit instead, because the split would
   ignore it.
 - **Shell edits have no author.** A change made by `sed`, a formatter or a script is
-  recorded as unknown. In a file nobody else is editing that does not matter. In a
-  shared file the commit stops (exit 5) until you claim it. `claim` hands over every
+  recorded as unknown. In a file where a live session has edit-tool lines
+  the commit stops (exit 5) until you claim it. `claim` hands over every
   unknown or uncertain line in the file, including one another session wrote; it never
   takes a line a known live session wrote, even after that session moved the file. That
   needs `MASONS_MARK_ADOPT`.

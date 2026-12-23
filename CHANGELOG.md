@@ -4,6 +4,32 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-23
+
+A small fix release. The hooks, their settings and the ownership records are unchanged, so
+there is nothing to install again.
+
+### Added
+
+- `MASONS_MARK_LOCK_WAIT` sets how long `commit` and `repair` wait for another commit, from
+  1 second to a day. The default stays 120 seconds. Commit hooks run under that lock, so slow
+  hooks made a waiting commit give up.
+
+### Fixed
+
+- An interrupted-commit marker the file system will not delete is reported: by `commit` as a
+  warning after a commit that landed, and by `repair` with exit 1 and the file's name. Until it
+  is deleted, `commit` refuses. 0.1.1 said nothing.
+
+### Known limits
+
+- Now documented, and the same in 0.1.1: another session's shell edits can go out with your
+  commit when no session has edit-tool lines in the file; a write no hook sees, made to the
+  same file during your edit-tool call, is credited to you; a commit hook that stages files
+  can add a peer's lines.
+- A line staged and then removed from the working file can still lend its credit to a peer's
+  identical line (see the README).
+
 ## [0.1.1] - 2026-12-21
 
 A fix release after an independent review of 0.1.0 and four rounds of re-review.

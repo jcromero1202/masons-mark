@@ -46,6 +46,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("MASONS_MARK_STATE_DIR", str(state))
     for name in (*IDENTITY_VARS, "MASONS_MARK_ADOPT", "MASONS_MARK_CLAIM", "MASONS_MARK_ENFORCE",
                  "MASONS_MARK_OFF", "MASONS_MARK_ALLOW_AMEND", "MASONS_MARK_LIVE_TTL",
+                 "MASONS_MARK_LOCK_WAIT",
                  "GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE"):
         monkeypatch.delenv(name, raising=False)
     L.session_label.cache_clear()

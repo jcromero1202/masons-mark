@@ -202,10 +202,10 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
             L.settle_rewrite(repo, me, opts["kind"], sys.stdin.read())
         return 0
     if cmd == "repair":
-        from .commit import LOCK_WAIT_SECS, _lock
+        from .commit import _lock, lock_wait_secs
         lock = _lock(repo)
         if lock is None:
-            print(f"masons-mark repair: a commit held the lock for {LOCK_WAIT_SECS} s; retry.",
+            print(f"masons-mark repair: a commit held the lock for {lock_wait_secs()} s; retry.",
                   file=sys.stderr)
             return 1
         try:
@@ -213,7 +213,7 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         finally:
             lock.close()
         if rc != 0:
-            print("masons-mark repair: the shared index could not be updated yet (see above).",
+            print("masons-mark repair: a commit is still unfinished (see above).",
                   file=sys.stderr)
             return 1
         print("masons-mark repair: nothing is left unfinished.")

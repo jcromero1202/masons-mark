@@ -1373,14 +1373,24 @@ def _read_inflight(repo: Path) -> dict | None:
 
 
 def end_inflight(repo: Path, token: str | None = None) -> None:
-    """Remove the marker; with `token`, only if it is still that commit's marker."""
+    """Remove the marker; with `token`, only if it is still that commit's marker.
+    Raises OSError when the file system will not delete it: the caller must say so."""
     path = _marker(repo)
     if path is None or (token is not None and (_read_inflight(repo) or {}).get("id") != token):
         return
+    path.unlink(missing_ok=True)
+
+
+def _clear_marker(repo: Path, token: str | None) -> int:
+    """`end_inflight` for recovery: 0, or 1 with the file named when it cannot be deleted."""
     try:
-        path.unlink()
-    except OSError:
-        pass
+        end_inflight(repo, token)
+    except OSError as exc:
+        print(f"masons-mark: the interrupted commit is dealt with, but its marker\n  {_marker(repo)}\n"
+              f"  could not be deleted ({type(exc).__name__}: {exc.strerror or exc}). Delete that file yourself;\n"
+              "  until then masons-mark commits refuse.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def landed_commit(repo: Path, old: str, tree: str, env: Mapping[str, str] | None = None) -> str:
@@ -1413,8 +1423,7 @@ def repair_inflight(repo: Path) -> int:
         return 1
     old = str(data["old"])
     if (head_sha(repo) or EMPTY_TREE) == old:
-        end_inflight(repo, data.get("id"))   # the commit never landed
-        return 0
+        return _clear_marker(repo, data.get("id"))   # the commit never landed
     tree = str(data.get("tree") or "")
     made = landed_commit(repo, old, tree) or _find_landed(repo, old, tree)
     if not made:
@@ -1442,8 +1451,7 @@ def repair_inflight(repo: Path) -> int:
               "  from the index that still held the earlier version. Check `git log -p -- "
               f"{undone[0]}`\n  and restore the change if it was not meant to go.",
               file=sys.stderr)
-    end_inflight(repo, data.get("id"))
-    return 0
+    return _clear_marker(repo, data.get("id"))
 
 
 def _find_landed(repo: Path, old: str, tree: str, depth: int = 200) -> str:
