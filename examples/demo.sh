@@ -55,7 +55,7 @@ git add app.py
 if MASONS_MARK_SESSION=alpha-session-1111 git commit -q -m "alpha: plain commit" 2>err.txt; then
   echo "UNEXPECTED: the plain commit went through"; exit 1
 fi
-sed 's/^/  /' err.txt
+sed 's/^/  /' err.txt && rm err.txt
 git reset -q -- app.py
 
 say "Alpha commits through the lane: only alpha's line goes in"
@@ -68,14 +68,36 @@ say "Beta commits its own line the same way"
 MASONS_MARK_SESSION=beta-session-2222 "${MM[@]}" commit -m "Say goodbye properly" -- app.py 2>&1 | grep committed | sed 's/^/  /'
 git --no-pager show --format='commit %h  %s' HEAD -- app.py | sed -n '1p;/^[-+][^-+]/p'
 
+# A shell command, seen through the hook: ask, run, report. Prints the refusal instead of running it.
+agent_shell() {  # agent_shell <session> <command>
+  local session="$1" command="$2" payload answer
+  payload="{\"session_id\":\"$session\",\"tool_name\":\"Bash\",\"cwd\":\"$work\",\"tool_input\":{\"command\":\"$command\"}"
+  answer="$(echo "${payload},\"hook_event_name\":\"PreToolUse\"}" | "${MM[@]}" hook)"
+  if [ -n "$answer" ]; then
+    printf '%s' "$answer" | python3 -c 'import json,sys; print("  refused:", json.load(sys.stdin)["hookSpecificOutput"]["permissionDecisionReason"].split("\n")[1])'
+    return 1
+  fi
+  bash -c "$command"
+  echo "${payload},\"hook_event_name\":\"PostToolUse\"}" | "${MM[@]}" hook >/dev/null
+}
+
+say "Both sessions now change notes.txt through the shell: the second one has to wait its turn"
+turns_ok=yes
+agent_shell alpha-session-1111 'echo alpha >> notes.txt'
+agent_shell beta-session-2222 'echo beta >> notes.txt' && turns_ok=no
+MASONS_MARK_SESSION=alpha-session-1111 "${MM[@]}" commit -m "Alpha's note" -- notes.txt 2>&1 | grep committed | sed 's/^/  /'
+agent_shell beta-session-2222 'echo beta >> notes.txt' || turns_ok=no
+MASONS_MARK_SESSION=beta-session-2222 "${MM[@]}" commit -m "Beta's note" -- notes.txt 2>&1 | grep committed | sed 's/^/  /'
+[ "$(cat notes.txt)" = "$(printf 'alpha\nbeta')" ] || turns_ok=no
+
 say "Check: each commit carries exactly one session's line, and nothing is left over"
-alpha_ok=$(git show HEAD~1 -- app.py | grep -c '^+.*hello, world' || true)
-alpha_leak=$(git show HEAD~1 -- app.py | grep -c '^+.*goodbye' || true)
-beta_ok=$(git show HEAD -- app.py | grep -c '^+.*goodbye for now' || true)
-beta_leak=$(git show HEAD -- app.py | grep -c '^+.*hello' || true)
+alpha_ok=$(git show HEAD~3 -- app.py | grep -c '^+.*hello, world' || true)
+alpha_leak=$(git show HEAD~3 -- app.py | grep -c '^+.*goodbye' || true)
+beta_ok=$(git show HEAD~2 -- app.py | grep -c '^+.*goodbye for now' || true)
+beta_leak=$(git show HEAD~2 -- app.py | grep -c '^+.*hello' || true)
 if [ "$alpha_ok" = 1 ] && [ "$alpha_leak" = 0 ] && [ "$beta_ok" = 1 ] && [ "$beta_leak" = 0 ] \
-   && [ -z "$(git status --porcelain -- app.py)" ]; then
-  echo "PASS: two sessions, one file, two clean commits."
+   && [ "$turns_ok" = yes ] && [ -z "$(git status --porcelain)" ]; then
+  echo "PASS: two sessions, one file, two clean commits, and turns in the shell."
 else
   echo "FAIL"; exit 1
 fi

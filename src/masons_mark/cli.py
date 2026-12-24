@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from . import __version__
 from . import ledger as L
+from . import turns as T
 
 USAGE = f"""\
 masons-mark {__version__}: line-level ownership for several agent sessions in one git working tree
@@ -20,6 +22,7 @@ commands:
   commit -m <msg> -- <paths>   commit only your own lines of the named paths
   status                       list other sessions and the files they have open lines in
   claim <path>...              take ownership of unattributed lines (your own shell edits)
+  wait <path>...               return when it is this session's turn to change the files
   repair                       finish a commit whose shared-index update was interrupted
   install [--force]            write the git hook shims; print the Claude Code settings
   uninstall [--force]          remove the git hook shims (restoring any hook they replaced)
@@ -41,11 +44,19 @@ REWRITE_KINDS = ("amend", "rebase")
 # recorded the caller as the owner of HEAD, `repair --help` ran recovery).
 COMMAND_HELP = {
     "status": ("status", "List the other sessions and the files they have open lines in."),
-    "claim": ("claim [--] <path>...",
+    "claim": ("claim [--from <id-prefix>] [--] <path>...",
               "Take ownership of the unattributed lines (edits no hook saw, such as your own\n"
               "shell edits) in the named files. Every path is checked before any is claimed:\n"
               "it must be a file inside this repository, existing or a tracked deletion, and\n"
-              "not ignored. Use -- before a file name that starts with a dash."),
+              "not ignored. Use -- before a file name that starts with a dash.\n"
+              "Afterwards other sessions can change the file with the edit tool. When another open\n"
+              "session changed the file through the shell, the claim is recorded but exits 1, and\n"
+              "that session keeps its turn; --from <id-prefix> takes its change over on purpose."),
+    "wait": ("wait [--alone] [--timeout <seconds>] [--] <path>...",
+             "Return when this session may change the files; run it in the background. Exit 0:\n"
+             "your turn. 3: waiting would not end, and the text says what to do instead. 4: the\n"
+             "other session still has the file, after an hour or --timeout. --alone waits until\n"
+             "the files can be changed through the shell, not only with the edit tool."),
     "repair": ("repair", "Finish a commit whose shared-index update was interrupted."),
     "install": ("install [--force]",
                 "Write the git hook shims and print the Claude Code settings. A hook masons-mark\n"
@@ -104,18 +115,31 @@ def parse(cmd: str, args: list[str]) -> dict:
         if len(args) != 1 or args[0] not in REWRITE_KINDS:
             raise Usage(f"expects exactly one rewrite kind: {' or '.join(REWRITE_KINDS)}")
         return {"kind": args[0]}
-    # claim
-    paths, literal = [], False
-    for arg in args:
+    # claim, wait
+    paths, literal, rest = [], False, list(args)
+    opts: dict = {"source": ""} if cmd == "claim" else {"alone": False, "limit": T.WAIT_SECS}
+    while rest:
+        arg = rest.pop(0)
         if arg == "--" and not literal:
             literal = True
+        elif cmd == "claim" and arg == "--from" and not literal:
+            opts["source"] = rest.pop(0) if rest else ""
+            if not opts["source"]:
+                raise Usage(f"--from needs the other session's id, or at least its first {T.MIN_PREFIX} characters")
+        elif cmd == "wait" and arg == "--alone" and not literal:
+            opts["alone"] = True
+        elif cmd == "wait" and arg == "--timeout" and not literal:
+            value = rest.pop(0) if rest else ""
+            if not (value.isascii() and value.isdigit() and int(value) > 0):
+                raise Usage("--timeout needs a number of seconds")
+            opts["limit"] = int(value)
         elif arg.startswith("-") and not literal:
             raise Usage(f"unknown option {arg!r} (put -- before a file name that starts with a dash)")
         else:
             paths.append(arg)
     if not paths:
         raise Usage("name at least one path")
-    return {"paths": paths}
+    return {**opts, "paths": paths}
 
 
 def _toplevel() -> Path | None:
@@ -133,17 +157,23 @@ def _verdict(rc: int) -> int:
     return rc
 
 
-def _claimable(repo: Path, raw: str) -> str:
-    """The repository-relative path for `raw`, or Usage naming why it cannot be claimed."""
+def _inside(repo: Path, raw: str) -> str:
+    """The repository-relative path for `raw`, or Usage when it names no file of this repository."""
     rel = os.path.relpath(os.path.normpath(os.path.join(os.path.realpath(Path.cwd()), raw)),
                           os.path.realpath(repo))
     if rel in (".", "..") or rel.startswith(".." + os.sep):
         raise Usage(f"{raw} is not a file inside this repository")
     if rel == ".git" or rel.startswith(".git" + os.sep):
         raise Usage(f"{raw} is repository metadata, not a working-tree file")
-    full = repo / rel
-    if full.is_dir():
+    if (repo / rel).is_dir():
         raise Usage(f"{raw} is a directory; name the files")
+    return rel
+
+
+def _claimable(repo: Path, raw: str) -> str:
+    """The repository-relative path for `raw`, or Usage naming why it cannot be claimed."""
+    rel = _inside(repo, raw)
+    full = repo / rel
     tracked = L._git(repo, "ls-files", "--error-unmatch", "--", rel).returncode == 0 or \
         L._git(repo, "cat-file", "-e", f"HEAD:{rel}").returncode == 0
     if not full.exists() and not full.is_symlink() and not tracked:
@@ -161,15 +191,40 @@ def _claimable(repo: Path, raw: str) -> str:
     return rel
 
 
+def _turns_event(payload: dict) -> tuple[str, str]:
+    """Turn-taking fails on its own: the ledger's part of the hook goes on without it."""
+    try:
+        return T.hook(payload)
+    except Exception as exc:  # noqa: BLE001 - a hook must not stop work
+        print(f"masons-mark hook: turn-taking skipped after internal error "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return "", ""
+
+
+def _agent_hook(payload: dict) -> int:
+    event = payload.get("hook_event_name") or ""
+    # Turns decide first: a refused edit must not be recorded as an open one.
+    refusal, _ = _turns_event(payload) if event == "PreToolUse" else ("", "")
+    if refusal:
+        with contextlib.suppress(OSError, RuntimeError):
+            T.still_here(payload)
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event, "permissionDecision": "deny",
+            "permissionDecisionReason": refusal}}))
+        return 0
+    context = L.hook(payload) if event not in ("Stop", "SessionEnd") else None
+    if event != "PreToolUse":
+        _, note = _turns_event(payload)
+        context = "\n".join(filter(None, [context, note]))
+    if context:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event or "PostToolUse", "additionalContext": context}}))
+    return 0
+
+
 def _run(cmd: str, args: list[str], opts: dict) -> int:
     if cmd == "hook":
-        payload = json.loads(sys.stdin.read() or "{}")
-        context = L.hook(payload)
-        if context:
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": payload.get("hook_event_name") or "PostToolUse",
-                "additionalContext": context}}))
-        return 0
+        return _agent_hook(json.loads(sys.stdin.read() or "{}"))
     if cmd == "commit":
         from .commit import run
         return run(args)
@@ -186,7 +241,14 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         return 2
     me = L.current_session()
     if cmd == "guard-staged":
-        return _verdict(L.guard_staged(repo, me))
+        code = L.guard_staged(repo, me)
+        if code == 0:
+            try:
+                code = T.guard_staged(repo, me)
+            except Exception as exc:  # noqa: BLE001 - the ledger's own verdict stands
+                print(f"masons-mark guard-staged: turn-taking skipped after internal error "
+                      f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return _verdict(code)
     if cmd == "guard-amend":
         pid = opts["pid"]
         if pid is not None and not L.parent_is_amend(pid):
@@ -220,20 +282,37 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         return 0
     if cmd == "status":
         print(L.status(repo, me))
+        try:
+            if turns := T.status(repo, me):
+                print(turns)
+        except Exception as exc:  # noqa: BLE001 - the ledger's own report stands
+            print(f"masons-mark status: turn-taking skipped after internal error "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 0
-    if cmd == "claim":
+    if cmd in ("claim", "wait"):
         if not me:
-            print("masons-mark claim: no session identity. Set MASONS_MARK_SESSION (or run "
+            print(f"masons-mark {cmd}: no session identity. Set MASONS_MARK_SESSION (or run "
                   "inside an agent that exports CODEX_SESSION_ID or CLAUDE_CODE_SESSION_ID).",
                   file=sys.stderr)
             return 2
+        if cmd == "wait":
+            code, text = T.wait(repo, [_inside(repo, raw) for raw in opts["paths"]], me,
+                                alone=opts["alone"], limit=opts["limit"])
+            print(text)
+            return code
         rels = [_claimable(repo, raw) for raw in opts["paths"]]   # all checked before any claim
-        total = 0
+        total, refused = 0, False
         for rel in rels:
-            added, removed = L.claim(repo, rel, me)
-            total += added + removed
+            problem, (added, removed), settled = T.claim(repo, rel, me, opts["source"])
+            if problem:
+                print(f"masons-mark claim: {problem}", file=sys.stderr)
+                refused = True
+                continue
+            total += added + removed + settled
             print(f"masons-mark: {rel}: {added} added and {removed} removed unattributed line(s) "
                   f"now belong to {L.session_label(me)}")
+        if refused:
+            return 1
         if not total:
             print("masons-mark claim: nothing to claim (no unattributed or contested lines).",
                   file=sys.stderr)

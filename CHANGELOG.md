@@ -4,6 +4,40 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-24
+
+Two sessions no longer change one file through the shell at the same time. The git hooks and the
+ownership records are unchanged. **The agent settings changed:** merge
+`examples/claude-code-settings.json` or `examples/codex-hooks.json` again. Until a session with the
+new settings works in a tree, this release behaves there as 0.1.2.
+
+### Added
+
+- Turns for shell edits. The first open session to change a file through the shell has it until the
+  change is committed. Another session's command or edit-tool call that names the file is refused
+  before it runs, with the ways to go on. A change a command hid is found afterwards. See
+  "Taking turns in the shell" in the README.
+- `masons-mark wait <path>` returns when it is your turn.
+- `masons-mark claim --from <id-prefix> <path>` takes over what a named session changed.
+- `MASONS_MARK_TURNS=0` turns all of this off.
+
+### Changed
+
+- `commit` exits 5, and the pre-commit guard refuses, when a file holds a shell change of another
+  open session, or one that it may have made. 0.1.2 committed such lines as yours unless
+  the other session also had edit-tool lines in the file.
+- `claim` exits 1 for a file that another open session changed through the shell. The claim is
+  recorded as in 0.1.2, but that session keeps its turn until it commits, closes or you use `--from`.
+- `status` also lists the files with a turn and who waits for them.
+- The hook answers a tool call it refuses with Claude Code's and Codex's `permissionDecision:
+  "deny"`. Its timeout in the example settings is 20 seconds.
+
+### Known limits
+
+- Turns work from the text of a command and from what changed on disk, so there are cases they miss
+  and cases where they refuse too much. Both are listed in the README. In the cases they miss,
+  0.2.0 does what 0.1.2 did.
+
 ## [0.1.2] - 2026-12-23
 
 A small fix release. The hooks, their settings and the ownership records are unchanged, so
