@@ -88,6 +88,9 @@ _WHOLE_TREE = re.compile(
     r"|clean\s+-\w*f|checkout\s+(?:-f\s+)?(?:--\s+)?\.(?:\s|$)|restore\s+(?:-\S+\s+)*\.(?:\s|$))")
 #: A command that does nothing but bring stashed changes back.
 _UNSTASH = re.compile(r"\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?git\s+stash\s+(?:pop|apply)(?:\s+(?:-q|--quiet|--index|[\w@{}.]+))*\s*")
+_HIDE = {ord(c): 0xE000 + i for i, c in enumerate("*?[{$`")}   # to characters that no name has
+_HIDE_GLOBS = {ord(c): _HIDE[ord(c)] for c in "*?[{"}           # `$` and a backtick still work in double quotes
+_SHOW = {hidden: sign for sign, hidden in _HIDE.items()}
 _ROOT = "@checkout@"   # stands for the repository's absolute path, whose own characters must not be read
 
 
@@ -103,7 +106,7 @@ class Reach:
 def relative(path: str, cwd: str, root: str) -> str | None:
     """`path` as a repository-relative name, or None when it lies outside the repository. The
     last component is not followed, so a symlink is itself and not what it points at."""
-    full = os.path.normpath(os.path.join(cwd or root, os.path.expanduser(path)))
+    full = os.path.normpath(os.path.join(cwd or root, os.path.expanduser(_seen(path))))
     full = os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full))
     real_root = os.path.realpath(root)
     if full == real_root or not full.startswith(real_root + os.sep):
@@ -112,25 +115,43 @@ def relative(path: str, cwd: str, root: str) -> str | None:
     return None if rel == ".git" or rel.startswith(".git" + os.sep) else rel
 
 
-def _plain(word: str) -> str:
-    """A word as the program gets it, without the quotes and backslashes the shell removes."""
-    if not re.search(r"['\"\\]", word):
-        return word
-    try:
-        return " ".join(shlex.split(word))
-    except ValueError:
-        return word.strip("'\"")
+def _literal(m: re.Match[str]) -> str:
+    """Quoted text, with the signs that mean nothing to the shell in there put out of sight."""
+    text = m[0]
+    if text[0] == "$":
+        return text
+    return text.translate(_HIDE_GLOBS if text[0] == '"' else _HIDE)
 
 
-def _first_cd(command: str) -> str:
+def _seen(name: str) -> str:
+    """A name with the signs that `_literal` hid."""
+    return name.translate(_SHOW)
+
+
+def _plain(word: str, cwd: str, root: str) -> str:
+    """A word as the program gets it, without the quotes and backslashes the shell removes. What
+    `_UNREADABLE` still finds in it, the shell turns into something else; `_seen` gives the real name."""
+    if re.search(r"['\"\\]", word):
+        word = re.sub(_QUOTED, _literal, word, flags=re.DOTALL)
+        try:
+            word = " ".join(shlex.split(word))
+        except ValueError:
+            word = word.strip("'\"")
+    # `app/[slug]/page.tsx` without quotes means the file of that name, when there is one.
+    if "[" in word and os.path.lexists(os.path.join(cwd, os.path.expanduser(_seen(word).replace(_ROOT, root)))):
+        word = word.translate(_HIDE_GLOBS)
+    return word
+
+
+def _first_cd(command: str, cwd: str) -> str:
     start = _CD.match(command)
-    folder = _plain(start[1]) if start else ""
-    return "" if _UNREADABLE.search(folder) else folder
+    folder = _plain(start[1], cwd, cwd) if start else ""
+    return "" if _UNREADABLE.search(folder) else _seen(folder)
 
 
 def start_dir(command: str, cwd: str) -> str:
     """Where a command that opens with `cd <folder> &&` does its work."""
-    folder = _first_cd(command)
+    folder = _first_cd(command, cwd)
     return os.path.join(cwd, os.path.expanduser(folder)) if folder else cwd
 
 
@@ -143,6 +164,9 @@ class _Reader:
     def __init__(self, cwd: str, root: str) -> None:
         self.cwd, self.root = cwd or root, root
         self.scripts: dict[str, str] = {}   # files this command writes itself, and then may run
+
+    def plain(self, word: str) -> str:
+        return _plain(word, self.cwd, self.root)
 
     def outside(self, name: str) -> bool:
         """An absolute path that is certainly not in the repository, variables and all."""
@@ -178,7 +202,7 @@ class _Reader:
         if not name.endswith(".py"):
             return ANYTHING
         try:
-            with open(os.path.join(self.cwd, os.path.expanduser(name)), encoding="utf-8") as handle:
+            with open(os.path.join(self.cwd, os.path.expanduser(_seen(name))), encoding="utf-8") as handle:
                 text = handle.read(MAX_SCRIPT_CHARS + 1)
         except (OSError, ValueError):
             return ANYTHING
@@ -191,7 +215,7 @@ class _Reader:
             return READS, set()
         program = words[0].strip("'\"").rsplit("/", 1)[-1]
         rest = [w for w in words[1:] if not re.match(r"\d*[<>]", w)]
-        plain = [_plain(w) for w in rest if not w.startswith("-")]
+        plain = [self.plain(w) for w in rest if not w.startswith("-")]
         if program == "xargs":
             level, _ = self.piece(" ".join(rest), bodies)
             return (ANYTHING if level else READS), set()   # which files, only its input knows
@@ -204,11 +228,11 @@ class _Reader:
         if program in ("bash", "sh", "zsh", "dash") and len(rest) > 1 and re.fullmatch(r"-[a-z]*c", rest[0]):
             inner = rest[1][1:-1] if rest[1][:1] in ("'", '"') else rest[1]
             seen = reach(inner.replace('\\"', '"') if rest[1][:1] == '"' else inner, self.cwd, self.root)
-            return seen.level, {os.path.join(self.root, n) for n in seen.names | seen.hints}
+            return seen.level, {os.path.join(self.root, n).translate(_HIDE) for n in seen.names | seen.hints}
         if program == "find":
             return (ANYTHING if re.search(r"-delete|-exec|-ok|-fprint|-fls", piece) else READS), set()
         if program in ("curl", "sort") and (to := _OUTPUT.search(piece)):
-            name = _plain(to[1])
+            name = self.plain(to[1])
             return (READS, set()) if self.outside(name) else (ANYTHING if _UNREADABLE.search(name) else NAMED, {name})
         if program in READERS:
             return (ANYTHING if re.search(READER_WRITES.get(program, r"(?!)"), piece) else READS), set()
@@ -251,7 +275,7 @@ class _Reader:
                 given = skip = True
             elif word.startswith("-"):
                 given = given or bool(re.match(r"-e.|--(?:expression|file)=", word))
-            elif name := _plain(word):
+            elif name := self.plain(word):
                 files.append(name)
         return files if given else files[1:]
 
@@ -263,7 +287,7 @@ class _Reader:
         if program not in ("cp", "ln", "install", "mv") or len(plain) < 2:
             return set(plain[-1:] if program in LAST_ARGUMENT else plain)
         *sources, target = plain
-        if os.path.isdir(os.path.join(self.cwd, os.path.expanduser(target))):
+        if os.path.isdir(os.path.join(self.cwd, os.path.expanduser(_seen(target)))):
             into = {os.path.join(target, os.path.basename(s.rstrip("/"))) for s in sources}
         else:
             into = {target}
@@ -271,7 +295,7 @@ class _Reader:
 
     def _git(self, plain: list[str], piece: str) -> tuple[int, set[str]]:
         if there := re.search(rf"\sgit\s+-C\s+({_NAME})", " " + piece):
-            inner = _plain(there[1])
+            inner = self.plain(there[1])
             folder = os.path.join(self.cwd, os.path.expanduser(inner))
             if "$" not in folder and relative(folder + "/x", self.cwd, self.root) is None:
                 return READS, set()   # another repository
@@ -295,7 +319,7 @@ class _Reader:
         if "-m" in kept:
             module = (kept[kept.index("-m") + 1:] or [""])[0]
             return (READS if module in READER_MODULES else ANYTHING), set()
-        plain = [_plain(w) for w in kept if not w.startswith("-")]
+        plain = [self.plain(w) for w in kept if not w.startswith("-")]
         if plain and plain[0] in self.scripts:   # what is on disk now is not what will run
             return self.code(self.scripts[plain[0]]), set()
         if plain:
@@ -329,6 +353,7 @@ def _substitutions(shell: str) -> Iterator[str]:
 
 def reach(command: str, cwd: str, root: str) -> Reach:
     """What `command`, run in `cwd`, can do to the repository at `root`."""
+    leading = bool(_first_cd(command, cwd or root))
     cwd = start_dir(command, cwd or root)
     reader = _Reader(cwd, root)
     text = command
@@ -342,8 +367,10 @@ def reach(command: str, cwd: str, root: str) -> Reach:
 
     def set_aside(m: re.Match[str]) -> str:
         """Take a file the command writes itself out of the text, keeping what it says."""
-        reader.scripts[m[2]] = (reader.scripts.get(m[2], "") + "\n" if m[1] == ">>" else "") + m[6]
-        found.add(m[2])
+        quote = m.string[m.start(2) - 1]
+        name = reader.plain(quote + m[2] + quote if quote in "'\"" else m[2])
+        reader.scripts[name] = (reader.scripts.get(name, "") + "\n" if m[1] == ">>" else "") + m[6]
+        (found if m[1] or m[0].startswith("tee") else set()).add(name)
         live = "" if m[3] else " ".join(f"$({c})" for c in islice(_substitutions(m[6]), MAX_INSIDE + 1))
         return f"{m[5]}\n{live}\n"
 
@@ -355,7 +382,8 @@ def reach(command: str, cwd: str, root: str) -> Reach:
     inside = list(islice(_substitutions("\n".join([shell, *unquoted])), MAX_INSIDE + 1))
     if endless := len(inside) > MAX_INSIDE:
         inside = []
-    redirects = [_plain(m["to"]) for part in (shell, *inside) for m in _REDIRECT.finditer(part) if m["to"]]
+    redirects = [reader.plain(m["to"]) for part in (shell, *inside) for m in _REDIRECT.finditer(part) if m["to"]]
+    aside = list(found)
     for target in redirects:
         reader.scripts.setdefault(target, "exec()")   # rewritten in a way this cannot read, before it may run
     found.update(redirects)
@@ -363,7 +391,7 @@ def reach(command: str, cwd: str, root: str) -> Reach:
         _INPUT.sub(lambda m: m["keep"] or " ", _REDIRECT.sub(lambda m: m["keep"] or " ", part)))]
     # Where a redirect goes cannot be read when it hangs on a variable set elsewhere, and nothing
     # can be read for certain when a quote has no partner.
-    level = ANYTHING if endless or any(_UNREADABLE.search(t) and not reader.outside(t.replace(_ROOT, root)) for t in redirects) \
+    level = ANYTHING if endless or any(_UNREADABLE.search(t) and not reader.outside(t.replace(_ROOT, root)) for t in (*aside, *redirects)) \
         or re.search(r"['\"]", re.sub(_QUOTED, "", shell, flags=re.DOTALL)) else READS
     for piece in pieces:
         kind, names = reader.piece(piece.replace(_ROOT, root), bodies)
@@ -393,7 +421,7 @@ def reach(command: str, cwd: str, root: str) -> Reach:
     names = {rel for n in found if (rel := resolve(n))}
     # After a second change of folder, a relative name is not where it seems to be.
     moves = sum(_words(p)[:1] in (["cd"], ["pushd"], ["popd"]) for p in pieces)
-    if moves > bool(_first_cd(command)) and any(not n.startswith((_ROOT, "/", "~")) for n in found):
+    if moves > leading and any(not n.startswith((_ROOT, "/", "~")) for n in found):
         level = ANYTHING
     here = relative(os.path.join(cwd or root, "x"), root, root) is not None
     return Reach(level, names, hints, whole_tree=here and bool(_WHOLE_TREE.search(shell)),

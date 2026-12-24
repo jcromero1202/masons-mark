@@ -134,6 +134,38 @@ def test_a_command_names_exactly_the_files_it_writes_or_says_it_cannot_tell(repo
     assert seen.level == level and (names is None or seen.names == names)
 
 
+@pytest.mark.parametrize("command, level, names", [
+    ("sed -i s/a/b/ 'app/[slug]/page.tsx'", NAMED, {"app/[slug]/page.tsx"}),
+    ("sed -i s/a/b/ app/[slug]/page.tsx", NAMED, {"app/[slug]/page.tsx"}),
+    ("rm app/\\[slug\\]/page.tsx", NAMED, {"app/[slug]/page.tsx"}),
+    ("rm app/[xyz]/page.tsx", ANYTHING, set()),
+    ("rm 'app/[slug]'/*", ANYTHING, set()),
+    ("echo x > 'app/[slug]/new.tsx'", NAMED, {"app/[slug]/new.tsx"}),
+    ("echo x > app/[slug]/page.tsx", NAMED, {"app/[slug]/page.tsx"}),
+    ("cp g.txt 'app/[slug]/'", NAMED, {"app/[slug]/g.txt"}),
+    ("cd 'app/[slug]' && rm page.tsx", NAMED, {"app/[slug]/page.tsx"}),
+    ("cd app/[slug] && rm page.tsx", NAMED, {"app/[slug]/page.tsx"}),
+    ("git -C 'app/[slug]' rm page.tsx", NAMED, {"app/[slug]/page.tsx"}),
+    ("git checkout -- 'app/[slug]/page.tsx'", NAMED, {"app/[slug]/page.tsx"}),
+    ("bash -c \"rm 'app/[slug]/page.tsx'\"", NAMED, {"app/[slug]/page.tsx"}),
+    ("cat > 'app/[slug]/page.tsx' <<'E'\nx\nE", NAMED, {"app/[slug]/page.tsx"}),
+    ("cat > app/[slug]/page.tsx <<'E'\nx\nE", NAMED, {"app/[slug]/page.tsx"}),
+    ("cat > 'my file.txt' <<'E'\nx\nE", NAMED, {"my file.txt"}),
+    ("cat > \"$F\" <<'E'\nx\nE", ANYTHING, set()),
+    ("cat > $F <<'E'\nx\nE", ANYTHING, set()),
+    ("cat > /usr/x/$F <<'E'\nx\nE", READS, set()),
+    ("cat <<'E'\nx\nE", READS, set()),
+    ("rm 'a$b.txt'", NAMED, {"a$b.txt"}),
+    ('rm "a$b.txt"', ANYTHING, set()),
+    ('rm "a*b.txt"', NAMED, {"a*b.txt"}),
+])
+def test_only_brackets_and_dollars_that_the_shell_reads_hide_a_name(repo, command, level, names):
+    (repo / "app/[slug]").mkdir(parents=True)
+    (repo / "app/[slug]/page.tsx").touch()
+    seen = shell.reach(command, str(repo), str(repo))
+    assert (seen.level, seen.names) == (level, names)
+
+
 @pytest.mark.parametrize("command, rel", [
     ('echo by A >> "my file.txt"', "my file.txt"), ("echo by A >> 'my file.txt'", "my file.txt"),
     ("echo by A >> my\\ file.txt", "my file.txt"), ("cp g.txt h.txt > /dev/null", "h.txt"),
