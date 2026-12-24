@@ -662,7 +662,7 @@ def commit_check(repo: Path, paths: Iterable[str], me: str, claims: Iterable[str
 def explain_commit(refused: list[str]) -> str:
     return ("this commit may hold another open session's work:\n" + "\n".join(refused) + "\n"
             "  Leave those files out, or let that session commit them first.\n"
-            "  Not known who wrote it, and every line in `git diff HEAD -- <path>` is yours: masons-mark claim <path>.\n"
+            "  Every line in `git diff HEAD -- <path>` is yours after all: masons-mark claim <path> records that.\n"
             "  Taking over that session's work on purpose: MASONS_MARK_ADOPT=<id-prefix>.")
 
 
@@ -712,8 +712,9 @@ def claim(repo: Path, rel: str, me: str, source: str = "") -> tuple[str, tuple[i
             moved = L.claim(repo, rel, me)
             if now:
                 return (f"{rel} was changed through the shell by {_names(now)}, which is still open and keeps its turn. Your claim "
-                        "is recorded, so neither of you can commit the file now. Agree with that session, and then run: "
-                        f"masons-mark claim --from {now[0][:8]} {_quoted([rel])}"), moved, False
+                        "is recorded, so neither of you can commit the file now. Agree with that session. If the change is "
+                        f"yours: masons-mark claim --from {now[0][:8]} {_quoted([rel])}. If it is not, that session "
+                        f"commits it with MASONS_MARK_ADOPT={me[:8]}"), moved, False
             settled = bool(turn["shell"] or turn["doubt"])
             turn.update(shell={}, doubt=[])
             state["reserved"].pop(rel, None)

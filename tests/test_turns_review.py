@@ -858,3 +858,24 @@ def test_only_a_plain_file_is_opened_as_a_script(tree, command, level):
 def test_ruff_writes_only_with_the_options_that_write(tree, options, level, names):
     seen = shell.reach(f"ruff {options} docs", str(tree.path), str(tree.path))
     assert (seen.level, seen.names) == (level, names)
+
+
+def test_a_mistaken_claim_leaves_both_sessions_the_way_out_it_names(tree):
+    tree.bash(A, by(3, "A"))
+    refused = tree.mm(B, "claim", "f.txt")
+    assert refused.returncode == 1 and "MASONS_MARK_ADOPT=bbbbbbbb" in refused.stderr
+    assert tree.commit(A, "f.txt").returncode != 0
+    assert tree.commit(A, "f.txt", MASONS_MARK_ADOPT="bbbbbbbb").returncode == 0
+    assert "by A" in tree.committed()
+
+
+def test_a_writer_whose_commit_is_refused_is_told_how_to_keep_its_lines(tree):
+    """No commit records a claim, `--claim` neither, as in 0.1.2; the refusal says what does."""
+    tree.bash(B, by(3, "A"))      # A's change, as far as A knows
+    refused = tree.commit(A, "f.txt", claim=("f.txt",))
+    assert refused.returncode == 5 and "masons-mark claim <path> records that" in refused.stderr
+    tree.mm(A, "claim", "f.txt")
+    git(tree.path, "add", "f.txt")
+    assert tree.mm(B, "guard-staged").returncode == 1
+    assert tree.mm(A, "claim", "--from", "bbbbbbbb", "f.txt").returncode == 0
+    assert tree.commit(A, "f.txt").returncode == 0
