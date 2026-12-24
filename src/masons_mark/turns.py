@@ -541,7 +541,7 @@ def _shell_event(payload: dict, me: str, event: str, command: str, cwd: str) -> 
         if repo is None or (event != "PreToolUse" and not active(repo)):
             continue
         reach = shell.reach(command, cwd, str(repo))
-        call = {**_new_call(payload, me, reach.level, reach.names, reach.hints, edit=False), "restores": reach.restores}
+        call = _new_call(payload, me, reach.level, reach.names, reach.hints, edit=False)
         key = L._digest(me, call["id"] or command)
         if event == "PreToolUse":
             refusals.append(_before(repo, me, key, call, whole_tree=reach.whole_tree))

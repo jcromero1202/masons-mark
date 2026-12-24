@@ -3,95 +3,87 @@
 Turn-taking (``masons_mark.turns``) uses the answer for two things only: to stop a command
 before it writes a file another session is writing, and to leave a command that cannot have
 written a file out of the list of possible writers. Who wrote a file is decided from the
-disk, never from this text. The reader is a heuristic, and its default is "anything": a
-program it does not know may write any file.
+disk, never from this text. The default is "anything": a program it does not know, or text
+that ``masons_mark.lexer`` cannot divide for certain, may write any file.
 """
 
 from __future__ import annotations
 
 import os
 import re
-import shlex
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from itertools import islice
+from glob import glob
 from pathlib import Path
+
+from . import lexer
+from .lexer import LIVE, Command, hidden, shown
 
 READS, NAMED, ANYTHING = 0, 1, 2   # only reads; writes files the text names; may write any file
 MAX_SCRIPT_CHARS = 400_000
 
 #: Programs that leave repository files alone, apart from a redirect, which is read separately.
 READERS = frozenset("""
- [ [[ : . ag awk base64 basename break bzcat cat cd chmod cmp column comm continue curl cut date
+ [ [[ : ag awk base64 basename break bzcat cat cd cmp column comm continue curl cut date
  declare df diff dig dirname docker done du echo egrep esac exit export false fgrep fi file fold free
  gawk getent gh grep gzip head hostname id ip journalctl jq kill less local ls lsof masons-mark
- md5sum mkdir mktemp more mypy nl nproc od paste pgrep ping pkill podman printf ps psql pwd pyflakes
+ md5sum mkdir mktemp more mypy nl nproc od paste pgrep ping pkill podman popd printf ps psql pushd pwd pyflakes
  pyright pytest read readlink realpath return rev rg rmdir seq set sha1sum sha256sum shasum shift
- sleep sort source ssh stat strings sw_vers systemctl tac tail test tmux top tr trap true tsc type
+ sleep sort source . ssh stat strings sw_vers systemctl tac tail test tmux top tr trap true tsc type
  ulimit umask uname uniq unset uptime wait wc which whoami yq zcat zgrep
 """.split())
 #: How some of them do write files after all.
-READER_WRITES = {
-    "awk": r"\s-i\s*inplace|print[^;}]*>", "gawk": r"\s-i\s*inplace|print[^;}]*>", "yq": r"\s(?:-\w*i|--inplace)", "tsc": r"^(?!.*--noEmit)",
-    "curl": r"\s(?:-\w*O|--remote-name)", "gzip": r"^(?!.*\s-\w*[clt])", "gh": r"\s(?:checkout|clone|download|sync)\b",
-    "docker": r"\s(?:run|exec|compose|cp|build|start)\b", "podman": r"\s(?:run|exec|compose|cp|build|start)\b"}
+READER_WRITES = {name: re.compile(how) for names, how in {
+    "yq": r"\s(?:-\w*i|--inplace)", "tsc": r"^(?!.*--noEmit)", "gzip": r"^(?!.*\s-\w*[clt])",
+    "gh": r"\s(?:checkout|clone|download|sync)\b", "docker podman": r"\s(?:run|exec|compose|cp|build|start)\b",
+    "source .": r"^\S+\s(?!\S*(?:venv/bin/activate|\.env)$)", "trap": r"^\S+\s+[^-\s]", "diff": r"\s--output",
+    "psql": r"\s(?:-\w*[oL]|--output|--log-file)|\\(?:o|g|copy|w)\b", "uniq": r"\s[^-\s]\S*\s+[^-\s]",
+    "tmux": r"^\S+\s+(?!ls$|list-|capture-pane|display|has-session|show)"}.items() for name in names.split()}
+_AWK_WRITES = re.compile(r"\s-\w*[if]|\bsystem\s*\(|inplace")
 #: Python modules run with `python -m` that leave repository files alone.
 READER_MODULES = frozenset({"pytest", "unittest", "json.tool", "py_compile", "pyflakes", "mypy", "site",
-                            "timeit", "masons_mark", "compileall"})
-WRITERS = frozenset({"sed", "gsed", "perl", "tee", "truncate", "rm", "cp", "mv", "touch", "ln", "install",
-                     "patch", "rsync", "dd"})
-#: Writers whose last argument alone is the file they write.
-LAST_ARGUMENT = frozenset({"cp", "ln", "install", "rsync"})
+                            "masons_mark", "compileall"})
+WRITERS = frozenset({"tee", "truncate", "rm", "cp", "mv", "touch", "ln", "install", "chmod"})
+#: Writers whose last argument alone is the file they write, or the folder they write into.
+COPIERS = frozenset({"cp", "mv", "ln", "install"})
+_COPY_OPTION = re.compile(r"-[aCDdfHiLnPpRrsuvx]+|-m|--(?:archive|force|no-clobber|preserve\S*|recursive|symbolic|update|verbose|mode=\S+)")
+#: Writers that change what a link points at, not the link.
+THROUGH_LINKS = frozenset({"tee", "truncate", "touch", "cp", "install", "chmod"})
 GIT_READERS = frozenset("""
  add archive blame branch bundle cat-file check-ignore commit config describe diff fetch for-each-ref
  grep hash-object log ls-files ls-remote ls-tree merge-base push read-tree reflog remote rev-list
  rev-parse shortlog show status tag worktree
 """.split())
 #: Words that only run what follows them.
-KEYWORDS = frozenset({"(", "{", "!", "if", "then", "elif", "else", "do", "while", "until", "time", "nice",
+KEYWORDS = frozenset({"{", "!", "if", "then", "elif", "else", "do", "while", "until", "time", "nice",
                       "timeout", "env", "command", "exec", "sudo", "nohup", "setsid", "stdbuf", "uv", "uvx",
                       "run", "npx", "poetry", "pipenv"})
-TAKES_VALUE = frozenset({"--project", "--with", "--directory", "--group", "--python", "-u", "-n", "-k", "-s"})
+TAKES_VALUE = frozenset({"--project", "--with", "--group", "--python", "--extra", "-u"})
+_SKIP_WORD = re.compile(r"\w+=.*|-?\d+[smh]?|--?\w[\w-]*(?:=\S*)?|}", re.DOTALL)
+_CLUSTER = {"curl": re.compile(r"-[0-9#aBfgGiIjkLlnNpqRsSvZ]*([oODcKJ])(.*)", re.DOTALL),
+            "sort": re.compile(r"-[bdfghiMnRrVcCmsuz]*(o)(.*)", re.DOTALL)}
+_CURL_WRITES = re.compile(r"--(?:remote-|dump-header|cookie-jar|trace|stderr|config|output-dir|etag-save|libcurl|hsts|alt-svc)")
 
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(.*?)\n?[ \t]*(?<![^\n\t ])\2[ \t]*(?=\n|$)", re.DOTALL)
-#: `cat > file <<'END'`: how it writes, the file, the quote, the end word, the rest of the line, the text.
-_WRITTEN = re.compile(r"(?:cat|tee)\s*(>{0,2})\s*['\"]?([^\s'\"<>|;&]+)['\"]?\s*<<-?\s*(['\"]?)(\w+)\3([^\n]*)\n"
-                      r"(.*?)\n[ \t]*\4[ \t]*(?=\n|$)", re.DOTALL)
-_SINGLE_QUOTED = re.compile(r"""(?P<keep>"(?:\\.|[^"\\])*"|\\.)|'[^']*'""", re.DOTALL)
+#: A `sed` script that writes a file or runs a command, and a `perl` one that may.
+_SED_WRITES = re.compile(r"(?:^|[\s;{}!$/\d])[wWe](?:\s|$)|[/|,#:@][gpiIm\d]*[we][gpiIm\d]*(?:\s|;|}|$)")
+_PERL_WRITES = re.compile(r"\b(?:open|unlink|rename|system|exec|link|symlink|truncate|sysopen|require|do|eval|use|qx|utime)\b"
+                          r"|`|[/|,#}]\w*e\w*\s*(?:;|}|$)")
 _PATH_IN_CODE = re.compile(r"(?<=['\"])[\w.@+/-]{3,300}(?=['\"])")
-_QUOTED = r"""\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"|\\."""
-_NAME = rf"(?:{_QUOTED}|[^\s'\"\\|;&<>()$]|\$(?!'))+"   # one word that may be a file name, quotes and all
-#: `keep` is quoted text, where neither a `#` nor a `>` means anything to the shell.
-_COMMENT = re.compile(rf"(?P<keep>{_QUOTED})|(?<![^\s;|&()])#[^\n]*", re.DOTALL)
-_REDIRECT = re.compile(rf"(?P<keep>{_QUOTED})|(?:(?<!\S)\d+)?(?<!>)>(?:>|\||&(?!\s*[\d-]))?[ \t]*(?P<to>{_NAME})", re.DOTALL)
-_INPUT = re.compile(rf"(?P<keep>{_QUOTED})|(?:(?<!\S)\d+)?<{{1,3}}[ \t]*{_NAME}", re.DOTALL)
-_OUTPUT = re.compile(rf"\s(?:-\w*o|--output)(?:[ =]\s*|(?=\S))({_NAME})", re.DOTALL)
-MAX_INSIDE = 200   # more `$(...)` than this in one command are not read
-_UNREADABLE = re.compile(r"[$*?`\[{]")   # the shell turns these into something else
-_PIECE = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^;|&\n'"\\])+""", re.DOTALL)
-_WORD = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+""", re.DOTALL)
-_ASSIGN = re.compile(r"(?:^|[;&\n(])\s*(?:export\s+)?(\w+)=(?:([^\s'\"$`;&|()\\]+)|(['\"])([^'\"$`\\\n]+)\3)(?=[\s;&)]|$)")
-_CD = re.compile(rf"^\s*cd\s+({_NAME})\s*(?:&&|;|\n)", re.DOTALL)
 #: A quoted name with a suffix that `_PATH_IN_CODE` does not take: one with a space, or put together.
 _ODD_PATH = re.compile(r"""(['"])(?=[^'"\n]*[^'"\n\w.@+/-])[^'"\n]*\.\w{1,8}\1""")
-_SKIP_WORD = re.compile(r"\w+=.*|-?\d+[smh]?|--?\w[\w-]*(?:=\S*)?|[)}]+", re.DOTALL)
-_CODE_READ_OPEN = re.compile(r"open\([^)\n]*,\s*(?:mode=)?['\"]rb?t?['\"]")
-_CODE_WRITES = re.compile(r"write_text|write_bytes|\.write\(|\.writelines\(|\.touch\(|\.unlink\(|\.rename\(|\.rmdir\("
-                          r"|os\.(?:remove|replace|rename|unlink|truncate)|json\.dump\("
-                          r"|open\([^)\n]*,\s*(?:mode=)?['\"][rwax]b?\+?t?['\"]")
+_CODE_READ_OPEN = re.compile(r"(?<!\.)\bopen\((?:[^()\n,]|\([^()\n]*\))*(?:,\s*(?:mode=)?['\"]r[bt]?['\"]|,\s*(?:encoding|errors|newline)=[^,()\n]+)*\)"
+                             r"|\.open\((?:\s*(?:mode=)?['\"]r[bt]?['\"])?(?:,?\s*(?:encoding|errors|newline)=[^,()\n]+)*\)")
+_CODE_WRITES = re.compile(r"write_text|write_bytes|\.write\(|\.writelines\(|\.touch\(|\.unlink\(|\.rename\(|\.rmdir\(|\.chmod\("
+                          r"|os\.(?:remove|replace|rename|unlink|truncate|chmod)|\bdump\(|\bopen\(")
 _CODE_FINDS = re.compile(r"sys\.argv|\bglob\(|iterdir\(|\.walk\(|listdir\(|scandir\(|import_module\(|environ|\binput\(")
-_CODE_RUNS = re.compile(r"subprocess|os\.system|os\.exec|os\.spawn|os\.popen|Popen|runpy|shutil|\bexec\(|\beval\(|__import__")
+_CODE_RUNS = re.compile(r"subprocess|os\.system|os\.exec|os\.spawn|os\.popen|os\.(?:sym)?link|os\.open|Popen|runpy|shutil|\bexec\(|\beval\("
+                        r"|__import__|symlink_to|hardlink_to|fileinput|sqlite3|ZipFile|extract(?:all)?\(|urlretrieve|savefig|\.save\("
+                        r"|\.to_(?:csv|json|excel|parquet)\(|\.replace\((?:[^,()\n]|\([^()\n]*\))*\)")
 _CODE_IMPORT = re.compile(r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import|import[ \t]+([\w., \t]+))|;[ \t]*(?:from|import)[ \t]+([\w.]+)", re.M)
-_WHOLE_TREE = re.compile(
-    r"\bgit\s+(?:-\S+\s+)*(?:stash(?!\s+(?:list|show|drop|pop|apply|branch)\b)|reset\s+--(?:hard|merge|keep)"
-    r"|clean\s+-\w*f|checkout\s+(?:-f\s+)?(?:--\s+)?\.(?:\s|$)|restore\s+(?:-\S+\s+)*\.(?:\s|$))")
-#: A command that does nothing but bring stashed changes back.
-_UNSTASH = re.compile(r"\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?git\s+stash\s+(?:pop|apply)(?:\s+(?:-q|--quiet|--index|[\w@{}.]+))*\s*")
-_HIDE = {ord(c): 0xE000 + i for i, c in enumerate("*?[{$`")}   # to characters that no name has
-_HIDE_GLOBS = {ord(c): _HIDE[ord(c)] for c in "*?[{"}           # `$` and a backtick still work in double quotes
-_SHOW = {hidden: sign for sign, hidden in _HIDE.items()}
-_ROOT = "@checkout@"   # stands for the repository's absolute path, whose own characters must not be read
+_WHOLE_TREE = re.compile(r"(?:stash(?!\s+(?:list|show|drop|pop|apply|branch)\b)|reset\s+--(?:hard|merge|keep)"
+                         r"|clean\s+-\w*f|checkout\s+(?:-f\s+)?(?:--\s+)?\.(?:\s|$)|restore\s+(?:-\S+\s+)*\.(?:\s|$))")
+_ROOT = "@checkout@"   # stands for the repository's absolute path in code, whose own characters must not be read
 
 
 @dataclass
@@ -100,14 +92,17 @@ class Reach:
     names: set[str] = field(default_factory=set)   # repository-relative files or folders it writes
     hints: set[str] = field(default_factory=set)   # folders a script mentions: a possible writer, never a reason to refuse
     whole_tree: bool = False                       # `git stash`, `git reset --hard` and the like
-    restores: bool = False                         # only `git stash pop`: it writes what somebody wrote before
 
 
-def relative(path: str, cwd: str, root: str) -> str | None:
-    """`path` as a repository-relative name, or None when it lies outside the repository. The
-    last component is not followed, so a symlink is itself and not what it points at."""
-    full = os.path.normpath(os.path.join(cwd or root, os.path.expanduser(_seen(path))))
-    full = os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full))
+def _full(path: str, cwd: str) -> str:
+    """The absolute path. Folders are followed, the last component is not: a link is itself and
+    not what it points at."""
+    full = os.path.join(cwd, os.path.expanduser(path)).rstrip("/") or "/"
+    head, tail = os.path.split(full)
+    return os.path.realpath(full) if tail in ("", ".", "..") else os.path.join(os.path.realpath(head), tail)
+
+
+def _within(full: str, root: str) -> str | None:
     real_root = os.path.realpath(root)
     if full == real_root or not full.startswith(real_root + os.sep):
         return None
@@ -115,44 +110,9 @@ def relative(path: str, cwd: str, root: str) -> str | None:
     return None if rel == ".git" or rel.startswith(".git" + os.sep) else rel
 
 
-def _literal(m: re.Match[str]) -> str:
-    """Quoted text, with the signs that mean nothing to the shell in there put out of sight."""
-    text = m[0]
-    if text[0] == "$":
-        return text
-    return text.translate(_HIDE_GLOBS if text[0] == '"' else _HIDE)
-
-
-def _seen(name: str) -> str:
-    """A name with the signs that `_literal` hid."""
-    return name.translate(_SHOW)
-
-
-def _plain(word: str, cwd: str, root: str) -> str:
-    """A word as the program gets it, without the quotes and backslashes the shell removes. What
-    `_UNREADABLE` still finds in it, the shell turns into something else; `_seen` gives the real name."""
-    if re.search(r"['\"\\]", word):
-        word = re.sub(_QUOTED, _literal, word, flags=re.DOTALL)
-        try:
-            word = " ".join(shlex.split(word))
-        except ValueError:
-            word = word.strip("'\"")
-    # `app/[slug]/page.tsx` without quotes means the file of that name, when there is one.
-    if "[" in word and os.path.lexists(os.path.join(cwd, os.path.expanduser(_seen(word).replace(_ROOT, root)))):
-        word = word.translate(_HIDE_GLOBS)
-    return word
-
-
-def _first_cd(command: str, cwd: str) -> str:
-    start = _CD.match(command)
-    folder = _plain(start[1], cwd, cwd) if start else ""
-    return "" if _UNREADABLE.search(folder) else _seen(folder)
-
-
-def start_dir(command: str, cwd: str) -> str:
-    """Where a command that opens with `cd <folder> &&` does its work."""
-    folder = _first_cd(command, cwd)
-    return os.path.join(cwd, os.path.expanduser(folder)) if folder else cwd
+def relative(path: str, cwd: str, root: str) -> str | None:
+    """`path` as a repository-relative name, or None when it lies outside the repository."""
+    return _within(_full(path, cwd or root), root)
 
 
 def covers(name: str, rel: str) -> bool:
@@ -160,27 +120,87 @@ def covers(name: str, rel: str) -> bool:
     return rel == name or rel.startswith(name.rstrip("/") + "/")
 
 
+def _settled(word: str, cwd: str) -> str:
+    """`app/[slug]/page.tsx` without quotes means the file of that name when the pattern fits nothing."""
+    if "[" in word and not re.search(r"[$*?`{]", word):
+        name = os.path.join(cwd, os.path.expanduser(word))
+        if not glob(shown(name)) and os.path.lexists(shown(name)):
+            return lexer.without_globs(word)
+    return word
+
+
+def _start(commands: Sequence[Command], cwd: str) -> tuple[Command | None, str]:
+    """The `cd` a command opens with, and the folder everything after it runs in."""
+    for n, c in enumerate(commands):
+        if c.outputs:
+            break   # they are written in the old folder
+        if c.top and c.words[:1] == ["cd"] and c.after in ("&&", ";", "\n", "||", ""):
+            to = _settled(c.words[-1], cwd) if len(c.words) == 2 else "$"
+            if next((d.after for d in commands[n:] if d.top and d.after not in ("&&", "||", "|", "|&")), "") == "&":
+                break   # the whole line runs in the background, its `cd` as well
+            folder = os.path.normpath(os.path.join(cwd, os.path.expanduser(shown(to))))
+            return (c, folder) if to != "-" and not LIVE.search(to) and os.path.isdir(folder) else (None, cwd)
+        if c.words[:1] != ["set"] and not (c.top and all(re.match(r"(?:\w+=|export$)", w) for w in c.words)):
+            break
+    return None, cwd
+
+
+def start_dir(command: str, cwd: str) -> str:
+    """Where a command that opens with `cd <folder> &&` does its work."""
+    return _start(lexer.read(command) or (), cwd)[1]
+
+
 class _Reader:
-    def __init__(self, cwd: str, root: str) -> None:
-        self.cwd, self.root = cwd or root, root
-        self.scripts: dict[str, str] = {}   # files this command writes itself, and then may run
+    def __init__(self, cwd: str, root: str, moves: bool) -> None:
+        self.cwd, self.root = cwd, root
+        self.moves = moves   # it changes folder midway, so a relative name is not where it seems to be
+        self.level, self.names, self.hints, self.whole_tree = READS, set(), set(), False
+        self.scripts: dict[str, str | None] = {}   # files this command writes itself, and then may run
+        self.links: set[str] = set()               # names that this command may turn into links
 
-    def plain(self, word: str) -> str:
-        return _plain(word, self.cwd, self.root)
+    # ── names ────────────────────────────────────────────────────────────
 
-    def outside(self, name: str) -> bool:
+    def lost(self, word: str) -> bool:
+        return self.moves and not word.startswith(("/", "~"))
+
+    def outside(self, word: str) -> bool:
         """An absolute path that is certainly not in the repository, variables and all."""
-        fixed = _UNREADABLE.split(name, maxsplit=1)[0]
-        return (fixed.startswith("/") and ".." not in name and not self.root.startswith(fixed)
-                and relative(fixed.rstrip("/") + "/x", self.cwd, self.root) is None)
+        fixed = shown(LIVE.split(word, maxsplit=1)[0])
+        if not fixed.startswith("/") or ".." in word:
+            return False
+        head, tail = os.path.split(fixed)
+        full, root = os.path.join(os.path.realpath(head), tail), os.path.realpath(self.root)
+        if fixed == word:
+            return _within(_full(fixed, "/"), self.root) is None
+        return not root.startswith(full) and not full.startswith(root + os.sep)
 
-    def code(self, text: str) -> int:
+    def write(self, words: Iterable[str], through: bool = False) -> None:
+        """These files, or everything in these folders, are written."""
+        for word in words:
+            word = _settled(word, self.cwd)
+            if LIVE.search(word) or self.lost(word):
+                self.level = self.level if self.outside(word) else ANYTHING
+                continue
+            full, root = _full(shown(word), self.cwd), os.path.realpath(self.root)
+            self.scripts[full] = None   # not read here, and it may run
+            if any(covers(link, full) and (through or link != full) for link in self.links):
+                self.level = ANYTHING
+            for path in {full, os.path.realpath(full)} if through else {full}:
+                if (root + os.sep).startswith(path.rstrip("/") + os.sep):
+                    self.level = ANYTHING
+                elif rel := _within(path, self.root):
+                    self.names.add(rel)
+                    self.level = max(self.level, NAMED)
+
+    # ── code ─────────────────────────────────────────────────────────────
+
+    def judge(self, text: str) -> int:
         """What Python text can do to files."""
-        if _CODE_RUNS.search(text) or self._imports_local(text):
+        if len(text) > MAX_SCRIPT_CHARS or _CODE_RUNS.search(text) or self._imports_local(text):
             return ANYTHING
         if not _CODE_WRITES.search(_CODE_READ_OPEN.sub("", text)):
             return READS
-        return ANYTHING if _CODE_FINDS.search(text) or _ODD_PATH.search(text) else NAMED
+        return ANYTHING if self.moves or _CODE_FINDS.search(text) or _ODD_PATH.search(text) else NAMED
 
     def _imports_local(self, text: str) -> bool:
         """Whether the code imports a module of this repository, which may do the writing."""
@@ -197,232 +217,306 @@ class _Reader:
                         return True
         return False
 
-    def script(self, name: str) -> int:
-        """A script on disk: it only reads, or it may write anything (its arguments are unknown)."""
-        if not name.endswith(".py"):
-            return ANYTHING
-        try:
-            with open(os.path.join(self.cwd, os.path.expanduser(_seen(name))), encoding="utf-8") as handle:
-                text = handle.read(MAX_SCRIPT_CHARS + 1)
-        except (OSError, ValueError):
-            return ANYTHING
-        return READS if len(text) <= MAX_SCRIPT_CHARS and self.code(text) == READS else ANYTHING
+    def python_text(self, text: str, known: bool) -> None:
+        """Python text that this command holds itself, with the paths it names."""
+        level = self.judge(text) if known else ANYTHING
+        if level == READS or len(text) > MAX_SCRIPT_CHARS:
+            self.level = max(self.level, level)
+            return
+        if _CODE_WRITES.search(_CODE_READ_OPEN.sub("", text)) or re.search(r"\bexec\(\s*open", text):
+            # Which of the paths in the text it writes cannot be known, so all of them count.
+            for spelling in sorted({self.root, os.path.realpath(self.root)}, key=len, reverse=True):
+                text = text.replace(spelling + "/", _ROOT + "/")
+            paths, files = set(_PATH_IN_CODE.findall(text)), False
+            for path in paths:
+                real = path.replace(_ROOT, self.root)
+                rel = None if self.lost(real) else relative(real, self.cwd, self.root)
+                if rel and os.path.isdir(os.path.join(self.root, rel)):
+                    self.hints.add(rel)
+                elif rel and (Path(rel).suffix or "/" in path or os.path.isfile(os.path.join(self.root, rel))):
+                    files = True
+                    self.write([hidden(real)], through=True)
+            if not files and not any(p.startswith("/") for p in paths):
+                level = ANYTHING   # it writes and names no file: the path is put together while it runs
+        self.level = max(self.level, level)
 
-    def piece(self, piece: str, bodies: list[str]) -> tuple[int, set[str]]:
-        """One simple command: what it can do, and the files it names for that."""
-        words = _words(piece)
-        if not words or words[0] in ("for", "case", "function", "select") or words[0].startswith("#"):
-            return READS, set()
-        program = words[0].strip("'\"").rsplit("/", 1)[-1]
-        rest = [w for w in words[1:] if not re.match(r"\d*[<>]", w)]
-        plain = [self.plain(w) for w in rest if not w.startswith("-")]
-        if program == "xargs":
-            level, _ = self.piece(" ".join(rest), bodies)
-            return (ANYTHING if level else READS), set()   # which files, only its input knows
-        if program == "tar":
-            into = re.search(r"\s(?:-C|--directory)[ =]?['\"]?([^\s'\"]+)", piece)
-            unpacks = re.search(r"\s-?-?(?!C)\w*x", piece)
-            return (ANYTHING if unpacks and not (into and self.outside(into[1])) else READS), set()
-        if program in ("bash", "sh", "node") and rest[:1] in (["-n"], ["--check"]):
-            return READS, set()
-        if program in ("bash", "sh", "zsh", "dash") and len(rest) > 1 and re.fullmatch(r"-[a-z]*c", rest[0]):
-            inner = rest[1][1:-1] if rest[1][:1] in ("'", '"') else rest[1]
-            seen = reach(inner.replace('\\"', '"') if rest[1][:1] == '"' else inner, self.cwd, self.root)
-            return seen.level, {os.path.join(self.root, n).translate(_HIDE) for n in seen.names | seen.hints}
-        if program == "find":
-            return (ANYTHING if re.search(r"-delete|-exec|-ok|-fprint|-fls", piece) else READS), set()
-        if program in ("curl", "sort") and (to := _OUTPUT.search(piece)):
-            name = self.plain(to[1])
-            return (READS, set()) if self.outside(name) else (ANYTHING if _UNREADABLE.search(name) else NAMED, {name})
-        if program in READERS:
-            return (ANYTHING if re.search(READER_WRITES.get(program, r"(?!)"), piece) else READS), set()
-        if program == "git":
-            return self._git(plain, piece)
-        if program == "ruff":
-            fixes = plain[:1] == ["format"] and "--check" not in rest or "--fix" in rest
-            return (ANYTHING, set(plain[1:])) if fixes else (READS, set())
-        if program in ("cargo", "go") and plain[:1] and plain[0] in ("test", "build", "check", "vet", "clippy") \
-                and "--fix" not in rest:
-            return READS, set()
-        if program in ("sed", "gsed", "perl") and not any(
-                re.fullmatch(r"-\w*i\S*|--in-place\S*", w) for w in rest):
-            return READS, set()
-        if program in WRITERS:
-            if program in ("patch", "rsync", "dd"):
-                return ANYTHING, set()
-            if program in ("sed", "gsed", "perl"):
-                if not (plain := self._edited(rest)):
-                    return ANYTHING, set()
-                if any(re.match(r"-\w*?i.|--in-place=", w) and not re.fullmatch(r"-\w*i", w) for w in rest):
-                    return ANYTHING, set(plain)   # and a backup beside each of them
-            if program in ("cp", "mv", "ln", "install") and any(re.match(r"-\w*t|--target-dir", w) for w in rest):
-                return ANYTHING, set()
-            if any(_UNREADABLE.search(w) and not self.outside(w)
-                   for w in (plain[-1:] if program in LAST_ARGUMENT else plain)):
-                return ANYTHING, set()
-            return NAMED, self._written(program, plain)
-        if re.fullmatch(r"python[\d.]*", program):
-            return self._python(piece, rest, bodies)
-        return ANYTHING, set()
-
-    def _edited(self, rest: list[str]) -> list[str]:
-        """The files `sed -i` and `perl -i` change: not their script, which may hold anything."""
-        files, given, skip = [], False, False
-        for word in rest:
-            if skip:
-                skip = False
-            elif re.fullmatch(r"-(?!M|\w*i)\w*[ef]|--expression|--file", word):
-                given = skip = True
-            elif word.startswith("-"):
-                given = given or bool(re.match(r"-e.|--(?:expression|file)=", word))
-            elif name := self.plain(word):
-                files.append(name)
-        return files if given else files[1:]
-
-    def _written(self, program: str, plain: list[str]) -> set[str]:
-        """The files a writer's arguments name. Copying or moving into a folder writes that one
-        file in it, not everything the folder holds."""
-        if program == "ln" and len(plain) == 1:
-            return {os.path.basename(plain[0].rstrip("/"))}
-        if program not in ("cp", "ln", "install", "mv") or len(plain) < 2:
-            return set(plain[-1:] if program in LAST_ARGUMENT else plain)
-        *sources, target = plain
-        if os.path.isdir(os.path.join(self.cwd, os.path.expanduser(_seen(target)))):
-            into = {os.path.join(target, os.path.basename(s.rstrip("/"))) for s in sources}
+    def script(self, word: str) -> None:
+        """A script it runs. Its arguments are not known to it, so one on disk that writes may write anything."""
+        full = _full(shown(word), self.cwd)
+        if LIVE.search(word) or self.lost(word):
+            self.level = ANYTHING
+        elif written := [k for k in self.scripts if covers(k, full)]:   # what is on disk now is not what will run
+            text = self.scripts[full] if written == [full] else None
+            self.python_text(text or "", text is not None)
         else:
-            into = {target}
-        return into | (set(sources) if program == "mv" else set())
+            try:
+                with open(full, encoding="utf-8") as handle:
+                    text = handle.read(MAX_SCRIPT_CHARS + 1)
+            except (OSError, ValueError):
+                text = "exec("
+            self.level = max(self.level, READS if full.endswith(".py") and self.judge(text) == READS else ANYTHING)
 
-    def _git(self, plain: list[str], piece: str) -> tuple[int, set[str]]:
-        if there := re.search(rf"\sgit\s+-C\s+({_NAME})", " " + piece):
-            inner = self.plain(there[1])
-            folder = os.path.join(self.cwd, os.path.expanduser(inner))
-            if "$" not in folder and relative(folder + "/x", self.cwd, self.root) is None:
-                return READS, set()   # another repository
-            plain = [*plain[1:2], *(os.path.join(inner, n) for n in plain[2:])]
-        verb, names = (plain[0], plain[1:]) if plain else ("", [])
-        if verb in GIT_READERS or not verb or (verb == "stash" and names[:1] in (["list"], ["show"], ["drop"])):
-            return READS, set()
-        if verb in ("mv", "rm") or (verb in ("restore", "checkout") and " -- " in piece):
-            return (ANYTHING if any(_UNREADABLE.search(n) for n in names) else NAMED), set(names)
-        return ANYTHING, set()
+    # ── commands ─────────────────────────────────────────────────────────
 
-    def _python(self, piece: str, rest: list[str], bodies: list[str]) -> tuple[int, set[str]]:
-        kept, skip = [], False
-        for word in rest:
-            if skip or word in ("-W", "-X"):
-                skip = not skip
-                continue
-            kept.append(word)
-        if "-c" in kept:
-            return self.code(piece.split("-c", 1)[1].strip().strip("'\"")), set()
-        if "-m" in kept:
-            module = (kept[kept.index("-m") + 1:] or [""])[0]
-            return (READS if module in READER_MODULES else ANYTHING), set()
-        plain = [self.plain(w) for w in kept if not w.startswith("-")]
-        if plain and plain[0] in self.scripts:   # what is on disk now is not what will run
-            return self.code(self.scripts[plain[0]]), set()
-        if plain:
-            return self.script(plain[0]), set()
-        return max((self.code(b) for b in bodies), default=ANYTHING), set()
+    def command(self, c: Command, fed: Command | None) -> None:
+        """One simple command. `fed`: the one whose output it reads."""
+        words = _words(c.words)
+        self.write(c.outputs, through=True)
+        if c.documents and len(c.outputs) + len(words) == 2 and not c.appends and words[0] in ("cat", "tee"):
+            to = _settled((c.outputs or words[1:])[0], self.cwd)
+            if not (LIVE.search(to) or self.lost(to)) and len(c.documents) == 1:
+                if words[0] == "tee":
+                    self.write([to], through=True)
+                text, known = c.documents[0]
+                self.scripts[_full(shown(to), self.cwd)] = text if known else None
+                return
+        if not words or words[0] in ("for", "case", "select"):
+            return
+        if c.words[:1] == ["command"] and c.words[1:2] in (["-v"], ["-V"]):
+            return
+        self.program(words, c, fed)
+
+    def program(self, words: list[str], c: Command, fed: Command | None) -> None:
+        name, rest = words[0], words[1:]
+        if LIVE.search(name) and name not in ("[", "[["):
+            self.level = ANYTHING
+            return
+        if "/" in name:
+            if not (self.outside(name) or re.search(r"venv/bin/[^/]+$|node_modules/\.bin/[^/]+$", name)):
+                self.level = ANYTHING   # a script or a program of the repository
+                return
+            name = name.rsplit("/", 1)[-1]
+        text = " ".join([name, *map(shown, rest)])
+        plain = _arguments(rest)
+        if name == "xargs":   # which files, only its input knows
+            inner = _Reader(self.cwd, self.root, self.moves)
+            if inside := _words(rest):
+                inner.program(inside, Command(), None)
+            self.level = max(self.level, ANYTHING if inner.level else READS)
+        elif name == "tar":
+            self.tar(rest)
+        elif name in ("bash", "sh", "node") and rest[:1] in (["-n"], ["--check"]):
+            pass
+        elif name in ("bash", "sh", "zsh", "dash") and len(rest) > 1 and re.fullmatch(r"-[a-z]*c", rest[0]):
+            self.shell_text(rest[1])
+        elif name == "find":
+            if re.search(r"-delete|-exec|-ok|-fprint|-fls", text):
+                self.level = ANYTHING
+        elif name in ("curl", "sort"):
+            self.outputs_of(name, rest)
+        elif name in ("awk", "gawk"):
+            prints = any(re.search(r"print.*[>|]", part, re.DOTALL) for part in re.split(r"[;}]", text) if "print" in part)
+            if prints or _AWK_WRITES.search(text):
+                self.level = ANYTHING
+        elif name == "mktemp":
+            if not all(self.outside(w) for w in plain):
+                self.level = ANYTHING
+        elif name in READERS:
+            if name in READER_WRITES and READER_WRITES[name].search(text):
+                self.level = ANYTHING
+        elif name == "git":
+            self.git(rest)
+        elif name == "ruff":
+            if plain[:1] == ["format"] and "--check" not in rest or "--fix" in rest:
+                self.write(w for w in plain[1:])
+                self.level = ANYTHING
+        elif name in ("cargo", "go") and plain[:1] and plain[0] in ("test", "build", "check", "vet", "clippy") \
+                and "--fix" not in rest:
+            pass
+        elif name in ("sed", "gsed", "perl"):
+            self.edit(name, rest)
+        elif name in WRITERS and plain:
+            if name in COPIERS:
+                self.copy(name, rest, plain)
+            else:
+                self.write(plain[name == "chmod":], through=name in THROUGH_LINKS)
+        elif re.fullmatch(r"python[\d.]*", name):
+            self.python(rest, c, fed)
+        else:
+            self.level = ANYTHING
+
+    def shell_text(self, word: str) -> None:
+        if LIVE.search(re.sub(r"[*?\[{]", "", word)) or self.moves:
+            self.level = ANYTHING
+            return
+        seen = reach(shown(word), self.cwd, self.root)
+        self.level = max(self.level, seen.level)
+        self.names |= seen.names
+        self.hints |= seen.hints
+        self.whole_tree = self.whole_tree or seen.whole_tree
+
+    def tar(self, rest: list[str]) -> None:
+        mode, into, archive = "", "", ""
+        for n, word in enumerate(rest):
+            after = "".join(rest[n + 1:n + 2])
+            if word in ("-C", "--directory"):
+                into = after
+            elif m := re.fullmatch(r"--directory=(.+)|-C(.+)", word, re.DOTALL):
+                into = m[1] or m[2]
+            elif m := re.fullmatch(r"-?([a-zA-Z]+)", word) if not n or word.startswith("-") else None:
+                mode += m[1]
+                archive = after if word.endswith("f") else archive
+            elif word.startswith("--") and not re.match(r"--(?:exclude|strip-components|transform)=", word):
+                mode += "?"
+        if re.fullmatch(r"[tvzjJf]*t[tvzjJf]*", mode) or (archive == "-" and re.fullmatch(r"[cvzjJf]*c[cvzjJf]*", mode)):
+            return
+        if not self.outside(into if re.fullmatch(r"[xvzjJfpk]*x[xvzjJfpk]*", mode) else
+                            archive if re.fullmatch(r"[cvzjJfhp]*c[cvzjJfhp]*", mode) else ""):
+            self.level = ANYTHING
+
+    def outputs_of(self, name: str, rest: list[str]) -> None:
+        to, given = [], iter(rest)
+        for word in given:
+            if m := _CLUSTER[name].fullmatch(word):
+                if m[1] != "o":
+                    self.level = ANYTHING
+                else:
+                    to.append(m[2] or next(given, "$"))
+            elif word.startswith("--output"):
+                if not re.match(r"--output(?:=|$)", word):
+                    self.level = ANYTHING
+                else:
+                    to.append(word.partition("=")[2] or next(given, "$"))
+            elif name == "curl" and _CURL_WRITES.match(word):
+                self.level = ANYTHING
+        self.write((w for w in to if w != "-"), through=True)
+
+    def edit(self, name: str, rest: list[str]) -> None:
+        """`sed` and `perl`: with `-i` they write the files after their script, which itself may write others."""
+        scripts, files, given, unread, inside, backup = [], [], False, False, False, False
+        words = iter(rest)
+        for word in words:
+            if m := re.fullmatch(r"-(?!M|\w*i)\w*([ef])|--(expression|file)", word):
+                given, script = True, next(words, "$")
+                scripts.append(script)
+                unread = unread or "f" in (m[1], (m[2] or "")[:1])
+            elif m := re.fullmatch(r"-(?!M|\w*i)\w*e(.+)|--expression=(.*)", word, re.DOTALL):
+                given = True
+                scripts.append(m[1] or m[2])
+            elif word.startswith("--file"):
+                given = unread = True
+            elif re.fullmatch(r"-\w*i.*|--in-place.*", word, re.DOTALL):
+                inside = True
+                backup = backup or not re.fullmatch(r"-\w*i|--in-place", word)
+            elif word and not (word.startswith("-") and word != "-"):
+                files.append(word)
+        if not given:
+            scripts, files = files[:1], files[1:]
+            unread = unread or name == "perl"   # a file with the script
+            backup = backup or (inside and scripts[:1] != [] and scripts[0].startswith("."))
+        risky = _PERL_WRITES if name == "perl" else _SED_WRITES
+        if inside:
+            self.write(files)
+        if unread or backup or (inside and not files) or any("$" in s or "`" in s or risky.search(shown(s)) for s in scripts):
+            self.level = ANYTHING
+
+    def copy(self, name: str, rest: list[str], plain: list[str]) -> None:
+        """Copying or moving into a folder writes that one file in it, not everything the folder holds."""
+        if not all(_COPY_OPTION.fullmatch(w) for w in rest if w.startswith("-") and w not in ("-", "--")):
+            self.level = ANYTHING
+            return
+        if name == "ln" and any("$" in w for w in plain[:-1]):
+            self.level = ANYTHING   # an empty one is no argument, and then the last is not where it goes
+        if name == "ln" and len(plain) == 1:
+            plain = [*plain, "."]
+        *sources, target = plain
+        target = _settled(target, self.cwd)
+        if LIVE.search(target) or self.lost(target) or not os.path.isdir(_full(shown(target), self.cwd)):
+            written = [target]
+        else:
+            bases = [os.path.basename(_settled(s, self.cwd).rstrip("/")) for s in sources]
+            written = [os.path.join(target, b) if b not in ("", ".", "..") else target for b in bases]
+        self.write(written, through=name in THROUGH_LINKS)
+        if name == "mv" or len(plain) < 2:
+            self.write(sources)
+        if name == "ln" or any(LIVE.search(s) or self.lost(s) or os.path.islink(_full(shown(s), self.cwd)) for s in sources):
+            self.links |= {_full(shown(w), self.cwd) for w in written}
+
+    def git(self, rest: list[str]) -> None:
+        cwd, known = self.cwd, True
+        while rest and rest[0].startswith("-"):
+            if rest[0] == "-C" and len(rest) > 1:
+                to = _settled(rest[1], cwd)
+                if self.outside(to):
+                    return   # another repository
+                known = known and not (LIVE.search(to) or self.lost(to))
+                cwd, rest = _full(shown(to), cwd), rest[2:]
+            elif rest[0] in ("-c", "--git-dir", "--work-tree"):
+                self.level = max(self.level, READS if rest[0] == "-c" else ANYTHING)
+                rest = rest[2:]
+            else:
+                rest = rest[1:]
+        if not rest or known and not (cwd == self.cwd or _full(cwd, "/") == os.path.realpath(self.root) or relative(cwd, "/", self.root)):
+            return   # another repository
+        verb, plain, text = rest[0], _arguments(rest[1:]), " ".join(map(shown, rest))
+        if known and _WHOLE_TREE.match(text) and (cwd != self.cwd or relative(os.path.join(cwd, "x"), "/", self.root)):
+            self.whole_tree = True
+        if verb in GIT_READERS or (verb == "stash" and plain[:1] in (["list"], ["show"], ["drop"])):
+            if "--output" in text or (verb in ("archive", "bundle", "read-tree") and re.search(r"\s(?:-\w*[ou]|create)", text)):
+                self.level = ANYTHING
+        elif not known:
+            self.level = ANYTHING
+        elif verb in ("mv", "rm") or (verb in ("restore", "checkout") and "--" in rest):
+            names = _arguments(rest[rest.index("--"):]) if "--" in rest else plain
+            before, self.cwd = self.cwd, cwd
+            if verb == "mv" and len(names) > 1:
+                self.copy("mv", [], names)
+            else:
+                self.write(names)
+            self.cwd = before
+        else:
+            self.level = ANYTHING
+
+    def python(self, rest: list[str], c: Command, fed: Command | None) -> None:
+        if rest in (["--version"], ["-V"]):
+            return
+        words = iter(rest)
+        for word in words:
+            if word in ("-W", "-X"):
+                next(words, "")
+            elif m := re.fullmatch(r"-[bBdEhiIOPqsSuvx]*([cm])(.*)", word, re.DOTALL):
+                given = m[2] or next(words, "$")
+                if m[1] == "c":
+                    self.python_text(shown(given), "$" not in given and "`" not in given)
+                elif given not in READER_MODULES or (given == "json.tool" and len(_arguments(list(words))) > 1):
+                    self.level = ANYTHING
+                return
+            elif word != "-" and not word.startswith("-"):
+                self.script(word)
+                return
+        texts = c.documents or (fed.documents if fed and fed.words == ["cat"] else [])
+        if len(texts) != 1:
+            self.level = ANYTHING
+        for text, known in texts:
+            self.python_text(text, known)
 
 
-def _words(piece: str) -> list[str]:
+def _arguments(words: list[str]) -> list[str]:
+    """The words that are no options."""
+    if "--" in words:
+        at = words.index("--")
+        return [*_arguments(words[:at]), *words[at + 1:]]
+    return [w for w in words if w == "-" or not w.startswith("-")]
+
+
+def _words(words: list[str]) -> list[str]:
     """The program and its arguments, without what merely runs it (`timeout 60 uv run python`)."""
-    words = [w.lstrip("(").rstrip(")") if w.endswith(")") and "(" not in w.lstrip("(") else w.lstrip("(")
-             for w in _WORD.findall(piece)]
-    if words and re.match(r"\w+=[\"']?\$\(", words[0]) and words[0].count("(") > words[0].count(")"):
-        words[0] = words[0].split("$(", 1)[1]   # `x=$(grep -c y z)`: the program is grep
-    while words and (words[0] in KEYWORDS or not words[0].strip("'\"") or _SKIP_WORD.fullmatch(words[0])):
-        if words.pop(0) in TAKES_VALUE and words:
-            words.pop(0)
-    return words
-
-
-def _substitutions(shell: str) -> Iterator[str]:
-    """The commands inside `$(...)` and backticks, nested ones too. Single quotes keep them from running."""
-    live = _SINGLE_QUOTED.sub(lambda m: m["keep"] or "''", shell)
-    yield from (m[1] for m in re.finditer(r"(?<!\\)`((?:\\.|[^`\\])*)`", live))
-    for start in re.finditer(r"(?<!\\)\$\((?!\()", live):
-        depth, end = 1, start.end()
-        while end < len(live) and depth:
-            depth += {"(": 1, ")": -1}.get(live[end], 0)
-            end += 1
-        yield live[start.end():end if depth else end - 1]
+    at = 0
+    while at < len(words) and (words[at] in KEYWORDS or not words[at] or _SKIP_WORD.fullmatch(words[at])):
+        at += 2 if words[at] in TAKES_VALUE else 1
+    return words[at:]
 
 
 def reach(command: str, cwd: str, root: str) -> Reach:
     """What `command`, run in `cwd`, can do to the repository at `root`."""
-    leading = bool(_first_cd(command, cwd or root))
-    cwd = start_dir(command, cwd or root)
-    reader = _Reader(cwd, root)
-    text = command
-    for spelling in sorted({root, os.path.realpath(root)}, key=len, reverse=True):
-        text = text.replace(spelling + "/", _ROOT + "/")
-    for name, bare, _, quoted in _ASSIGN.findall(text):
-        value = bare or quoted
-        text = re.sub(rf"\$(?:{name}\b|\{{{name}\}})", lambda _m, v=value: v, text)
-
-    found: set[str] = set()
-
-    def set_aside(m: re.Match[str]) -> str:
-        """Take a file the command writes itself out of the text, keeping what it says."""
-        quote = m.string[m.start(2) - 1]
-        name = reader.plain(quote + m[2] + quote if quote in "'\"" else m[2])
-        reader.scripts[name] = (reader.scripts.get(name, "") + "\n" if m[1] == ">>" else "") + m[6]
-        (found if m[1] or m[0].startswith("tee") else set()).add(name)
-        live = "" if m[3] else " ".join(f"$({c})" for c in islice(_substitutions(m[6]), MAX_INSIDE + 1))
-        return f"{m[5]}\n{live}\n"
-
-    text = _WRITTEN.sub(set_aside, text)
-    documents = list(_HEREDOC.finditer(text))
-    bodies = [m[4] for m in documents]
-    shell = _COMMENT.sub(lambda m: m["keep"] or "", _HEREDOC.sub(lambda m: m[3] + "\n", text))
-    unquoted = [m[4].replace("'", "") for m in documents if not m[1]]   # these run what they substitute
-    inside = list(islice(_substitutions("\n".join([shell, *unquoted])), MAX_INSIDE + 1))
-    if endless := len(inside) > MAX_INSIDE:
-        inside = []
-    redirects = [reader.plain(m["to"]) for part in (shell, *inside) for m in _REDIRECT.finditer(part) if m["to"]]
-    aside = list(found)
-    for target in redirects:
-        reader.scripts.setdefault(target, "exec()")   # rewritten in a way this cannot read, before it may run
-    found.update(redirects)
-    pieces = [p for part in (shell, *inside) for p in _PIECE.findall(
-        _INPUT.sub(lambda m: m["keep"] or " ", _REDIRECT.sub(lambda m: m["keep"] or " ", part)))]
-    # Where a redirect goes cannot be read when it hangs on a variable set elsewhere, and nothing
-    # can be read for certain when a quote has no partner.
-    level = ANYTHING if endless or any(_UNREADABLE.search(t) and not reader.outside(t.replace(_ROOT, root)) for t in (*aside, *redirects)) \
-        or re.search(r"['\"]", re.sub(_QUOTED, "", shell, flags=re.DOTALL)) else READS
-    for piece in pieces:
-        kind, names = reader.piece(piece.replace(_ROOT, root), bodies)
-        found |= {n.replace(root + "/", _ROOT + "/") for n in names}
-        level = max(level, kind)
-
-    def resolve(name: str) -> str | None:
-        if not name or _UNREADABLE.search(name):
-            return None
-        return relative(name.replace(_ROOT, root), root if name.startswith(_ROOT) else cwd, root)
-
-    if any(resolve(n) for n in found):
-        level = max(level, NAMED)
-    hints: set[str] = set()
-    ran = [text for path, text in reader.scripts.items() if sum(path in p for p in pieces)]
-    code = "\n".join([*bodies, *(p for p in pieces if " -c " in p), *ran])
-    if _CODE_WRITES.search(_CODE_READ_OPEN.sub("", code)) or re.search(r"\bexec\(\s*open", code):
-        # Which of the paths in the text it writes cannot be known, so all of them count.
-        named = {q: rel for q in _PATH_IN_CODE.findall(code) if (rel := resolve(q))}
-        folders = {q for q, rel in named.items() if os.path.isdir(os.path.join(root, rel))}
-        files = {q for q in named if q not in folders
-                 and (Path(q).suffix or "/" in q or os.path.isfile(os.path.join(root, named[q])))}
-        if level == NAMED and not files and not any(q.startswith("/") for q in _PATH_IN_CODE.findall(code)):
-            level = ANYTHING   # it writes and names no file: the path is put together while it runs
-        found |= files
-        hints = {named[q] for q in folders}
-    names = {rel for n in found if (rel := resolve(n))}
-    # After a second change of folder, a relative name is not where it seems to be.
-    moves = sum(_words(p)[:1] in (["cd"], ["pushd"], ["popd"]) for p in pieces)
-    if moves > leading and any(not n.startswith((_ROOT, "/", "~")) for n in found):
-        level = ANYTHING
-    here = relative(os.path.join(cwd or root, "x"), root, root) is not None
-    return Reach(level, names, hints, whole_tree=here and bool(_WHOLE_TREE.search(shell)),
-                 restores=bool(_UNSTASH.fullmatch(command)))
+    commands = lexer.read(command)
+    if commands is None:
+        return Reach(ANYTHING)
+    first, folder = _start(commands, cwd or root)
+    moves = any(_words(c.words)[:1] in (["cd"], ["pushd"], ["popd"]) and c is not first for c in commands)
+    reader = _Reader(folder, root, moves)
+    before: Command | None = None
+    for c in commands:
+        reader.command(c, before if before and before.after == "|" and c.before == "|" else None)
+        before = c
+    return Reach(reader.level, reader.names, reader.hints, reader.whole_tree)

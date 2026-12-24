@@ -777,7 +777,7 @@ LEVELS = {"reads": shell.READS, "named": shell.NAMED, "anything": shell.ANYTHING
     ("bash -c 'echo x > f.txt; cat g.txt'", "named", {"f.txt"}), ('bash -lc "cd docs && rm a.md"', "named", {"docs/a.md"}),
     ("sh -c './tool'", "anything", set()), ("echo x > $NOWHERE", "anything", set()), ("echo x > /elsewhere/$NAME", "reads", set()),
     ("sed -i -e s/a/b/ -e 's|c*|d|' f.txt g.txt", "named", {"f.txt", "g.txt"}), ("perl -0pi -e 's/a/b/' f.txt", "named", {"f.txt"}),
-    ("sed -i s/a/b/ $F g.txt", "anything", set()), ("sed -ie s/a/b/ f.txt", "anything", {"f.txt"}),
+    ("sed -i s/a/b/ $F g.txt", "anything", {"g.txt"}), ("sed -ie s/a/b/ f.txt", "anything", {"f.txt"}),
     ("sed -i s/a/b/ not-there.txt", "named", {"not-there.txt"}), ("perl -pi -e s/a/b/ not-there.txt", "named", {"not-there.txt"}),
     ("sed -i s/a/b/", "anything", set()),
     ("curl -so f.txt x", "named", {"f.txt"}), ("curl -s x -o {out}/x | sort -o{out}/y", "reads", set()), ("curl -sO x", "anything", set()),
