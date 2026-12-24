@@ -199,6 +199,9 @@ def test_a_command_names_exactly_the_files_it_writes_or_says_it_cannot_tell(repo
     ("F=f.txt; F=g.txt; rm $F", ANYTHING, set()),
     ("F=f.txt; . ./.env; rm $F", ANYTHING, set()),
     ("F=f.txt & rm $F", ANYTHING, set()),
+    ("F=f.txt | ls; rm $F", ANYTHING, set()),
+    ("F=f.txt && ls &\nrm $F", ANYTHING, set()),
+    ("echo " + 35_000 * "x ", ANYTHING, set()),
     ("ls && F=f.txt &\nrm $F", ANYTHING, set()),
     ("(F=f.txt); rm $F", ANYTHING, set()),
     ("ls || F=f.txt; rm $F", ANYTHING, set()),
@@ -455,6 +458,28 @@ def test_a_file_too_big_to_read_keeps_its_writer_through_a_stash(tree, monkeypat
     tree.bash(B, "git stash pop")
     turn = tree.state()["turns"]["f.txt"]
     assert (turn["shell"], turn["doubt"]) == ({}, [A, B])
+
+
+def test_a_big_file_that_somebody_unseen_brings_back_is_in_doubt(tree, monkeypatch):
+    monkeypatch.setattr(T, "BIG_FILE", 10)
+    tree.bash(A, by(3, "A"))
+    tree.bash(A, "git stash")
+    git(tree.path, "stash", "pop")   # no session's command: whether it is the same content was not read
+    tree.bash(A, "ls")
+    turn = tree.state()["turns"]["f.txt"]
+    assert turn["shell"] == {} and A in turn["doubt"]
+
+
+def test_a_claim_works_where_turns_are_not_in_use(repo):
+    (repo / "f.txt").write_text("other\n")
+    text, moved, settled = T.claim(repo, "f.txt", A)
+    assert text == "" and moved != (0, 0) and not settled and L.claim(repo, "f.txt", A) == (0, 0)
+
+
+def test_a_wait_does_not_sleep_past_its_limit(tree):
+    tree.bash(A, by(3, "A"))
+    began = time.monotonic()
+    assert T.wait(tree.path, ["f.txt"], B, limit=1, step=30)[0] == 4 and time.monotonic() - began < 6
 
 
 def test_a_big_change_that_is_committed_leaves_nothing_behind(tree, monkeypatch):

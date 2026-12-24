@@ -437,7 +437,7 @@ class _Reader:
             plain = [*plain, "."]
         *sources, target = plain
         target = _settled(target, self.cwd)
-        if LIVE.search(target) or self.lost(target) or not os.path.isdir(_full(shown(target), self.cwd)):
+        if not os.path.isdir(_full(shown(target), self.cwd)):   # or not known, and then `write` says so
             written = [target]
         else:
             # `cp -r folder/ to` copies what is in the folder on macOS, and the folder itself on Linux

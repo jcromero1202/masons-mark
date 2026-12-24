@@ -319,7 +319,7 @@ def _answered(call: State, budget: list[int]) -> bool:
 def _writers(state: State, rel: str, opened: set[str]) -> tuple[set[str], bool, bool]:
     """(the sessions whose calls may have written `rel`, whether somebody unseen may have,
     whether it was an edit tool)."""
-    calls = [c for c in state["calls"].values() if c["sid"] in opened and c["level"] != shell.READS]
+    calls = [c for c in state["calls"].values() if c["sid"] in opened]
     naming = [c for c in calls if any(shell.covers(n, rel) for n in (*c["names"], *c["hints"]))]
     if naming:
         return {c["sid"] for c in naming}, False, all(c["edit"] for c in naming)
