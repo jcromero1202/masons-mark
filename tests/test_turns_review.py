@@ -904,8 +904,9 @@ for line in fileinput.input('f.txt'):
 E"""
 
 
-def test_python_with_arguments_names_only_what_it_certainly_writes(tree):
-    seen = shell.reach(PRINTS, str(tree.path), str(tree.path))
+@pytest.mark.parametrize("argument", ["by", "''", '"$key"', "'' by", "--by"])   # an empty one is one too
+def test_python_with_arguments_names_only_what_it_certainly_writes(tree, argument):
+    seen = shell.reach(PRINTS.replace("- by", f"- {argument}"), str(tree.path), str(tree.path))
     assert (seen.level, seen.names) == (ANYTHING, set())
     seen = shell.reach("python3 - x <<'E'\nopen('f.txt', 'w').write('x')\nE", str(tree.path), str(tree.path))
     assert (seen.level, seen.names) == (NAMED, {"f.txt"})

@@ -527,7 +527,7 @@ class _Reader:
     def python(self, rest: list[str], c: Command, fed: Command | None) -> None:
         if rest in (["--version"], ["-V"]):
             return
-        words, argument = iter(rest), ""
+        words, argument = iter(rest), False
         for word in words:
             if word in ("-W", "-X"):
                 next(words, "")
@@ -539,7 +539,7 @@ class _Reader:
                     self.level = ANYTHING
                 return
             elif word == "-":
-                argument = next(words, "")   # the code comes from its input, and what follows are arguments
+                argument = next(words, None) is not None   # the code comes from its input, and what follows are arguments
                 break
             elif not word.startswith("-"):
                 self.script(word)
