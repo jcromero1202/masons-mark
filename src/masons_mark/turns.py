@@ -52,6 +52,7 @@ IDLE_SECS = 300                 # a holder that stopped this long ago will not c
 WAIT_SECS = 3600
 BIG_FILE = 64 * 1024 * 1024     # above this, size and time stand for the content
 SCAN_BYTES = 256 * 1024 * 1024  # one look reads no more than this; size and time stand for the rest
+UNREAD = ("stat:", "big:")      # how the print of a file starts whose content was not read
 TRANSCRIPT_BYTES = 32 * 1024 * 1024   # nor more than this of all transcripts; the next look goes on from there
 TRANSCRIPT_PIECE = 1024 * 1024  # and holds no more than this of one line at a time
 START_SLACK_SECS = 2.0          # `ps` rounds start times, and two readings can differ by one
@@ -360,7 +361,7 @@ def _scan(repo: Path, state: State, procs: Processes, only: Iterable[str] = ()) 
         turn, sig = turns.pop(rel), _stat(repo / rel)
         if turn["stat"] == sig:
             continue   # committed as it was
-        if turn["print"].startswith("stat:") or read(rel, sig) != turn["print"]:
+        if turn["print"].startswith(UNREAD) or read(rel, sig) != turn["print"]:
             state["aside"][rel] = {**turn, "until": now + ASIDE_SECS}   # reverted or stashed, not committed
     state["aside"] = {r: t for r, t in state["aside"].items() if t["until"] > now}
     fresh, moved = state.pop("fresh", False), []
@@ -377,7 +378,7 @@ def _scan(repo: Path, state: State, procs: Processes, only: Iterable[str] = ()) 
             turn["stat"] = sig
             continue
         back = state["aside"].get(rel) if not turn else None
-        unread = back and (back["print"].startswith("stat:") or seen.startswith("stat:"))
+        unread = back and (back["print"].startswith(UNREAD) or seen.startswith(UNREAD))
         if back and (unread or back["print"] == seen):   # it came back, or that cannot be told
             old = {*back["shell"], *back["doubt"]}
             able, _, _ = _writers(state, rel, opened)

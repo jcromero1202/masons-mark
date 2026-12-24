@@ -275,6 +275,12 @@ where it can.
   other commands that change the whole tree are refused while another open session has uncommitted
   work a turn or the ownership record knows of. And when two commands that could each write anything
   overlap in time, a file changed in that time needs a claim.
+- **A change that another session brings back needs a claim.** When session A changes a file through the
+  shell, stashes it, and session B runs `git stash pop`, nothing on disk says whether B also changed it. The
+  file is then in doubt for both until one of them claims it.
+- **Some programs are taken at their word.** `pytest`, `mypy`, `git commit` and the like count as commands
+  that change no file. A test, a plugin, a commit hook or an alias that does change one is not seen as the
+  writer, and the change can be taken for that of another command that ran at the same time.
 - **Without `ps`, or in another container,** nobody can see that an agent has died. Its turn then
   lasts until 6 hours after its last tool call, or until someone uses `claim --from`. Turns
   belong to one working tree; a linked worktree has its own.

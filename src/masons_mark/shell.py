@@ -17,11 +17,11 @@ from dataclasses import dataclass, field
 from glob import glob
 from pathlib import Path
 
-from . import lexer
+from . import code, lexer
 from .lexer import LIVE, Command, hidden, shown
 
-READS, NAMED, ANYTHING = 0, 1, 2   # only reads; writes files the text names; may write any file
-MAX_SCRIPT_CHARS = 400_000
+READS, NAMED, ANYTHING = code.READS, code.NAMED, code.ANYTHING   # only reads; writes files the text names; may write any file
+MAX_SCRIPT_CHARS = 100_000
 
 #: Programs that leave repository files alone, apart from a redirect, which is read separately.
 READERS = frozenset("""
@@ -36,18 +36,25 @@ READERS = frozenset("""
 #: How some of them do write files after all.
 READER_WRITES = {name: re.compile(how) for names, how in {
     "yq": r"\s(?:-\w*i|--inplace)", "tsc": r"^(?!.*--noEmit)", "gzip": r"^(?!.*\s-\w*[clt])",
-    "gh": r"\s(?:checkout|clone|download|sync)\b", "docker podman": r"\s(?:run|exec|compose|cp|build|start)\b",
-    "source .": r"^\S+\s(?!\S*(?:venv/bin/activate|\.env)$)", "trap": r"^\S+\s+[^-\s]", "diff": r"\s--output",
-    "psql": r"\s(?:-\w*[oL]|--output|--log-file)|\\(?:o|g|copy|w)\b", "uniq": r"\s[^-\s]\S*\s+[^-\s]",
+    "gh": r"\s(?:--)?(?:checkout|clone|cp|develop|download|sync)\b", "docker podman": r"\s(?:run|exec|compose|cp|build|start)\b",
+    "base64 less more": r"\s(?:-\w*[oO]|--(?:o|log|LOG))", "rg": r"\s--pre\b", "ssh": r"\s-\w*E",
+    "pytest mypy pyright": r"\s--(?!(?:co(?:llect-only)?|no-\S+|tb|lf|ff|sw|last-failed|failed-first|stepwise|maxfail|durations"
+                           r"|deselect|ignore|color|strict\S*|timeout|show-\S+|python-version|config-file|version|help|quiet|verbose|exitfirst)(?:=|\s|$))",
+    "source .": r"^\S+\s(?!\S*(?:venv/bin/activate|\.env)$)", "trap": r"^\S+\s+[^-\s]", "diff": r"\s--o",
+    "psql": r"\s(?:-\w*[oLf]|--(?:output|log|file))|\\(?:o|g\w*|copy|w|i\w*|!)",
     "tmux": r"^\S+\s+(?!ls$|list-|capture-pane|display|has-session|show)"}.items() for name in names.split()}
-_AWK_WRITES = re.compile(r"\s-\w*[if]|\bsystem\s*\(|inplace")
+_AWK_WRITES = re.compile(r"print.*>|(?<!\|)\|(?!\|)|\bsystem\b|@", re.DOTALL)
+_AWK_OPTION = re.compile(r"-[Fv].+|--(?:field-separator|assign)=.+|--version|--posix|--re-interval|--", re.DOTALL)
+#: `cargo` and `go` without one of these may write a lock file, a program or a report.
+_CARGO_READS = re.compile(r"cargo (?:test|build|check|clippy)\b(?=.*\s--(?:locked|frozen)\b)(?!.*\s--fix\b)", re.DOTALL)
+_GO_READS = re.compile(r"go (?:vet|test)\b(?:\s+(?:-(?:v|race|short|count=\d+|run=\S+|timeout=\S+)|[^-\s]\S*))*")
 #: Python modules run with `python -m` that leave repository files alone.
 READER_MODULES = frozenset({"pytest", "unittest", "json.tool", "py_compile", "pyflakes", "mypy", "site",
                             "masons_mark", "compileall"})
 WRITERS = frozenset({"tee", "truncate", "rm", "cp", "mv", "touch", "ln", "install", "chmod"})
 #: Writers whose last argument alone is the file they write, or the folder they write into.
 COPIERS = frozenset({"cp", "mv", "ln", "install"})
-_COPY_OPTION = re.compile(r"-[aCDdfHiLnPpRrsuvx]+|-m|--(?:archive|force|no-clobber|preserve\S*|recursive|symbolic|update|verbose|mode=\S+)")
+_COPY_OPTION = re.compile(r"-[aCDdfHiLnPpRrsuvx]+|--(?:archive|force|no-clobber|preserve\S*|recursive|symbolic|update|verbose|mode=\S+)")
 #: Writers that change what a link points at, not the link.
 THROUGH_LINKS = frozenset({"tee", "truncate", "touch", "cp", "install", "chmod"})
 GIT_READERS = frozenset("""
@@ -65,22 +72,21 @@ _CLUSTER = {"curl": re.compile(r"-[0-9#aBfgGiIjkLlnNpqRsSvZ]*([oODcKJ])(.*)", re
             "sort": re.compile(r"-[bdfghiMnRrVcCmsuz]*(o)(.*)", re.DOTALL)}
 _CURL_WRITES = re.compile(r"--(?:remote-|dump-header|cookie-jar|trace|stderr|config|output-dir|etag-save|libcurl|hsts|alt-svc)")
 
-#: A `sed` script that writes a file or runs a command, and a `perl` one that may.
-_SED_WRITES = re.compile(r"(?:^|[\s;{}!$/\d])[wWe](?:\s|$)|[/|,#:@][gpiIm\d]*[we][gpiIm\d]*(?:\s|;|}|$)")
-_PERL_WRITES = re.compile(r"\b(?:open|unlink|rename|system|exec|link|symlink|truncate|sysopen|require|do|eval|use|qx|utime)\b"
-                          r"|`|[/|,#}]\w*e\w*\s*(?:;|}|$)")
+#: One command of a `sed` script that only prints or changes the text: its lines, and what it does to them.
+_SED_LINES = r"(?:\d+(?:~\d+)?|\$|/(?:\\.|[^/\\\n\[]|\[[^/\]\n\\]+\])*/I?)"
+_SUBSTITUTE = r"s(?P<by>[^\w\s\\\[])(?:\\.|\[(?:(?!(?P=by))[^\]\n\\])+\]|(?!(?P=by))[^\\\n\[])*(?P=by)(?:\\.|(?!(?P=by))[^\\\n])*(?P=by)"
+_SED_READS = re.compile(rf"\s*(?:{_SED_LINES}\s*(?:,\s*(?:{_SED_LINES}|\+\d+)\s*)?)?!?\s*"
+                        rf"(?:{_SUBSTITUTE}[gpI\d]*|[pdDPhHgGxNn=]|[qQ]\s*\d*|[{{}}]|[btT:]\s*\w*(?=\s*(?:[;\n}}]|$)))\s*(?:;|\n|(?=}})|(?<=[{{}}])|$)", re.DOTALL)
+_SED_NUMBERS = re.compile(r"(?:\d+|\$)(?:,\+?(?:\d+|\$))?p")   # `sed -n "$from,${to}p"`
+_PERL_READS = re.compile(rf"\s*{_SUBSTITUTE}[gimsx]*\s*(?:;|\n|$)", re.DOTALL)
+_PERL_RUNS = re.compile(r"[@$%]\s*\{|\(\?\??\{")   # code inside a pattern or its replacement
+_PERL_WRITES = re.compile(r"\b(?:chmod|copy|dbmopen|do|eval|exec|link|move|open|rename|require|symlink|sysopen|system|truncate|unlink|use|utime|qx)\b"
+                          r"|`|\^I|\W\w*e\w*\s*(?:;|}|$)")
 _PATH_IN_CODE = re.compile(r"(?<=['\"])[\w.@+/-]{3,300}(?=['\"])")
-#: A quoted name with a suffix that `_PATH_IN_CODE` does not take: one with a space, or put together.
-_ODD_PATH = re.compile(r"""(['"])(?=[^'"\n]*[^'"\n\w.@+/-])[^'"\n]*\.\w{1,8}\1""")
 _CODE_READ_OPEN = re.compile(r"(?<!\.)\bopen\((?:[^()\n,]|\([^()\n]*\))*(?:,\s*(?:mode=)?['\"]r[bt]?['\"]|,\s*(?:encoding|errors|newline)=[^,()\n]+)*\)"
                              r"|\.open\((?:\s*(?:mode=)?['\"]r[bt]?['\"])?(?:,?\s*(?:encoding|errors|newline)=[^,()\n]+)*\)")
 _CODE_WRITES = re.compile(r"write_text|write_bytes|\.write\(|\.writelines\(|\.touch\(|\.unlink\(|\.rename\(|\.rmdir\(|\.chmod\("
                           r"|os\.(?:remove|replace|rename|unlink|truncate|chmod)|\bdump\(|\bopen\(")
-_CODE_FINDS = re.compile(r"sys\.argv|\bglob\(|iterdir\(|\.walk\(|listdir\(|scandir\(|import_module\(|environ|\binput\(")
-_CODE_RUNS = re.compile(r"subprocess|os\.system|os\.exec|os\.spawn|os\.popen|os\.(?:sym)?link|os\.open|Popen|runpy|shutil|\bexec\(|\beval\("
-                        r"|__import__|symlink_to|hardlink_to|fileinput|sqlite3|ZipFile|extract(?:all)?\(|urlretrieve|savefig|\.save\("
-                        r"|\.to_(?:csv|json|excel|parquet)\(|\.replace\((?:[^,()\n]|\([^()\n]*\))*\)")
-_CODE_IMPORT = re.compile(r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import|import[ \t]+([\w., \t]+))|;[ \t]*(?:from|import)[ \t]+([\w.]+)", re.M)
 _WHOLE_TREE = re.compile(r"(?:stash(?!\s+(?:list|show|drop|pop|apply|branch)\b)|reset\s+--(?:hard|merge|keep)"
                          r"|clean\s+-\w*f|checkout\s+(?:-f\s+)?(?:--\s+)?\.(?:\s|$)|restore\s+(?:-\S+\s+)*\.(?:\s|$))")
 _ROOT = "@checkout@"   # stands for the repository's absolute path in code, whose own characters must not be read
@@ -150,6 +156,16 @@ def start_dir(command: str, cwd: str) -> str:
     return _start(lexer.read(command) or (), cwd)[1]
 
 
+def _only(script: str, step: re.Pattern[str]) -> bool:
+    """Whether a script is made of these steps and nothing else."""
+    at = 0
+    while script[at:].strip():
+        if not (m := step.match(script, at)) or m.end() == at:
+            return False
+        at = m.end()
+    return True
+
+
 class _Reader:
     def __init__(self, cwd: str, root: str, moves: bool) -> None:
         self.cwd, self.root = cwd, root
@@ -194,51 +210,29 @@ class _Reader:
 
     # ── code ─────────────────────────────────────────────────────────────
 
-    def judge(self, text: str) -> int:
-        """What Python text can do to files."""
-        if len(text) > MAX_SCRIPT_CHARS or _CODE_RUNS.search(text) or self._imports_local(text):
-            return ANYTHING
-        if not _CODE_WRITES.search(_CODE_READ_OPEN.sub("", text)):
-            return READS
-        return ANYTHING if self.moves or _CODE_FINDS.search(text) or _ODD_PATH.search(text) else NAMED
-
-    def _imports_local(self, text: str) -> bool:
-        """Whether the code imports a module of this repository, which may do the writing."""
-        for frm, plain, inline in _CODE_IMPORT.findall(text):
-            for item in (frm or plain or inline).split(","):
-                top = item.strip().split(" ")[0]
-                if top.startswith("."):
-                    return True
-                top = top.split(".")[0]
-                if not top or top in sys.stdlib_module_names:
-                    continue
-                for base in (self.cwd, self.root, os.path.join(self.root, "src")):
-                    if os.path.isdir(os.path.join(base, top)) or os.path.isfile(os.path.join(base, top + ".py")):
-                        return True
-        return False
+    def judge(self, text: str, folder: str) -> tuple[int, set[str]]:
+        """What Python text can do. It looks for its modules in `folder` first."""
+        return code.judge(text, (folder, self.cwd, self.root, os.path.join(self.root, "src"))) if len(text) <= MAX_SCRIPT_CHARS else (ANYTHING, set())
 
     def python_text(self, text: str, known: bool) -> None:
         """Python text that this command holds itself, with the paths it names."""
-        level = self.judge(text) if known else ANYTHING
-        if level == READS or len(text) > MAX_SCRIPT_CHARS:
-            self.level = max(self.level, level)
+        level, written = self.judge(text, self.cwd) if known else (ANYTHING, set())
+        self.level = max(self.level, level)
+        if level == NAMED:
+            self.write(map(hidden, written), through=True)
+        if level < ANYTHING or len(text) > MAX_SCRIPT_CHARS:
             return
         if _CODE_WRITES.search(_CODE_READ_OPEN.sub("", text)) or re.search(r"\bexec\(\s*open", text):
             # Which of the paths in the text it writes cannot be known, so all of them count.
             for spelling in sorted({self.root, os.path.realpath(self.root)}, key=len, reverse=True):
                 text = text.replace(spelling + "/", _ROOT + "/")
-            paths, files = set(_PATH_IN_CODE.findall(text)), False
-            for path in paths:
+            for path in set(_PATH_IN_CODE.findall(text)):
                 real = path.replace(_ROOT, self.root)
                 rel = None if self.lost(real) else relative(real, self.cwd, self.root)
                 if rel and os.path.isdir(os.path.join(self.root, rel)):
                     self.hints.add(rel)
                 elif rel and (Path(rel).suffix or "/" in path or os.path.isfile(os.path.join(self.root, rel))):
-                    files = True
                     self.write([hidden(real)], through=True)
-            if not files and not any(p.startswith("/") for p in paths):
-                level = ANYTHING   # it writes and names no file: the path is put together while it runs
-        self.level = max(self.level, level)
 
     def script(self, word: str) -> None:
         """A script it runs. Its arguments are not known to it, so one on disk that writes may write anything."""
@@ -254,7 +248,7 @@ class _Reader:
                     text = handle.read(MAX_SCRIPT_CHARS + 1)
             except (OSError, ValueError):
                 text = "exec("
-            self.level = max(self.level, READS if full.endswith(".py") and self.judge(text) == READS else ANYTHING)
+            self.level = max(self.level, READS if full.endswith(".py") and self.judge(text, os.path.dirname(full))[0] == READS else ANYTHING)
 
     # ── commands ─────────────────────────────────────────────────────────
 
@@ -305,23 +299,30 @@ class _Reader:
         elif name in ("curl", "sort"):
             self.outputs_of(name, rest)
         elif name in ("awk", "gawk"):
-            prints = any(re.search(r"print.*[>|]", part, re.DOTALL) for part in re.split(r"[;}]", text) if "print" in part)
-            if prints or _AWK_WRITES.search(text):
+            given = list(rest)
+            while given and given[0].startswith("-"):
+                word = given.pop(0)
+                if word in ("-F", "-v") and given:
+                    given.pop(0)
+                elif not _AWK_OPTION.fullmatch(word):
+                    self.level = ANYTHING
+            if not given or "$" in given[0].replace(hidden("$"), "") or _AWK_WRITES.search(shown(given[0])):
                 self.level = ANYTHING
         elif name == "mktemp":
             if not all(self.outside(w) for w in plain):
                 self.level = ANYTHING
+        elif name == "uniq" and (len(plain) > 1 or any(LIVE.search(w) for w in plain)):
+            self.level = ANYTHING   # the second name is where it writes
         elif name in READERS:
-            if name in READER_WRITES and READER_WRITES[name].search(text):
+            if name in READER_WRITES and READER_WRITES[name].search("\n".join([text, *(d for d, _ in c.documents)])):
                 self.level = ANYTHING
         elif name == "git":
             self.git(rest)
         elif name == "ruff":
-            if plain[:1] == ["format"] and "--check" not in rest or "--fix" in rest:
-                self.write(w for w in plain[1:])
+            if (plain[:1] == ["format"] and "--check" not in rest) or re.search(r"\s(?:-\w*o|--(?:\S*fix|add-noqa|output-file))", text):
+                self.write(plain[1:])
                 self.level = ANYTHING
-        elif name in ("cargo", "go") and plain[:1] and plain[0] in ("test", "build", "check", "vet", "clippy") \
-                and "--fix" not in rest:
+        elif _CARGO_READS.match(text) or _GO_READS.fullmatch(text):
             pass
         elif name in ("sed", "gsed", "perl"):
             self.edit(name, rest)
@@ -329,7 +330,11 @@ class _Reader:
             if name in COPIERS:
                 self.copy(name, rest, plain)
             else:
-                self.write(plain[name == "chmod":], through=name in THROUGH_LINKS)
+                if name == "chmod" and (len(plain) < 2 or any(re.match(r"-(?![Rvcf]+$)", w) for w in rest)):
+                    self.level = ANYTHING   # `chmod -x f`: the mode looks like an option
+                elif name == "chmod":
+                    plain = plain[1:]
+                self.write(plain, through=name in THROUGH_LINKS)
         elif re.fullmatch(r"python[\d.]*", name):
             self.python(rest, c, fed)
         else:
@@ -372,7 +377,7 @@ class _Reader:
                     self.level = ANYTHING
                 else:
                     to.append(m[2] or next(given, "$"))
-            elif word.startswith("--output"):
+            elif word.startswith("--o"):
                 if not re.match(r"--output(?:=|$)", word):
                     self.level = ANYTHING
                 else:
@@ -386,37 +391,48 @@ class _Reader:
         scripts, files, given, unread, inside, backup = [], [], False, False, False, False
         words = iter(rest)
         for word in words:
-            if m := re.fullmatch(r"-(?!M|\w*i)\w*([ef])|--(expression|file)", word):
+            if inside and backup is None:   # on macOS the word after `-i` may be a suffix
+                backup = sys.platform == "darwin" and word != ""
+            if m := re.fullmatch(r"-(?!M|\w*[iI])\w*([ef])|--(expression|file)", word):
                 given, script = True, next(words, "$")
                 scripts.append(script)
                 unread = unread or "f" in (m[1], (m[2] or "")[:1])
-            elif m := re.fullmatch(r"-(?!M|\w*i)\w*e(.+)|--expression=(.*)", word, re.DOTALL):
+            elif m := re.fullmatch(r"-(?!M|\w*[iI])\w*e(.+)|--expression=(.*)", word, re.DOTALL):
                 given = True
                 scripts.append(m[1] or m[2])
-            elif word.startswith("--file"):
-                given = unread = True
-            elif re.fullmatch(r"-\w*i.*|--in-place.*", word, re.DOTALL):
+            elif re.fullmatch(r"-\w*[iI].*|--in-place.*", word, re.DOTALL):
                 inside = True
-                backup = backup or not re.fullmatch(r"-\w*i|--in-place", word)
-            elif word and not (word.startswith("-") and word != "-"):
+                backup = None if re.fullmatch(r"-\w*[iI]", word) else word != "--in-place"
+            elif word.startswith("-") and word != "-":
+                unread = unread or not re.fullmatch(r"-[nErsuzplaw0-7]+|--(?:quiet|silent|posix|regexp-extended|debug)", word)
+            elif word:
                 files.append(word)
         if not given:
             scripts, files = files[:1], files[1:]
             unread = unread or name == "perl"   # a file with the script
             backup = backup or (inside and scripts[:1] != [] and scripts[0].startswith("."))
-        risky = _PERL_WRITES if name == "perl" else _SED_WRITES
         if inside:
             self.write(files)
-        if unread or backup or (inside and not files) or any("$" in s or "`" in s or risky.search(shown(s)) for s in scripts):
+        if unread or backup or (inside and not files) or \
+                any(not _SED_NUMBERS.fullmatch(s) and ("$" in s or "`" in s or not self.edits(name, shown(s))) for s in scripts):
             self.level = ANYTHING
+
+    @staticmethod
+    def edits(name: str, script: str) -> bool:
+        """Whether this script only prints or changes the text it is given."""
+        if name != "perl":
+            return _only(script, _SED_READS)
+        return not _PERL_RUNS.search(script) and (_only(script, _PERL_READS) or not _PERL_WRITES.search(script))
 
     def copy(self, name: str, rest: list[str], plain: list[str]) -> None:
         """Copying or moving into a folder writes that one file in it, not everything the folder holds."""
-        if not all(_COPY_OPTION.fullmatch(w) for w in rest if w.startswith("-") and w not in ("-", "--")):
+        if name == "install" and re.match(r"-m \S+$", " ".join(rest[:2])):
+            rest, plain = rest[2:], plain[1:]
+        if (name == "install" and any(re.match(r"-\w*[dDs]", w) for w in rest)) or not all(_COPY_OPTION.fullmatch(w) for w in rest if w.startswith("-") and w not in ("-", "--")):
             self.level = ANYTHING
             return
-        if name == "ln" and any("$" in w for w in plain[:-1]):
-            self.level = ANYTHING   # an empty one is no argument, and then the last is not where it goes
+        if name == "ln" and (any("$" in w for w in plain[:-1]) or any(re.match(r"-\w*n|--no", w) for w in rest)):
+            self.level = ANYTHING   # an empty one is no argument, and then the last is not where it goes; `-n` replaces a link
         if name == "ln" and len(plain) == 1:
             plain = [*plain, "."]
         *sources, target = plain
@@ -424,7 +440,8 @@ class _Reader:
         if LIVE.search(target) or self.lost(target) or not os.path.isdir(_full(shown(target), self.cwd)):
             written = [target]
         else:
-            bases = [os.path.basename(_settled(s, self.cwd).rstrip("/")) for s in sources]
+            # `cp -r folder/ to` copies what is in the folder on macOS, and the folder itself on Linux
+            bases = ["" if name == "cp" and s.endswith("/") else os.path.basename(_settled(s, self.cwd).rstrip("/")) for s in sources]
             written = [os.path.join(target, b) if b not in ("", ".", "..") else target for b in bases]
         self.write(written, through=name in THROUGH_LINKS)
         if name == "mv" or len(plain) < 2:
@@ -452,13 +469,15 @@ class _Reader:
         if known and _WHOLE_TREE.match(text) and (cwd != self.cwd or relative(os.path.join(cwd, "x"), "/", self.root)):
             self.whole_tree = True
         if verb in GIT_READERS or (verb == "stash" and plain[:1] in (["list"], ["show"], ["drop"])):
-            if "--output" in text or (verb in ("archive", "bundle", "read-tree") and re.search(r"\s(?:-\w*[ou]|create)", text)):
+            if "--out" in text or (verb in ("archive", "bundle", "read-tree") and re.search(r"\s(?:-\w*[ou]|create)", text)):
                 self.level = ANYTHING
         elif not known:
             self.level = ANYTHING
         elif verb in ("mv", "rm") or (verb in ("restore", "checkout") and "--" in rest):
             names = _arguments(rest[rest.index("--"):]) if "--" in rest else plain
             before, self.cwd = self.cwd, cwd
+            if not names or (verb != "mv" and any(LIVE.search(shown(n)) or n.startswith(":") for n in names)):
+                self.level = ANYTHING   # git reads patterns itself, quoted or not
             if verb == "mv" and len(names) > 1:
                 self.copy("mv", [], names)
             else:

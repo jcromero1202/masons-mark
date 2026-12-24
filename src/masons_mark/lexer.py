@@ -91,6 +91,7 @@ class _Lexer:
         self.waiting: list[tuple[Command, str, bool, bool]] = []   # here-documents whose text is still to come
         self.outer = 0      # and those of the commands around this `$(...)`
         self.in_documents = 0
+        self.leads = False   # the next word says what runs
         if parent:
             return
         for name, other, rest in _SETS.findall(text):
@@ -178,7 +179,8 @@ class _Lexer:
             return ""
         if m := _VARIABLE.match(self.text, self.at):
             self.at = m.end()
-            return self.value(m[0], quoted)
+            # zsh reads `$name:t` and `$name[1]` as a part of the value.
+            return "$" if re.compile(r":[A-Za-z]|\[").match(self.text, self.at) else self.value(m[0], quoted)
         if self.at < len(self.text) and self.text[self.at] in "0123456789@*#?$!-":
             self.at += 1
             return "$"
@@ -199,8 +201,11 @@ class _Lexer:
             return "$"
         if quoted:
             return without_globs(text)
-        # Without quotes the shell looks for patterns in it, and divides it into words.
-        return "$" if not text or "IFS" in self.sets or re.search(r"[*?\[]", shown(text)) else text
+        # Without quotes bash looks for patterns in it and divides it into words, and zsh does neither.
+        # Where it says what runs (`T="uv run pytest"; $T`), only bash finds something to run.
+        if not text or "IFS" in self.sets or re.search(r"[*?\[]", shown(text)) or (text.split() != [text] and not self.leads):
+            return "$"
+        return "\0".join(text.split())
 
     def inside(self, lexer: _Lexer) -> None:
         if lexer.depth > MAX_DEPTH:
@@ -316,11 +321,9 @@ class _Lexer:
                 if text[self.at - 1] != "\n":
                     add(hidden(text[self.at - 1]))
             elif char in "$`":
-                whole = text.startswith("$'", self.at)
-                part = self.expansion(False)
-                parts = [part] if whole else re.split(r"\s+", part)
-                if len(parts) > 1 and (expects or "" in parts or (word and "=" in "".join(word))):
-                    parts = ["$"]
+                self.leads = word is None and not expects and all(w in _BEGINS for w in now.words)
+                parts = self.expansion(False).split("\0")
+                self.leads = False
                 add(parts[0])
                 for part in parts[1:]:
                     end_word()
@@ -396,8 +399,8 @@ class _Lexer:
                 if expects:
                     raise Unread
                 sign = self.next("<<<", "<<-", "<<", "<&", "<>", "<", "&>>", "&>", ">>", ">|", ">&", ">")
-                if self.text.startswith("(", self.at):
-                    raise Unread
+                if self.text.startswith(("(", "!"), self.at):
+                    raise Unread   # `<(...)`, and `>!` of zsh
                 if sign in ("<<", "<<-"):
                     m = self.take(_END_WORD)
                     self.waiting.append((now, m[1] or m[2] or m[4], not m[4] or bool(m[3]), sign == "<<-"))

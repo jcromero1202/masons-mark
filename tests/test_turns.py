@@ -768,7 +768,7 @@ LEVELS = {"reads": shell.READS, "named": shell.NAMED, "anything": shell.ANYTHING
     ("timeout 9 uv run --project x python - <<'E'\nopen('docs/a.md','w').write('x')\nE", "named", {"docs/a.md"}),
     ("python3 - <<'E'\nimport subprocess\nE", "anything", set()),
     ("python3 no_such_script.py", "anything", set()), ("git pull", "anything", set()), ("make all", "anything", set()),
-    ("npm test", "anything", set()), ("npx tsc --noEmit", "reads", set()), ("cargo test", "reads", set()),
+    ("npm test", "anything", set()), ("npx tsc --noEmit", "reads", set()), ("cargo test", "anything", set()),
     ("ruff check src", "reads", set()), ("ruff check --fix src", "anything", {"src"}), ("ruff format --check src", "reads", set()),
     ("echo $(rm -rf build/x)", "named", {"build/x"}), ("x=$(./tool)", "anything", set()),
     ("D=$(grep -m1 -oE '^A(b)=.*' f.py | tail -1); echo $D", "reads", set()), ("x=$(./tool $(ls))", "anything", set()),
@@ -795,10 +795,10 @@ def test_what_a_command_can_do(tree, command, level, names):
 
 
 @pytest.mark.parametrize(("body", "level", "names"), [
-    ('E={1: 2}\nPath("f.txt").write_text("x")', "named", {"f.txt"}),
+    ('from pathlib import Path\nE={1: 2}\nPath("f.txt").write_text("x")', "named", {"f.txt"}),
     ("print(open('docs/a.md').read())", "reads", set()),
     ("import sys\nopen(sys.argv[1],'w').write('x')", "anything", set()),
-    ("p = 'f' + '.txt'\nopen(p,'w').write('x')", "anything", set()),
+    ("p = 'f' + '.txt'\nopen(p,'w').write('x')", "named", {"f.txt"}),
     ("import hidden", "anything", set()),
     ("exec(open('{out}/lib.py').read())\nsub('docs/a.md', 1)", "anything", {"docs/a.md"})])
 def test_a_script_written_and_run_by_one_command_is_read(tree, body, level, names):

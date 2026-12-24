@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -144,7 +145,7 @@ def test_status_speaks_when_the_turn_record_is_damaged(tree):
     ('cd "docs" && rm a.md', NAMED, {"docs/a.md"}),
     ("ls && cd docs && rm a.md", ANYTHING, None),
     ("cd docs && ls; cd .. && rm f.txt", ANYTHING, None),
-    ("python3 -c \"open('my file.txt','w').write(open('g.txt').read())\"", ANYTHING, None),
+    ("python3 -c \"open('my file.txt','w').write(open('g.txt').read())\"", NAMED, {"my file.txt"}),
     ("python3 -c \"open(f'{x}.txt','w').write(open('g.txt').read())\"", ANYTHING, None),
 ])
 def test_a_command_names_exactly_the_files_it_writes_or_says_it_cannot_tell(repo, command, level, names):
@@ -188,7 +189,10 @@ def test_a_command_names_exactly_the_files_it_writes_or_says_it_cannot_tell(repo
     ("cd docs > f.txt; ls", ANYTHING, set()),
     ("(cd docs); rm f.txt", ANYTHING, set()),
     ("F=f.txt; rm $F", NAMED, {"f.txt"}),
-    ("F='f.txt g.txt'; rm $F", NAMED, {"f.txt", "g.txt"}),
+    ("F='f.txt g.txt'; rm $F", ANYTHING, set()),   # two files in bash, one in zsh
+    ("F=docs/f.txt; rm $F:t", ANYTHING, set()),
+    ("F=f.txt; rm $F[1]", ANYTHING, None),
+    ("echo x >! f.txt", ANYTHING, set()),
     ("F='f.txt g.txt'; rm \"$F\"", NAMED, {"f.txt g.txt"}),
     ("F='*.txt'; rm $F", ANYTHING, set()),
     ("IFS=.; F=f.txt; rm $F", ANYTHING, set()),
@@ -212,6 +216,58 @@ def test_a_command_names_exactly_the_files_it_writes_or_says_it_cannot_tell(repo
     ("source .env", READS, set()),
     ("source x.sh", ANYTHING, set()),
     ("docker run x", ANYTHING, set()),
+    ("uniq -c - f.txt", ANYTHING, set()),
+    ("uniq -c f.txt", READS, set()),
+    ("uniq ?.txt", ANYTHING, set()),
+    ("install -m 644 g.txt f.txt", NAMED, {"f.txt"}),
+    ("install g.txt f.txt -m 644", ANYTHING, set()),
+    ("install -d docs f.txt", ANYTHING, set()),
+    ('sed -n "$a,${b}p" f.txt', READS, set()),
+    ('sed -n "$a" f.txt', ANYTHING, set()),
+    ("T='rm f.txt'; $T", NAMED, {"f.txt"}),
+    ("T='uv run pytest -q'; $T tests && time $T docs", READS, set()),
+    ("T='uv run pytest -q'; timeout 60 $T tests", ANYTHING, set()),
+    ("$'rm f.txt'", ANYTHING, set()),
+    # An option or a script that is not recognised may do anything.
+    ("chmod +x f.txt", NAMED, {"f.txt"}),
+    ("chmod -x f.txt", ANYTHING, {"f.txt"}),
+    ("chmod --reference=g.txt f.txt", ANYTHING, {"f.txt"}),
+    ("""awk '{print $1 ";" > "f.txt"}' g.txt""", ANYTHING, set()),
+    ("""awk 'BEGIN {"rm f.txt" | getline}'""", ANYTHING, set()),
+    ("awk -F'|' -v n=1 '$2 > n {print $1}' g.txt", READS, set()),
+    ("awk -f x.awk g.txt", ANYTHING, set()),
+    ("git rm '*.txt'", ANYTHING, None),
+    ("git checkout -- ':/f.txt'", ANYTHING, None),
+    ("git rm -r --pathspec-from-file=x", ANYTHING, set()),
+    ("sed 's%a%b%w f.txt' g.txt", ANYTHING, set()),
+    ("sed 's_a_b_w f.txt' g.txt", ANYTHING, set()),
+    ("sed -n '1wf.txt' g.txt", ANYTHING, set()),
+    ("sed -f x.sed g.txt", ANYTHING, set()),
+    ("sed -E -n '/a[/b/,$p;s,x/w y,z,gp;5q' g.txt", ANYTHING, set()),
+    ("sed -E -n '/a[bc]/,$p;s,x/w y,z,gp;5q' g.txt", READS, set()),
+    ("sed ':a;N;$!ba;s/\\n/ /g' g.txt", READS, set()),
+    ("sed -I '' s/a/b/ f.txt", ANYTHING if sys.platform == "darwin" else NAMED, {"f.txt"}),
+    ("perl -MFile::Copy -e 'copy(q(g.txt), q(f.txt))'", ANYTHING, set()),
+    ("perl -pi -e 's%a%unlink q(f.txt)%e' g.txt", ANYTHING, {"g.txt"}),
+    ("perl -pi -e 's/a/@{[unlink q(f.txt)]}/' g.txt", ANYTHING, {"g.txt"}),
+    ("cp -r docs/ new", NAMED, {"new"}),
+    ("cp -r docs/ docs", NAMED, {"docs"}),
+    ("ln -sfn f.txt docs", ANYTHING, None),
+    ("base64 -i g.txt -o f.txt", ANYTHING, set()),
+    ("less -o f.txt g.txt", ANYTHING, set()),
+    ("sort --out=f.txt g.txt", ANYTHING, set()),
+    ("cargo build", ANYTHING, set()),
+    ("cargo test --locked", READS, set()),
+    ("go build", ANYTHING, set()),
+    ("go test -coverprofile f.txt ./...", ANYTHING, set()),
+    ("go test -v -run=X ./...", READS, set()),
+    ("pytest --junitxml=f.txt", ANYTHING, set()),
+    ("pytest -q -x --tb=short tests", READS, set()),
+    ("psql -f x.sql", ANYTHING, set()),
+    ("psql <<'E'\n\\o f.txt\nE", ANYTHING, set()),
+    ("ruff check --fix-only .", ANYTHING, None),
+    ("ruff check .", READS, set()),
+    ("python3 -c 'import numpy as np; np.savetxt(\"f.txt\", [1])'", ANYTHING, set()),
     ("echo 'x > f.txt'\\''y'", READS, set()),
     ("echo x >", ANYTHING, set()),
     ("echo x\u00a0> f.txt", ANYTHING, None),
@@ -221,6 +277,25 @@ def test_a_command_is_divided_as_a_real_shell_divides_it(repo, command, level, n
     (repo / "docs/a.md").touch()
     seen = shell.reach(command, str(repo), str(repo))
     assert seen.level == level and (names is None or seen.names == names)
+
+
+@pytest.mark.parametrize("sh", [pytest.param(s, marks=pytest.mark.skipif(not shutil.which(s), reason="not here")) for s in ("bash", "zsh")])
+@pytest.mark.parametrize("command", [
+    "F='my file.txt'; rm $F", "F='f.txt g.txt'; rm $F", 'F="my file.txt"; rm "$F"', "F=f.txt; rm $F", "F=docs/f.txt; rm $F:t", "echo x >! f.txt",
+    "echo x > f.txt > g.txt", "echo \"$(printf 'done)' > f.txt)\"", "cat <<E\n$(echo ')' > g.txt)\nE", "cd docs && ls &\nwait; rm f.txt", "echo x | cd docs; rm f.txt",
+    "F=g.txt | cd docs; rm f.txt", "rm $'my file.txt'", "[[ b > a ]] && rm f.txt", "case x in x) rm f.txt;; esac", "chmod -x f.txt", "F='*.txt'; rm $F",
+    "echo x >& f.txt", "echo x &> f.txt", "ls # it's > g.txt\nrm f.txt", "sed 's%o%0%w f.txt' g.txt", "cp -r docs/ new", "mkdir new; cp -r docs/ new", "ln -sfn docs l; echo x > l/a.md",
+    "git rm -q '*.txt'"])
+def test_what_a_real_shell_writes_was_foreseen(repo, sh, command):
+    (repo / "docs").mkdir(exist_ok=True)
+    for name in ("f.txt", "g.txt", "my file.txt", "docs/f.txt", "docs/a.md"):
+        (repo / name).write_text("one\n")
+        (repo / name).chmod(0o755)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "files", "--no-verify")
+    seen = shell.reach(command, str(repo), str(repo))
+    subprocess.run([sh, "-c", command], cwd=repo, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, check=False)
+    assert seen.level == ANYTHING or all(any(shell.covers(n, rel) for n in seen.names) for rel in T._dirty(repo))
 
 
 @pytest.mark.parametrize("command, level, names", [
@@ -235,7 +310,7 @@ def test_a_command_is_divided_as_a_real_shell_divides_it(repo, command, level, n
     ("cd 'app/[slug]' && rm page.tsx", NAMED, {"app/[slug]/page.tsx"}),
     ("cd app/[slug] && rm page.tsx", NAMED, {"app/[slug]/page.tsx"}),
     ("git -C 'app/[slug]' rm page.tsx", NAMED, {"app/[slug]/page.tsx"}),
-    ("git checkout -- 'app/[slug]/page.tsx'", NAMED, {"app/[slug]/page.tsx"}),
+    ("git checkout -- 'app/[slug]/page.tsx'", ANYTHING, {"app/[slug]/page.tsx"}),
     ("bash -c \"rm 'app/[slug]/page.tsx'\"", NAMED, {"app/[slug]/page.tsx"}),
     ("cat > 'app/[slug]/page.tsx' <<'E'\nx\nE", NAMED, {"app/[slug]/page.tsx"}),
     ("cat > app/[slug]/page.tsx <<'E'\nx\nE", NAMED, {"app/[slug]/page.tsx"}),
@@ -335,6 +410,50 @@ def test_a_change_that_comes_back_when_the_look_has_read_enough_keeps_its_writer
     tree.bash(B, "git stash pop")
     turn = tree.state()["turns"]["f.txt"]
     assert turn["print"].startswith("stat:")
+    assert (turn["shell"], turn["doubt"]) == ({}, [A, B])
+
+
+@pytest.mark.parametrize("text, level, names", [
+    ("print(open('f.txt').read())", READS, set()),
+    ("p = 'f.txt'\ns = open(p, encoding='utf-8').read()\nopen(p, 'w').write(s.replace('a', 'b'))", NAMED, {"f.txt"}),
+    ("from pathlib import Path\nr = Path('docs')\nfor f in ('a.md', 'b.md'):\n    p = r / f\n    p.write_text('x')", NAMED, {"docs/a.md", "docs/b.md"}),
+    ("import os as o\no.replace('g.txt', 'f.txt')", NAMED, {"g.txt", "f.txt"}),
+    ("d = 'docs'\nopen(d + '/a.md', mode='a')", NAMED, {"docs/a.md"}),
+    ("import datetime\nprint(datetime.datetime.now().replace(hour=1), [].remove, {}.copy())", READS, set()),
+    ("o = open\no('f.txt', 'w')", ANYTHING, set()),
+    ("from os import remove as r\nr('f.txt')", ANYTHING, set()),
+    ("import os\nr = os.remove\nr('f.txt')", ANYTHING, None),
+    ("import pathlib\ngetattr(pathlib.Path('f.txt'), 'unlink')()", ANYTHING, set()),
+    ("import pathlib\npathlib.os.remove('f.txt')", ANYTHING, None),
+    ("import tempfile\ntempfile.mkstemp(dir='.')", ANYTHING, set()),
+    ("import sys\nsys.modules['os'].remove('f.txt')", ANYTHING, None),
+    ("def g(p):\n    open(p, 'w')\ng('f.txt')", ANYTHING, None),
+    ("import glob\nfor p in glob.glob('*'):\n    open(p, 'a')", ANYTHING, None),
+    ("open(*['f.txt', 'w'])", ANYTHING, None),
+    ("open('f.txt', **{'mode': 'w'})", ANYTHING, None),
+    ("p = 'f.txt'\np += 'x'\nopen(p, 'w')", ANYTHING, None),
+    ("from pathlib import Path\nPath('f.txt').copy('g.txt')", ANYTHING, None),
+    ("().__class__", ANYTHING, set()),
+    ("import zipimport", ANYTHING, set()),
+    ("import helper", ANYTHING, set()),
+    ("import json", ANYTHING, set()),
+    ("this is no python", ANYTHING, set()),
+    ("a0 = 'x'\n" + "".join(f"a{i + 1} = a{i} + a{i}\n" for i in range(60)) + "open(a60, 'w')", ANYTHING, None),
+])
+def test_python_code_counts_only_by_calls_that_are_recognised(repo, text, level, names):
+    if text == "import json":
+        (repo / "json.py").touch()   # it is this one that runs
+    seen = shell.reach("python3 - <<'EOF'\n" + text + "\nEOF", str(repo), str(repo))
+    assert seen.level == level and (names is None or seen.names == names)
+
+
+def test_a_file_too_big_to_read_keeps_its_writer_through_a_stash(tree, monkeypatch):
+    monkeypatch.setattr(T, "BIG_FILE", 10)
+    tree.bash(A, by(3, "A"))
+    assert tree.state()["turns"]["f.txt"]["print"].startswith("big:")
+    tree.bash(A, "git stash")
+    tree.bash(B, "git stash pop")
+    turn = tree.state()["turns"]["f.txt"]
     assert (turn["shell"], turn["doubt"]) == ({}, [A, B])
 
 
