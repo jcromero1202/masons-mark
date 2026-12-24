@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -14,7 +15,7 @@ import pytest
 from masons_mark import ledger as L
 from masons_mark import shell
 from masons_mark import turns as T
-from test_turns import Shared, by
+from test_turns import RUN, C, Shared, by, until
 from test_turns import tree as _tree
 
 from conftest import A, B, git
@@ -198,7 +199,7 @@ def test_a_change_its_own_session_brings_back_is_still_its_own(tree):
 
 
 def test_an_edit_call_does_not_retire_a_background_command_before_its_file_was_looked_at(tree):
-    command = "sleep 1.5; echo late line by A >> f.txt"
+    command = f"sleep 1.{RUN}; echo late line by A >> f.txt"
     tree.start(A, command)
     job = subprocess.Popen(["bash", "-c", command + "; true"], cwd=tree.path)
     tree.end(A, command)
@@ -224,6 +225,30 @@ def test_a_wait_ends_in_time_while_the_record_is_busy(tree):
         code, text = T.wait(tree.path, ["f.txt"], B, limit=1, step=0.1)
         assert time.monotonic() - began < 5
     assert code == 4 and "busy" in text
+
+
+def test_the_first_in_line_goes_first_even_when_it_looks_later(tree):
+    tree.bash(A, by(3, "A"))
+    first = tree.waiting(B, "f.txt")
+    try:
+        assert until(lambda: tree.state()["waits"])
+        first.send_signal(signal.SIGSTOP)
+        assert tree.commit(A, "f.txt").returncode == 0
+        code, text = T.wait(tree.path, ["f.txt"], C, limit=1, step=0.1)
+        assert code == 4 and "bbbbbbbb" in text
+        first.send_signal(signal.SIGCONT)
+        assert "Your turn" in first.communicate(timeout=30)[0]
+    finally:
+        first.kill()
+        first.wait()
+
+
+def test_a_look_that_changes_nothing_does_not_touch_the_record(tree):
+    path = T._state_path(tree.path)
+    before = path.stat().st_ino, path.stat().st_mtime_ns
+    with T._locked(tree.path):
+        pass
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == before
 
 
 # ── 8: one look reads a bounded amount ───────────────────────────────────────

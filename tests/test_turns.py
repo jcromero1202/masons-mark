@@ -25,6 +25,7 @@ from masons_mark.cli import _agent_hook
 from conftest import BASE, MM, A, B, as_session, git, mm
 
 C = "cccccccc-3333-4333-8333-333333333333"
+RUN = os.getpid()   # in every command that is left running: `ps` also shows the commands of another test run
 
 
 class Shared:
@@ -313,7 +314,7 @@ def test_files_that_were_already_changed_when_turns_start_have_no_writer(repo):
 
 
 def test_a_background_command_is_followed_for_the_file_it_names(tree):
-    command = "sleep 2; echo late line by A >> f.txt"
+    command = f"sleep 2.{RUN}; echo late line by A >> f.txt"
     tree.start(A, command)
     job = subprocess.Popen(["bash", "-c", command + "; true"], cwd=tree.path)
     tree.end(A, command)
@@ -326,7 +327,7 @@ def test_a_background_command_is_followed_for_the_file_it_names(tree):
 
 
 def test_a_detached_child_is_followed(tree):
-    command = "nohup bash -c 'sleep 3; echo by A >> f.txt' >/dev/null 2>&1 & true"
+    command = f"nohup bash -c 'sleep 3.{RUN}; echo by A >> f.txt' >/dev/null 2>&1 & true"
     tree.start(A, command)
     tree.run(command)
     tree.end(A, command)
@@ -338,7 +339,7 @@ def test_a_detached_child_is_followed(tree):
 
 def test_two_sessions_of_one_agent_process_keep_their_commands_apart(tree):
     """The same command, started by both: only the one whose process still runs is followed."""
-    command = "sleep 3.{0}; ./missing by {0}"
+    command = f"sleep 3.{{0}}{RUN}; ./missing by {{0}}"
     for sid in (A, B):
         tree.start(sid, command.format("ab".index(sid[0])))
     job = subprocess.Popen(["bash", "-c", command.format(0)], cwd=tree.path)
@@ -349,7 +350,7 @@ def test_two_sessions_of_one_agent_process_keep_their_commands_apart(tree):
 
 
 def test_only_a_process_of_this_call_counts_as_left_running(tree):
-    command = "sleep 30.7; ./missing"
+    command = f"sleep 30.{RUN}; ./missing"
     job = subprocess.Popen(["bash", "-c", command], cwd=tree.path)
     try:
         assert until(lambda: job.pid in T.Processes().rows)
