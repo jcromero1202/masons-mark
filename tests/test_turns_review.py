@@ -246,6 +246,13 @@ def test_an_edit_call_does_not_retire_a_background_command_before_its_file_was_l
     assert not tree.state()["calls"]
 
 
+def test_another_process_with_the_same_number_is_not_the_one_that_was_seen():
+    procs = T.Processes()
+    began = procs.start(os.getpid())
+    assert procs.alive([os.getpid(), began])
+    assert not procs.alive([os.getpid(), began - 60])
+
+
 # ── 7: waiting ends when it said it would ────────────────────────────────────
 
 
