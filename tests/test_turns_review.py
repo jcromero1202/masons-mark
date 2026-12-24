@@ -685,7 +685,8 @@ def test_all_open_calls_share_what_one_look_reads(tree, monkeypatch):
 @pytest.mark.parametrize("command", ["cd " + "$'a'" * 40 + "|x", "echo $(" * 3000, "echo x > " + "$'a'" * 40 + "'",
                                      "echo $(" * 120 + "echo x" + ")" * 120 + ' "' + "a b" * 40_000 + '"'])
 def test_no_command_takes_long_to_read(command):
-    code = "import sys; from masons_mark import shell; print(shell.reach(sys.stdin.read(), '/tmp', '/tmp').level)"
+    code = ("import sys; from masons_mark import shell; shell.READ_SECS = 99; "   # its time limit must not hide a slow one
+            "print(shell.reach(sys.stdin.read(), '/tmp', '/tmp').level)")
     done = subprocess.run([sys.executable, "-c", code], input=command, capture_output=True, text=True, timeout=10, check=True)
     assert "$(" not in command or done.stdout.strip() == str(ANYTHING)
 
@@ -737,6 +738,8 @@ def folders(tree):
     ("git -C OUT/$X -C ROOT stash pop", ANYTHING, set()),
     ("git -C ROOT -C OUT stash pop", READS, set()),
     ("git -C ROOT -C docs restore -- a.md", NAMED, {"docs/a.md"}),
+    ("git -C DOCS -C .. restore -- f.txt", NAMED, {"f.txt"}),   # `..` after a link is where the link leads
+    ("git -C DOCS/.. restore -- f.txt", NAMED, {"f.txt"}),
     ("tar -xf x.tar -C ROOT", ANYTHING, set()),
     ("tar -xf x.tar -C LINK", ANYTHING, set()),
     ("tar -xf x.tar -C ROOT -C OUT", ANYTHING, set()),
@@ -810,7 +813,8 @@ def test_a_default_with_many_variables_is_read_at_once(tree):
     began = time.process_time()
     assert shell.reach(NESTED, str(tree.path), str(tree.path)).level == ANYTHING
     assert shell.reach(NESTED[:-9] + '}"', str(tree.path), str(tree.path)).level == READS
-    assert shell.reach("awk '" + "print " * 16_000 + "' f.txt", str(tree.path), str(tree.path)).level == ANYTHING
+    assert shell.reach("awk '" + "print " * 9_000 + "' f.txt", str(tree.path), str(tree.path)).level == READS
+    assert not shell._AWK_WRITES.search("print " * 60_000)
     assert time.process_time() - began < 1
 
 
