@@ -55,7 +55,7 @@ hashes, session ids, commit ids and timestamps. A symlink in the working tree is
 by its target name and never read through; an agent's edit made through a symlink to a
 file inside the repository is recorded against that file, because that is the file the
 edit changed. File content is never stored. Paths are stored as hashes, with one
-exception: while `masons-mark commit` is finishing a commit, `inflight.json` lists the
+exception: while `masons-mark commit` is finishing a commit, a file in `inflight/` lists the
 committed paths in clear text, and it stays until the commit's index update is
 complete (`masons-mark repair` completes an interrupted one).
 
@@ -66,6 +66,12 @@ command runs it also holds the words of that command that look like file names. 
 holds the rest of the command or a file's content. To find out whether a call that sent no closing event is
 over, the hook looks in that session's own transcript for the call's id; to see what a command left
 running, it reads the process list with `ps`. Neither is stored.
+
+To word a message, a separate process reads the names of your Claude Code sessions (`~/.claude/sessions`), looks for the
+transcript of a session it mentions (`~/.claude/projects`, `~/.codex/sessions`), and reads the logs of the Claude Code session
+that wrote the file and of its subagents, unless one is larger than 32 MB. The session's name and the description of one command are then shown to the
+other session, and nothing of it is stored. They are somebody else's words: they are cut to one line, without control
+characters, and stand between quotes. `MASONS_MARK_LABELS=0` stops all of this.
 
 The default state
 directory is inside `.git`, so it is never committed.

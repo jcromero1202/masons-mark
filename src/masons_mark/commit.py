@@ -332,25 +332,26 @@ def run(argv: list[str]) -> int:
         _say(f"another session held the commit lock for {wait} s. Nothing was committed; retry.{more}")
         return EXIT_COMMIT_FAILED
     try:
-        for attempt in range(HEAD_MOVED_RETRIES + 1):
-            fd, priv_index = tempfile.mkstemp(prefix="masons-mark-index.", dir=str(git_dir))
-            os.close(fd)
-            os.unlink(priv_index)  # git wants to create the index file itself
-            try:
-                code, moved = _commit_locked(repo, opts, paths, me, priv_index)
-            finally:
-                for leftover in (priv_index, priv_index + ".lock"):
-                    try:
-                        os.unlink(leftover)
-                    except OSError:
-                        pass
-            if not moved:
-                return code
-            if attempt < HEAD_MOVED_RETRIES:
-                _say("another commit landed while this one was prepared; rebuilding on the new "
-                     "HEAD.")
-        _say("HEAD kept moving; nothing was committed. Retry in a moment.")
-        return EXIT_COMMIT_FAILED
+        with L.held():
+            for attempt in range(HEAD_MOVED_RETRIES + 1):
+                fd, priv_index = tempfile.mkstemp(prefix="masons-mark-index.", dir=str(git_dir))
+                os.close(fd)
+                os.unlink(priv_index)  # git wants to create the index file itself
+                try:
+                    code, moved = _commit_locked(repo, opts, paths, me, priv_index)
+                finally:
+                    for leftover in (priv_index, priv_index + ".lock"):
+                        try:
+                            os.unlink(leftover)
+                        except OSError:
+                            pass
+                if not moved:
+                    return code
+                if attempt < HEAD_MOVED_RETRIES:
+                    _say("another commit landed while this one was prepared; rebuilding on the new "
+                         "HEAD.")
+            _say("HEAD kept moving; nothing was committed. Retry in a moment.")
+            return EXIT_COMMIT_FAILED
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
@@ -368,7 +369,7 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
     if L.repair_inflight(repo) != 0:
         _say("an earlier commit is still unfinished and could not be\n"
              "  completed (see the message above). Nothing was committed. Retry, or run\n"
-             "  `masons-mark repair` to see why.")
+             f"  `{L.COMMAND} repair` to see why.")
         return EXIT_LEDGER_ERROR, False
     old_head = L.head_sha(repo, env=env)
     seeded = _git(repo, "read-tree", *([old_head] if old_head else ["--empty"]), env=genv)
@@ -479,7 +480,7 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
             head, ours = None, ""
         if ours:
             _say(f"{type(exc).__name__}: {exc}.\n  The commit WAS made ({ours[:8]}), but the shared "
-                 "index was not updated. `masons-mark repair`\n  (or the next `masons-mark "
+                 f"index was not updated. `{L.COMMAND} repair`\n  (or the next `{L.COMMAND} "
                  "commit`) finishes it; until then the pre-commit hook\n  refuses a plain commit "
                  "that would undo it.")
             return EXIT_OK, False
@@ -490,9 +491,10 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
         _say(f"{type(exc).__name__}: {exc}.\n  HEAD moved to {(head or '?')[:8]} while this command "
              "was committing, and it cannot tell\n  whether that commit is its own. Check "
              "`git log -3 --stat` before retrying: a blind\n  retry can commit the same "
-             "lines twice. `masons-mark repair` then finishes or explains.")
+             f"lines twice. `{L.COMMAND} repair` then finishes or explains.")
         return EXIT_INDETERMINATE, False
     finally:
+        sys.stderr.flush()      # whether the commit was made is said now, before anything else can go wrong
         try:
             unmoved = L.head_sha(repo, env=env) == old_head
         except Exception:  # noqa: BLE001 - cannot tell: the marker stays
@@ -503,7 +505,7 @@ def _commit_locked(repo: Path, opts: Options, paths: list[str], me: str,
             except Exception as exc:  # noqa: BLE001 - the outcome above stands (third re-review)
                 _say_if_possible(
                     f"could not remove the interrupted-commit marker ({type(exc).__name__}); the "
-                    "commit outcome above stands.\n  Run `masons-mark repair`; if it cannot delete "
+                    f"commit outcome above stands.\n  Run `{L.COMMAND} repair`; if it cannot delete "
                     "the file either, it names the file to delete.\n  Until then commits may refuse.")
 
 
@@ -523,11 +525,11 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
                 _say(f"`git commit` exited {done.returncode}, but its commit WAS made ({ours[:8]}).\n"
                      "  git did not finish normally, so its post-commit hook may not have run and\n"
                      "  the shared index was not moved. Do not commit these files again; run\n"
-                     "  `masons-mark repair`, which finishes the index update.")
+                     f"  `{L.COMMAND} repair`, which finishes the index update.")
             else:
                 _say(f"`git commit` exited {done.returncode} while HEAD moved to another commit.\n"
                      "  Check `git log -3 --stat` before retrying: a blind retry can commit the\n"
-                     "  same lines twice. `masons-mark repair` then finishes or explains.")
+                     f"  same lines twice. `{L.COMMAND} repair` then finishes or explains.")
             return EXIT_INDETERMINATE, False, False
         print(file=sys.stderr)
         _say(f"`git commit` exited {done.returncode}; see the output above.")
@@ -550,14 +552,14 @@ def _commit_and_resync(repo: Path, opts: Options, cenv: dict, env: dict, old_hea
              f"  just landed, so the shared index was not moved. Another commit may have landed\n"
              f"  between preparing and making it: a commit of yours whose parent is not\n"
              f"  {old_head[:8]} may undo that commit's changes. Check `git log -3 --stat`, then\n"
-             "  run `masons-mark repair`, which finishes or explains.")
+             f"  run `{L.COMMAND} repair`, which finishes or explains.")
         return EXIT_INDETERMINATE, False, False
     if L.resync_shared_index(repo, old_head, env=env, made=made) != 0:
         resync_failed = True  # keep the in-flight marker: the pre-commit guard reads it
         _say("WARNING: committed, but the shared index could not be moved to the new HEAD, so\n"
              "  it still holds the earlier version of the committed files. A plain `git commit`\n"
              "  now would undo this commit; the pre-commit hook refuses that. Run\n"
-             "  `masons-mark repair` to finish the update (the next `masons-mark commit` does\n"
+             f"  `{L.COMMAND} repair` to finish the update (the next `{L.COMMAND} commit` does\n"
              "  it too).")
 
     # Step 3: say plainly what may need a second look.

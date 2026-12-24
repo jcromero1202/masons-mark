@@ -62,8 +62,8 @@ PASS: two sessions, one file, two clean commits, and turns in the shell.
 ## Install
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.2.0
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.2.0
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.3.0
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.3.0
 cd your-repo
 masons-mark install
 ```
@@ -184,15 +184,23 @@ This is what the second agent reads instead of running its command:
 
 ```
 masons-mark: nothing was run, and nothing was changed.
-app.py is being changed by session claude-3f2a9c1b.
+app.py is being changed by Claude Code session 3f2a9c1b ("Checkout redesign"). It said: "Add the VAT column to the totals"
 First come, first served. Choose one:
   - Do other work, and be told when it is your turn. Run this in the BACKGROUND; it ends then:
       masons-mark wait app.py
   - Need the file now? Ask that session to commit it, or to run `masons-mark claim app.py`:
     then both of you can change it with the edit tool.
-  - Is that session gone for good? Take its change over: masons-mark claim --from claude-3 app.py
+  - Is that session gone for good? Take its change over: masons-mark claim --from 3f2a9c1b app.py
 Do not write the file another way: the change is found afterwards, and it stops both commits.
 ```
+
+The name and the quoted words are Claude Code's own: the name you see in its session list, and the description
+the agent gave the command that wrote the file. They are looked up when the message is written, after the
+decision, and nothing of them is stored. A command is quoted when it is over and was the only tool call of that session, subagents
+included, at the time the file was last changed. While something runs in the background, or with a log of more than 32 MB, nothing is
+quoted. That is strong evidence and no proof: another program can have written the file at that moment, and `cp -p` gives a file an old
+time. Codex sessions are shown by their id.
+`MASONS_MARK_LABELS=0` leaves all of this out.
 
 And when the first one has committed:
 
@@ -259,9 +267,9 @@ working without committing. `--alone` waits until the shell can be used.
 
 ```
 Other sessions in this working tree (working = tool call in the last 15 min; live until 6 h quiet):
-- Claude Code session 3f2a9c1b: working, last tool call 2 min ago; open lines in 2 file(s): src/app.py, tests/test_app.py
+- Claude Code session 3f2a9c1b ("Checkout redesign"): working, last tool call 2 min ago; open lines in 2 file(s): src/app.py, tests/test_app.py
 File turns (one session at a time changes a file through the shell):
-- src/app.py: changed through the shell by session 3f2a9c1b
+- src/app.py: changed through the shell by Claude Code session 3f2a9c1b ("Checkout redesign"). It said: "Add the VAT column to the totals"
 ```
 
 or `No other session is live or owns uncommitted lines in this working tree.` The turns are listed only when there are any. The format
@@ -282,7 +290,8 @@ All settings are environment variables.
 | `MASONS_MARK_ALLOW_AMEND` | `1` skips the amend guard for one command. |
 | `MASONS_MARK_LIVE_TTL` | Seconds a session stays live after its last tool call. Default 21600 (6 h). |
 | `MASONS_MARK_LOCK_WAIT` | Seconds `commit` and `repair` wait for another commit to finish, from 1 to 86400; any other value means the default, 120. Your commit hooks run under that lock, so raise it if they are slow. |
-| `MASONS_MARK_LABELS` | `0` turns off the lookup that labels a session as Claude Code or Codex. |
+| `MASONS_MARK_LABELS` | `0` shows a session by its id only: not which agent it is, its name or what it said. |
+| `MASONS_MARK_COMMAND` | How to call this tool here, for example `uv run masons-mark`. Messages that tell an agent to run a command then print that. Default `masons-mark`. |
 | `MASONS_MARK_OFF` | `1` turns everything off: no recording, no guards, whole-file commits. |
 
 ## Known limits
@@ -316,6 +325,13 @@ where it can.
 - **Some programs are taken at their word.** Ordinary calls of `pytest`, `mypy`, `git commit` and the like count
   as commands that change no file. A test, a plugin, a commit hook or an alias that does change one is not seen as the
   writer, and the change can be taken for that of another command that ran at the same time.
+- **Turns that cannot save their record step aside.** When the disk is full, or another process holds the record for
+  more than 8 seconds, a message says that turn-taking was skipped, and the command or commit is judged by the
+  ownership record alone.
+- **A home folder that hangs can still cost a refusal, in one case.** While another session's command is running, the hook
+  looks in that session's transcript for the end of it. If the folder does not answer for several seconds, for example on a
+  network disk, the hook can run into its time limit. The words in a message do not depend on that folder: they get
+  two seconds, once the decision is made. What is not known by then is left out, so one name can be there and another not.
 - **Without `ps`, or in another container,** nobody can see that an agent has died. Its turn then
   lasts until 6 hours after its last tool call, or until someone uses `claim --from`. Turns
   belong to one working tree; a linked worktree has its own.
@@ -429,7 +445,7 @@ where it can.
 
 ## How it is tested
 
-A tool that decides what goes into your commits has to earn that. For 0.2.0:
+A tool that decides what goes into your commits has to earn that. For 0.2.0, the release that added turns:
 
 - About 800 tests run on Linux and macOS, on Python 3.10 to 3.13, against real throwaway git repositories.
 - The part that reads shell commands was compared with the real thing: thousands of random commands

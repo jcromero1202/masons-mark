@@ -4,6 +4,29 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-24
+
+Messages say who the other session is and what it was doing. What is refused, what a commit takes, the agent
+settings, the git hooks and everything stored are as in 0.2.0. There is nothing to install again, and sessions on
+0.2.0 and 0.3.0 can share a working tree.
+
+### Added
+
+- A message names a Claude Code session as you see it in the session list, and quotes what it said the command was
+  for that wrote the file: `session 3f2a9c1b ("Checkout redesign"). It said: "Add the VAT column to the totals"`.
+  Both are read from Claude Code's own files after the decision is made, by a separate process that gets two
+  seconds. Nothing of it is stored. `MASONS_MARK_LABELS=0` turns it off.
+- `MASONS_MARK_COMMAND` sets how messages call this tool, for example `uv run masons-mark` when it is not on the PATH.
+  An agent runs the command it reads, so it should be one that works.
+
+### Fixed
+
+- A home folder that does not answer could make the hook lose a refusal, because a session's label was looked up while
+  the turn record was locked. The words of a message are now looked up after the decision, without that lock. One case is left: see
+  Known limits in the README.
+- The pre-commit guards give their answer before their reasons, so a full or closed stderr cannot keep a refusal back.
+- Commands in messages can be pasted for a file whose name starts with a dash.
+
 ## [0.2.0] - 2026-12-24
 
 Two sessions no longer change one file through the shell at the same time. The git hooks and the

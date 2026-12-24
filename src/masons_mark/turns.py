@@ -99,7 +99,7 @@ def _locked(repo: Path, wait: float = LOCK_WAIT_SECS) -> Iterator[State]:
     if path.parent.is_symlink():
         raise RuntimeError(f"{path.parent} is a symlink; refusing to use it")
     path.parent.mkdir(exist_ok=True, mode=0o700)
-    with open(path.with_suffix(".lock"), "a+") as lock:
+    with open(path.with_suffix(".lock"), "a+") as lock, L.held():
         deadline = time.monotonic() + wait
         while True:
             try:
@@ -430,6 +430,14 @@ def _names(sids: Iterable[str]) -> str:
     return ", ".join(L.session_label(s) for s in sids)
 
 
+def _wrote(line: str, repo: Path, state: State, rel: str, sids: Iterable[str]) -> str:
+    """The line itself. If it names the one session known to have written this file, `words` may add what it said."""
+    sids = list(sids)
+    if len(sids) == 1 and sids[0] in state["turns"].get(rel, {"shell": {}})["shell"]:
+        L.WROTE[line] = sids[0], str(repo / rel)
+    return line
+
+
 def _quoted(paths: Iterable[str]) -> str:
     return " ".join(shlex.quote(p) for p in paths)
 
@@ -444,7 +452,7 @@ def _unsettled(state: State, paths: Iterable[str], me: str) -> str:
     return ("\n".join(f"{p}: it is not known who made the last change, you or {_names(who) or 'something else'}."
                       for p, who in rows)
             + f"\nDo not wait for this. Read `git diff HEAD -- {names}`. If every line there that is not "
-              f"recorded as another session's is yours: masons-mark claim {names}")
+              f"recorded as another session's is yours: {L.COMMAND} claim {L.as_arguments([p for p, _ in rows])}")
 
 
 def _refusal(repo: Path, state: State, hit: dict[str, list[str]], me: str) -> str:
@@ -455,19 +463,19 @@ def _refusal(repo: Path, state: State, hit: dict[str, list[str]], me: str) -> st
     for rel in held:
         turn = state["turns"].get(rel) or {"shell": {}, "doubt": []}
         by_edit_only = not (set(hit[rel]) & {*turn["shell"], *turn["doubt"]}) and rel not in state["reserved"]
-        rows.append(f"{rel} is being changed by {_names(hit[rel])}"
+        rows.append(_wrote(f"{rel} is being changed by {_names(hit[rel])}"
                     + (" with the edit tool. Use the edit tool on it too, now: then your lines are kept apart."
-                       if by_edit_only else "."))
+                       if by_edit_only else "."), repo, state, rel, hit[rel]))
     more = f"\n(+{len(hit) - len(some)} more file(s))" if len(hit) > len(some) else ""
     text = "masons-mark: nothing was run, and nothing was changed.\n" + "\n".join([*rows, *([unsettled] if unsettled else [])]) + more
     if held:
-        names, who = _quoted(held), sorted({s for r in held for s in hit[r]})
+        names, who = L.as_arguments(held), sorted({s for r in held for s in hit[r]})
         text += (f"\nFirst come, first served. Choose one:\n"
                  f"  - Do other work, and be told when it is your turn. Run this in the BACKGROUND; it ends then:\n"
-                 f"      masons-mark wait {names}\n"
-                 f"  - Need the file now? Ask that session to commit it, or to run `masons-mark claim {names}`:\n"
+                 f"      {L.COMMAND} wait {names}\n"
+                 f"  - Need the file now? Ask that session to commit it, or to run `{L.COMMAND} claim {names}`:\n"
                  f"    then both of you can change it with the edit tool.\n"
-                 f"  - Is that session gone for good? Take its change over: masons-mark claim --from {who[0][:8]} {names}\n"
+                 f"  - Is that session gone for good? Take its change over: {L.COMMAND} claim --from {who[0][:8]} {names}\n"
                  f"Do not write the file another way: the change is found afterwards, and it stops both commits.")
     return text
 
@@ -615,14 +623,14 @@ def _after(repo: Path, me: str, key: str, call: State, command: str = "") -> str
                 notes.append(f"{rel} changed while this command and {_names(others)} could both have written it.")
         if notes:
             notes.append("Neither session can commit these files until that is settled. If the change is yours: "
-                         "masons-mark claim <path>. If you wrote into another session's file by accident, undo "
+                         f"{L.COMMAND} claim <path>. If you wrote into another session's file by accident, undo "
                          "your part and tell that session.")
         for wait in state["waits"].values():
             held = [p for p in wait["paths"] if me in _blockers(repo, state, p, wait["sid"], wait["alone"], opened)]
             if wait["sid"] != me and held and me not in wait["told"]:
                 wait["told"].append(me)
                 notes.append(f"{L.session_label(wait['sid'])} is waiting for {', '.join(held)}. Commit as soon as your "
-                             f"piece is complete, or run `masons-mark claim {_quoted(held)}` so that both of you can "
+                             f"piece is complete, or run `{L.COMMAND} claim {L.as_arguments(held)}` so that both of you can "
                              "change it with the edit tool.")
     return "\n".join(notes)
 
@@ -650,7 +658,7 @@ def commit_check(repo: Path, paths: Iterable[str], me: str, claims: Iterable[str
             if any(shell.covers(c, rel) for c in claimed):
                 maybe = []
             if now := [s for s in wrote if s in opened]:
-                refused.append(f"  {rel}: changed through the shell by {_names(now)}")
+                refused.append(_wrote(f"  {rel}: changed through the shell by {_names(now)}", repo, state, rel, now))
             elif now := [s for s in maybe if s in opened]:
                 refused.append(f"  {rel}: it is not known who wrote part of it (possible: {_names(now)})")
             elif opened - {me} and (wrote or L.UNKNOWN in turn["doubt"]):
@@ -662,7 +670,7 @@ def commit_check(repo: Path, paths: Iterable[str], me: str, claims: Iterable[str
 def explain_commit(refused: list[str]) -> str:
     return ("this commit may hold another open session's work:\n" + "\n".join(refused) + "\n"
             "  Leave those files out, or let that session commit them first.\n"
-            "  Every line in `git diff HEAD -- <path>` is yours after all: masons-mark claim <path> records that.\n"
+            "  Every line in `git diff HEAD -- <path>` is yours after all: " + L.COMMAND + " claim <path> records that.\n"
             "  Taking over that session's work on purpose: MASONS_MARK_ADOPT=<id-prefix>.")
 
 
@@ -714,7 +722,7 @@ def claim(repo: Path, rel: str, me: str, source: str = "") -> tuple[str, tuple[i
                 found = (f"Your claim of {sum(moved)} line(s) is recorded, so neither of you can commit the file now."
                          if any(moved) else "Your claim found no line without an owner and changed nothing.")
                 return (f"{rel} was changed through the shell by {_names(now)}, which is still open and keeps its turn. {found} "
-                        f"Agree with that session. If the change is yours: masons-mark claim --from {now[0][:8]} {_quoted([rel])}. "
+                        f"Agree with that session. If the change is yours: {L.COMMAND} claim --from {now[0][:8]} {L.as_arguments([rel])}. "
                         f"If it is not, that session can commit lines you claimed with MASONS_MARK_ADOPT={me[:8]}"), moved, False
             settled = bool(turn["shell"] or turn["doubt"])
             turn.update(shell={}, doubt=[])
@@ -786,7 +794,7 @@ def _look(repo: Path, paths: list[str], me: str, alone: bool, pid: str, began: f
             return 3, text
         if ring := _circle(repo, state, me, paths, alone, opened):
             return 3, (f"Waiting would never end: {_names(ring)} already waits for a file you hold. Move first: "
-                       "commit what is complete, or run `masons-mark claim <your file>`, then wait again.")
+                       f"commit what is complete, or run `{L.COMMAND} claim <your file>`, then wait again.")
         state["waits"].setdefault(pid, {"sid": me, "paths": paths, "alone": alone, "at": began,
                                         "start": procs.start(int(pid)), "told": []})
         held = {p: who for p in paths if (who := _blockers(repo, state, p, me, alone, opened))}
@@ -806,7 +814,7 @@ def _look(repo: Path, paths: list[str], me: str, alone: bool, pid: str, began: f
         if stopped or time.monotonic() >= end:
             who = _names(stopped or holders or sorted({w["sid"] for w in ahead}))
             return 4, (f"{who} {'has stopped working without committing' if stopped else 'still has'} "
-                       f"{', '.join(held or paths)}. Ask it to commit, or to run `masons-mark claim`, then wait again.")
+                       f"{', '.join(held or paths)}. Ask it to commit, or to run `{L.COMMAND} claim`, then wait again.")
     return None
 
 
@@ -824,9 +832,9 @@ def status(repo: Path, me: str) -> str:
     for rel, turn in sorted(state["turns"].items()):
         maybe = [s for s in turn["doubt"] if s != L.UNKNOWN]
         if rel in dirty and (turn["shell"] or maybe):
-            rows.append(f"- {rel}: " + "; ".join(filter(None, [
+            rows.append(_wrote(f"- {rel}: " + "; ".join(filter(None, [
                 f"changed through the shell by {who(turn['shell'])}" if turn["shell"] else "",
-                f"not known who wrote part of it (possible: {who(maybe)})" if maybe else ""])))
+                f"not known who wrote part of it (possible: {who(maybe)})" if maybe else ""])), repo, state, rel, {*turn["shell"]} - {me}))
     rows += [f"- {rel}: kept for {who([r['sid']])}" for rel, r in sorted(state["reserved"].items()) if r["until"] > time.time()]
     rows += [f"- {who([w['sid']])} waits for {', '.join(w['paths'])}" for p, w in state["waits"].items()
              if not procs.known or procs.alive([int(p), w["start"]])]

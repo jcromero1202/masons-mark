@@ -14,7 +14,6 @@ The properties that matter, each driven to both outcomes:
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import stat
@@ -403,25 +402,6 @@ def test_status_labels_a_recent_session_working_and_drops_a_quiet_one_without_li
     assert re.search(r"working, last tool call \d+ s ago", L.status(repo, A))
     os.utime(state / "live" / L._digest(B), (time.time() - L.DEFAULT_LIVE_TTL_SECS - 60,) * 2)
     assert L.status(repo, A).startswith("No other session")
-
-
-def test_session_labels_are_generic_unless_a_transcript_is_found(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("MASONS_MARK_LABELS")
-    L.session_label.cache_clear()
-    assert L.session_label(A) == f"session {A[:8]}"
-    proj = tmp_path / ".claude" / "projects" / "some-project"
-    proj.mkdir(parents=True)
-    (proj / f"{A}.jsonl").write_text(json.dumps({}) + "\n")
-    L.session_label.cache_clear()
-    assert L.session_label(A) == f"Claude Code session {A[:8]}"
-    day = tmp_path / ".codex" / "sessions" / "2030" / "01" / "02"
-    day.mkdir(parents=True)
-    (day / f"rollout-2030-01-02T03-04-05-{B}.jsonl").write_text("{}\n")
-    assert L.session_label(B) == f"Codex session {B[:8]}"
-    monkeypatch.setenv("MASONS_MARK_LABELS", "0")
-    L.session_label.cache_clear()
-    assert L.session_label(A) == f"session {A[:8]}"
 
 
 @pytest.mark.parametrize("secs, text", [(0, "0 s ago"), (5, "5 s ago"), (59, "59 s ago"),

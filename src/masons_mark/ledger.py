@@ -32,6 +32,7 @@ State lives in ``<git common dir>/masons-mark/`` (mode 0700), or in
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import hashlib
@@ -45,7 +46,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -64,7 +65,9 @@ EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "apply_patch"})
 PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$",
                            re.M)
 SHELL_TOOLS = frozenset({"Bash"})
-COMMIT_HINT = "masons-mark commit -m <message> -- <paths>"
+# How this package is called here, in every command a message tells somebody to run.
+COMMAND = " ".join((os.environ.get("MASONS_MARK_COMMAND") or "").split()) or "masons-mark"
+COMMIT_HINT = f"{COMMAND} commit -m <message> -- <paths>"
 IDENTITY_VARS = ("MASONS_MARK_SESSION", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
 
 
@@ -375,24 +378,43 @@ def is_live(repo: Path, session: str, now: float | None = None) -> bool:
     return seen is not None and ((now or time.time()) - seen) <= live_ttl()
 
 
-@functools.lru_cache(maxsize=256)
+# For `masons_mark.words`, once a message is ready: the sessions this process named, and the lines that say
+# which session changed which file. An id that two sessions share once shortened stands for neither.
+NAMED: dict[str, str] = {}
+WROTE: dict[str, tuple[str, str]] = {}
+_held = 0
+
+
+@contextlib.contextmanager
+def held() -> Iterator[None]:
+    """Around whatever others wait for: a lock, or a guard's answer. Until it ends no words are looked
+    up, and what is written to stderr waits (`words.Dressed`)."""
+    global _held
+    _held += 1
+    try:
+        yield
+    finally:
+        _held -= 1
+
+
+def is_held() -> bool:
+    return _held > 0
+
+
 def session_label(session: str) -> str:
-    """Human label for a session id. Display only; a cheap fixed-depth lookup."""
+    """How a message calls a session. Looks nothing up: this is also used while a lock is held."""
     if not session or session == UNKNOWN:
         return "an unknown origin"
-    short = session if len(session) <= 24 else session[:8]
-    if (os.environ.get("MASONS_MARK_LABELS") or "").strip() == "0":
-        return f"session {short}"
-    home = Path.home()
-    try:
-        if any((home / ".claude" / "projects").glob(f"*/{session}.jsonl")):
-            return f"Claude Code session {short}"
-        codex = home / ".codex" / "sessions"
-        if codex.is_dir() and next(codex.glob(f"*/*/*/rollout-*{session}*.jsonl"), None):
-            return f"Codex session {short}"
-    except OSError:
-        pass
-    return f"session {short}"
+    label = f"session {session if len(session) <= 24 else session[:8]}"
+    if NAMED.setdefault(label, session) != session:
+        NAMED[label] = ""
+    return label
+
+
+def as_arguments(paths: Iterable[str]) -> str:
+    """These files, to put behind one of our commands in a message."""
+    shown = " ".join(shlex.quote(p) for p in paths)
+    return f"-- {shown}" if any(p.startswith("-") for p in paths) else shown
 
 
 def _age(repo: Path, session: str) -> str:
@@ -612,6 +634,8 @@ class _FileState:
     def __enter__(self) -> _FileState:
         self._fh = open(self.lock_path, "a", encoding="utf-8")
         fcntl.flock(self._fh, fcntl.LOCK_EX)
+        self._hold = held()
+        self._hold.__enter__()
         try:
             raw: str | None = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -643,6 +667,7 @@ class _FileState:
         if self._fh is not None:
             fcntl.flock(self._fh, fcntl.LOCK_UN)
             self._fh.close()
+            self._hold.__exit__(None, None, None)
 
 
 def _stat_sig(full: Path) -> list[int] | None:
@@ -1088,7 +1113,7 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
         if v.unknown:
             refusals.append(f"  {rel}: shared with {who}; {count_lines(v.unknown, v.unknown_removed)} have no recorded "
                             "author (a shell edit, another process, or two edits at the same "
-                            f"moment). If they are yours, run `masons-mark claim {rel}` or "
+                            f"moment). If they are yours, run `{COMMAND} claim {as_arguments([rel])}` or "
                             f"re-run with --claim {rel}.")
             continue
         try:
@@ -1215,7 +1240,7 @@ def resync_shared_index(repo: Path, old_head: str, env: Mapping[str, str] | None
                 print(f"masons-mark: {', '.join(names[:5])} {'has' if len(names) == 1 else 'have'} "
                       "unresolved conflict entries in the index, so the shared index was\n"
                       "  not updated. Resolve the conflict (`git status`), then run "
-                      "`masons-mark repair`.", file=sys.stderr)
+                      f"`{COMMAND} repair`.", file=sys.stderr)
                 return 1
             index = _index_map(repo, paths, cenv)
             intent = intent_to_add(repo, paths, cenv)
@@ -1532,7 +1557,7 @@ def guard_reversal(repo: Path, env: Mapping[str, str] | None = None) -> int:
     shown = ", ".join(undo[:5]) + (f" (+{len(undo) - 5} more)" if len(undo) > 5 else "")
     stalled = "" if _pid_alive(data.get("pid")) else (
         " That commit command is no longer running, so the update was interrupted: run "
-        "`masons-mark repair`, which finishes it, then retry.")
+        f"`{COMMAND} repair`, which finishes it, then retry.")
     print(f"masons-mark: this commit would undo the commit just made by `masons-mark commit` "
           f"({head[:8]}): the index still holds the earlier version of {shown}. It is being "
           f"updated right now; retry in a moment.{stalled}", file=sys.stderr)
@@ -1619,7 +1644,7 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
     print("\n".join(problems), file=sys.stderr)
     print(f"  Commit with `{COMMIT_HINT}`, which stages only your own lines.\n"
           "  Taking over that session's work on purpose: MASONS_MARK_ADOPT=<id-prefix> (or any).\n"
-          "  Your own shell edits: `masons-mark claim <path>`, or MASONS_MARK_CLAIM=<path>[,<path>].",
+          f"  Your own shell edits: `{COMMAND} claim <path>`, or MASONS_MARK_CLAIM=<path>[,<path>].",
           file=sys.stderr)
     if mode == "0":
         print("  (MASONS_MARK_ENFORCE=0: reporting only, commit allowed.)", file=sys.stderr)

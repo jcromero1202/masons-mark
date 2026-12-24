@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from masons_mark import ledger as L
+from masons_mark import words
 
 A = "aaaaaaaa-1111-4111-8111-111111111111"
 B = "bbbbbbbb-2222-4222-8222-222222222222"
@@ -46,10 +47,12 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("MASONS_MARK_STATE_DIR", str(state))
     for name in (*IDENTITY_VARS, "MASONS_MARK_ADOPT", "MASONS_MARK_CLAIM", "MASONS_MARK_ENFORCE",
                  "MASONS_MARK_OFF", "MASONS_MARK_ALLOW_AMEND", "MASONS_MARK_LIVE_TTL",
-                 "MASONS_MARK_LOCK_WAIT", "MASONS_MARK_TURNS",
+                 "MASONS_MARK_LOCK_WAIT", "MASONS_MARK_TURNS", "MASONS_MARK_COMMAND",
                  "GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE"):
         monkeypatch.delenv(name, raising=False)
-    L.session_label.cache_clear()
+    for remembered in (L.NAMED, L.WROTE, words._agents):
+        remembered.clear()
+    monkeypatch.setattr(words, "_spent", 0.0)
     L._ensure_root.cache_clear()
     return state
 

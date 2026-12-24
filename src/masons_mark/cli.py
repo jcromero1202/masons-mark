@@ -7,11 +7,13 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
 from . import ledger as L
 from . import turns as T
+from .words import Dressed, dress
 
 USAGE = f"""\
 masons-mark {__version__}: line-level ownership for several agent sessions in one git working tree
@@ -36,6 +38,7 @@ Session identity: MASONS_MARK_SESSION, else the hook payload's session_id, else
 CODEX_SESSION_ID, else CLAUDE_CODE_SESSION_ID.
 """
 
+HOOK_SECS = 12                  # below the hook timeout: what is left of it goes to the wording
 HOOK_COMMANDS = {"hook", "guard-staged", "guard-amend", "settle", "settle-rewrite"}
 REWRITE_KINDS = ("amend", "rebase")
 
@@ -151,9 +154,10 @@ def _toplevel() -> Path | None:
 
 def _verdict(rc: int) -> int:
     """A guard's refusal is exit 1 plus the token `refuse` on stdout. The token is what
-    lets the hook shim tell a refusal from an interpreter that exited 1 on its own."""
+    lets the hook shim tell a refusal from an interpreter that exited 1 on its own. The reasons
+    wait until it is out (`ledger.held`): they may not fit, or take long."""
     if rc == L.EXIT_REFUSED:
-        print("refuse")
+        print("refuse", flush=True)
     return rc
 
 
@@ -202,7 +206,7 @@ def _turns_event(payload: dict) -> tuple[str, str]:
 
 
 def _agent_hook(payload: dict) -> int:
-    event = payload.get("hook_event_name") or ""
+    event, end = payload.get("hook_event_name") or "", time.monotonic() + HOOK_SECS
     # Turns decide first: a refused edit must not be recorded as an open one.
     refusal, _ = _turns_event(payload) if event == "PreToolUse" else ("", "")
     if refusal:
@@ -210,7 +214,7 @@ def _agent_hook(payload: dict) -> int:
             T.still_here(payload)
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": event, "permissionDecision": "deny",
-            "permissionDecisionReason": refusal}}))
+            "permissionDecisionReason": dress(refusal, end - time.monotonic())}}))
         return 0
     context = L.hook(payload) if event not in ("Stop", "SessionEnd") else None
     if event != "PreToolUse":
@@ -218,7 +222,7 @@ def _agent_hook(payload: dict) -> int:
         context = "\n".join(filter(None, [context, note]))
     if context:
         print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": event or "PostToolUse", "additionalContext": context}}))
+            "hookEventName": event or "PostToolUse", "additionalContext": dress(context, end - time.monotonic())}}))
     return 0
 
 
@@ -241,19 +245,21 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         return 2
     me = L.current_session()
     if cmd == "guard-staged":
-        code = L.guard_staged(repo, me)
-        if code == 0:
-            try:
-                code = T.guard_staged(repo, me)
-            except Exception as exc:  # noqa: BLE001 - the ledger's own verdict stands
-                print(f"masons-mark guard-staged: turn-taking skipped after internal error "
-                      f"{type(exc).__name__}: {exc}", file=sys.stderr)
-        return _verdict(code)
+        with L.held():
+            code = L.guard_staged(repo, me)
+            if code == 0:
+                try:
+                    code = T.guard_staged(repo, me)
+                except Exception as exc:  # noqa: BLE001 - the ledger's own verdict stands
+                    print(f"masons-mark guard-staged: turn-taking skipped after internal error "
+                          f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            return _verdict(code)
     if cmd == "guard-amend":
         pid = opts["pid"]
         if pid is not None and not L.parent_is_amend(pid):
             return 0
-        return _verdict(L.guard_amend(repo, me))
+        with L.held():
+            return _verdict(L.guard_amend(repo, me))
     if cmd == "settle":
         if not L.is_off():
             pid = opts["pid"]
@@ -271,7 +277,8 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
                   file=sys.stderr)
             return 1
         try:
-            rc = L.repair_inflight(repo)
+            with L.held():
+                rc = L.repair_inflight(repo)
         finally:
             lock.close()
         if rc != 0:
@@ -281,10 +288,10 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         print("masons-mark repair: nothing is left unfinished.")
         return 0
     if cmd == "status":
-        print(L.status(repo, me))
+        print(dress(L.status(repo, me)))
         try:
             if turns := T.status(repo, me):
-                print(turns)
+                print(dress(turns))
         except Exception as exc:  # noqa: BLE001 - the ledger's own report stands
             print(f"masons-mark status: turn-taking skipped after internal error "
                   f"{type(exc).__name__}: {exc}", file=sys.stderr)
@@ -298,7 +305,7 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         if cmd == "wait":
             code, text = T.wait(repo, [_inside(repo, raw) for raw in opts["paths"]], me,
                                 alone=opts["alone"], limit=opts["limit"])
-            print(text)
+            print(dress(text))
             return code
         rels = [_claimable(repo, raw) for raw in opts["paths"]]   # all checked before any claim
         total, refused = 0, False
@@ -309,8 +316,8 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
                 refused = True
                 continue
             total += added + removed + settled
-            print(f"masons-mark: {rel}: {added} added and {removed} removed unattributed line(s) "
-                  f"now belong to {L.session_label(me)}")
+            print(dress(f"masons-mark: {rel}: {added} added and {removed} removed unattributed line(s) "
+                        f"now belong to {L.session_label(me)}"))
         if refused:
             return 1
         if not total:
@@ -349,6 +356,9 @@ def main(argv: list[str] | None = None) -> int:
         if opts.get("help"):
             print(_help(cmd), end="")
             return 0
+    sys.stderr = Dressed(sys.stderr)
+    with contextlib.suppress(AttributeError, ValueError):   # a name the terminal cannot show is no reason to fail
+        sys.stdout.reconfigure(errors="backslashreplace")
     try:
         return _run(cmd, rest, opts)
     except Usage as exc:
@@ -363,3 +373,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print(f"masons-mark {cmd}: internal error {type(exc).__name__}: {exc}", file=sys.stderr)
         return 6 if cmd == "commit" else 2
+    finally:
+        sys.stderr.close()
+        sys.stderr = sys.stderr.stream
