@@ -183,4 +183,5 @@ masons-mark uninstall
 
 removes the git hook shims (restoring any hook they replaced) and prints where the
 ownership records are, in case you want to delete them. Remove the `masons-mark hook`
-and `masons-mark message-hook` entries from `.claude/settings.json` and `.codex/hooks.json` yourself.
+entries from `.claude/settings.json` and `.codex/hooks.json`, and the `masons-mark message-hook` entry from
+`.claude/settings.json`, yourself.
