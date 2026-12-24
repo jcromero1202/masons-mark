@@ -9,7 +9,7 @@
 Claude Code is fixing a test while Codex refactors the same file. Git sees one pile of changes, so
 whoever commits first can ship the other's half-finished lines.
 
-<p align="center"><a href="docs/masons-mark.mp4"><img src="docs/masons-mark.gif" width="860" alt="A short animation in two parts. File edits: Claude Code and Codex change the same file, a plain git commit that would take both is refused, and each then commits only its own line. Shell commands: Claude Code changes a file with sed, Codex's sed on the same file is stopped before it runs, and after Claude Code commits, Codex is told it is its turn."></a></p>
+<p align="center"><a href="https://cdn.jsdelivr.net/gh/jcromero1202/masons-mark@ad3d0c4ebaec485c7d4067e31229ed0f5105f4ab/docs/masons-mark.mp4"><img src="docs/masons-mark.gif" width="860" alt="A short animation in two parts. File edits: Claude Code and Codex change the same file, a plain git commit that would take both is refused, and each then commits only its own line. Shell commands: Claude Code changes a file with sed, Codex's sed on the same file is stopped before it runs, and after Claude Code commits, Codex is told it is its turn."></a></p>
 
 Agents change files in two ways, and Mason's Mark covers both:
 
@@ -21,7 +21,7 @@ Agents change files in two ways, and Mason's Mark covers both:
 A commit that would carry someone else's work is refused, with whose it is and what to do next. It is all
 Python's standard library and git hooks: no server, no network, no worktree per agent.
 
-**[Try the demo](#60-second-demo)** · [Install](#install) · [How it works](#how-it-works) · [How it is tested](#how-it-is-tested) · [Full video, 42 seconds](docs/masons-mark.mp4)
+**[Try the demo](#60-second-demo)** · [Install](#install) · [How it works](#how-it-works) · [How it is tested](#how-it-is-tested) · [Full video, 42 seconds](https://cdn.jsdelivr.net/gh/jcromero1202/masons-mark@ad3d0c4ebaec485c7d4067e31229ed0f5105f4ab/docs/masons-mark.mp4)
 
 > Tracking file edits is in daily use on a busy shared repository. Turns are new. Neither can see everything, so read
 > the [known limits](#known-limits) before you rely on it.
