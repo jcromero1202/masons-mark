@@ -762,7 +762,7 @@ LEVELS = {"reads": shell.READS, "named": shell.NAMED, "anything": shell.ANYTHING
 @pytest.mark.parametrize(("command", "level", "names"), [
     ("git log | head -3; uv run python -m pytest -q tests/a.py 2>&1 | tail", "reads", set()),
     ("grep -n 'a > b; rm x' f.py && echo $(git rev-parse HEAD)", "reads", set()),
-    ("M=docs/a.md; sed -i -E '4s|a;b|c|' $M", "named", {"docs/a.md"}),
+    ("M=docs/a.md; sed -i -E '4s|a;b|c|' $M", "anything" if sys.platform == "darwin" else "named", {"docs/a.md"}),
     ("sed -i '' 's/a/b/' f.txt", "named", {"f.txt"}),
     ("cd docs && cp a.md b.md", "named", {"docs/b.md"}),
     ("timeout 9 uv run --project x python - <<'E'\nopen('docs/a.md','w').write('x')\nE", "named", {"docs/a.md"}),
@@ -778,7 +778,7 @@ LEVELS = {"reads": shell.READS, "named": shell.NAMED, "anything": shell.ANYTHING
     ("tar -x -C {out}/x -f a.tar", "reads", set()), ("tar -x -f a.tar", "anything", set()),
     ("bash -c 'echo x > f.txt; cat g.txt'", "named", {"f.txt"}), ('bash -lc "cd docs && rm a.md"', "named", {"docs/a.md"}),
     ("sh -c './tool'", "anything", set()), ("echo x > $NOWHERE", "anything", set()), ("echo x > /elsewhere/$NAME", "reads", set()),
-    ("sed -i -e s/a/b/ -e 's|c*|d|' f.txt g.txt", "named", {"f.txt", "g.txt"}), ("perl -0pi -e 's/a/b/' f.txt", "named", {"f.txt"}),
+    ("sed -i -e s/a/b/ -e 's|c*|d|' f.txt g.txt", "anything" if sys.platform == "darwin" else "named", {"f.txt", "g.txt"}), ("perl -0pi -e 's/a/b/' f.txt", "named", {"f.txt"}),
     ("sed -i s/a/b/ $F g.txt", "anything", {"g.txt"}), ("sed -ie s/a/b/ f.txt", "anything", {"f.txt"}),
     ("sed -i s/a/b/ not-there.txt", "named", {"not-there.txt"}), ("perl -pi -e s/a/b/ not-there.txt", "named", {"not-there.txt"}),
     ("sed -i s/a/b/", "anything", set()),

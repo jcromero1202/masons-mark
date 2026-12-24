@@ -249,7 +249,7 @@ def test_a_command_names_exactly_the_files_it_writes_or_says_it_cannot_tell(repo
     ("sed -E -n '/a[/b/,$p;s,x/w y,z,gp;5q' g.txt", ANYTHING, set()),
     ("sed -E -n '/a[bc]/,$p;s,x/w y,z,gp;5q' g.txt", READS, set()),
     ("sed ':a;N;$!ba;s/\\n/ /g' g.txt", READS, set()),
-    ("sed -I '' s/a/b/ f.txt", ANYTHING if sys.platform == "darwin" else NAMED, {"f.txt"}),
+    ("sed -I '' s/a/b/ f.txt", NAMED, {"f.txt"}),
     ("perl -MFile::Copy -e 'copy(q(g.txt), q(f.txt))'", ANYTHING, set()),
     ("perl -pi -e 's%a%unlink q(f.txt)%e' g.txt", ANYTHING, {"g.txt"}),
     ("perl -pi -e 's/a/@{[unlink q(f.txt)]}/' g.txt", ANYTHING, {"g.txt"}),

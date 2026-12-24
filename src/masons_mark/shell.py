@@ -391,8 +391,8 @@ class _Reader:
         scripts, files, given, unread, inside, backup = [], [], False, False, False, False
         words = iter(rest)
         for word in words:
-            if inside and backup is None:   # on macOS the word after `-i` may be a suffix
-                backup = sys.platform == "darwin" and word != ""
+            if inside and backup is None:   # on macOS `sed -i -e ...` keeps the old file as `f-e`
+                backup = sys.platform == "darwin" and name == "sed" and word.startswith("-")
             if m := re.fullmatch(r"-(?!M|\w*[iI])\w*([ef])|--(expression|file)", word):
                 given, script = True, next(words, "$")
                 scripts.append(script)
