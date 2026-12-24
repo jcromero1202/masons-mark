@@ -2033,21 +2033,9 @@ def _live_sessions(repo: Path) -> dict[str, float]:
     return out
 
 
-def status(repo: Path, me: str, now: float | None = None) -> str:
-    """READ-ONLY answer to "is another session still working here?".
-
-    Writes nothing (no observation, no heartbeat, no state directory), so asking cannot
-    make anyone live. Line ownership is read for files that are dirty right now; a
-    recorded owner whose line has since been committed or reverted can still appear until
-    that file's next observation, so treat the file list as an upper bound."""
-    now = now or time.time()
-    ttl = live_ttl()
-    seen = _live_sessions(repo)
-    open_files: dict[str, list[str]] = {}
-    try:
-        dirty = dirty_paths(repo, cap=None)[0]
-    except GitError as exc:
-        return f"Could not read the working tree ({exc}); nothing can be said about other sessions."
+def open_files(repo: Path, dirty: Iterable[str]) -> dict[str, list[str]]:
+    """session -> those of these files in which the ledger has lines of it."""
+    found: dict[str, list[str]] = {}
     for rel in dirty:
         try:
             lines = json.loads(_record_path(repo, rel).read_text(encoding="utf-8")).get("lines") or {}
@@ -2058,8 +2046,26 @@ def status(repo: Path, me: str, now: float | None = None) -> str:
             named |= _participants(owner) if owner.startswith(CONTESTED) else (
                 {owner} if _is_session(owner) else set())
         for owner in named:
-            open_files.setdefault(owner, []).append(rel)
-    others = sorted((set(seen) | set(open_files)) - {me}, key=lambda s: -(seen.get(s) or 0.0))
+            found.setdefault(owner, []).append(rel)
+    return found
+
+
+def status(repo: Path, me: str, now: float | None = None) -> str:
+    """READ-ONLY answer to "is another session still working here?".
+
+    Writes nothing (no observation, no heartbeat, no state directory), so asking cannot
+    make anyone live. Line ownership is read for files that are dirty right now; a
+    recorded owner whose line has since been committed or reverted can still appear until
+    that file's next observation, so treat the file list as an upper bound."""
+    now = now or time.time()
+    ttl = live_ttl()
+    seen = _live_sessions(repo)
+    try:
+        dirty = dirty_paths(repo, cap=None)[0]
+    except GitError as exc:
+        return f"Could not read the working tree ({exc}); nothing can be said about other sessions."
+    held_files = open_files(repo, dirty)
+    others = sorted((set(seen) | set(held_files)) - {me}, key=lambda s: -(seen.get(s) or 0.0))
     rows = []
     for session in others:
         last = seen.get(session)
@@ -2070,9 +2076,9 @@ def status(repo: Path, me: str, now: float | None = None) -> str:
             when = f"last tool call {_ago(now - last)}"
             state = ("working" if mins < 15 else
                      "idle" if now - last <= ttl else "quiet (lines adoptable)")
-        if last is not None and now - last > ttl and session not in open_files:
+        if last is not None and now - last > ttl and session not in held_files:
             continue
-        files = sorted(open_files.get(session, []))
+        files = sorted(held_files.get(session, []))
         shown = ", ".join(files[:6]) + (f" (+{len(files) - 6} more)" if len(files) > 6 else "")
         rows.append(f"- {session_label(session)}: {state}, {when}; "
                     f"open lines in {len(files)} file(s){': ' + shown if files else ''}")

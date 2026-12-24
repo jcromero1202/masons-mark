@@ -7,6 +7,7 @@ that changes costs a few words of a message and nothing else.
 
 Question, on stdin: {"sessions": [id], "changes": [[id, file]]}. Answer, one JSON line each as soon as it is
 known: {"session": id, "agent": "Claude Code", "name": "..."} and {"change": n, "said": "..."}.
+Or {"open": true}: every session of Claude Code that is open, with its name and whether that is "derived" (made up).
 """
 
 from __future__ import annotations
@@ -27,9 +28,9 @@ TEXT = 1000                     # characters of a name or a description that are
 LOG_BYTES = 32 * 1024 * 1024    # of a session with a longer log nothing is quoted: half a log cannot say what else was running
 
 
-def names(home: Path) -> dict[str, str]:
-    """session -> the name its owner sees. Names that Claude Code made up itself are left out."""
-    found: dict[str, tuple[float, str]] = {}
+def records(home: Path) -> dict[str, dict]:
+    """session -> what Claude Code wrote down about it last."""
+    found: dict[str, tuple[float, dict]] = {}
     try:
         with os.scandir(home / ".claude" / "sessions") as folder:
             entries = [e for e in itertools.islice(folder, NAME_FILES) if e.name.endswith(".json")]
@@ -41,12 +42,21 @@ def names(home: Path) -> dict[str, str]:
             if not stat.S_ISREG(info.st_mode) or info.st_size > NAME_BYTES:
                 continue
             data = json.loads(Path(entry.path).read_bytes())
-            sid, name = data["sessionId"], data.get("name")
-            if isinstance(name, str) and info.st_mtime > found.get(sid, (0.0, ""))[0]:
-                found[sid] = info.st_mtime, "" if data.get("nameSource") == "derived" else name
+            if isinstance(data.get("name"), str) and info.st_mtime > found.get(data["sessionId"], (0.0, {}))[0]:
+                found[data["sessionId"]] = info.st_mtime, data
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             continue
-    return {sid: name for sid, (_, name) in found.items()}
+    return {sid: data for sid, (_, data) in found.items()}
+
+
+def is_running(pid: object) -> bool:
+    try:
+        os.kill(int(str(pid)), 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def logs(home: Path, sid: str) -> list[Path]:
@@ -106,7 +116,14 @@ def main() -> None:
     def tell(answer: dict) -> None:
         print(json.dumps(answer), flush=True)
 
-    known = names(home)
+    known = records(home)
+    if asked.get("open"):
+        for sid, data in known.items():
+            if is_running(data.get("pid")):
+                tell({"session": sid, "name": data["name"], "derived": data.get("nameSource") == "derived"})
+        return
+    # A name that Claude Code made up itself says nothing.
+    known = {sid: data["name"] for sid, data in known.items() if data.get("nameSource") != "derived"}
     for sid in asked["sessions"]:
         agent = "Claude Code" if known.get(sid) or logs(home, sid) else "Codex" if is_codex(home, sid) else ""
         tell({"session": sid, "agent": agent, "name": known.get(sid, "")[:TEXT]})

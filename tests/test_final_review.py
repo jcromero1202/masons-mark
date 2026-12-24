@@ -15,7 +15,7 @@ from masons_mark import ledger as L
 
 from conftest import BASE, A, B, as_session, edit, git, mm
 
-SUBCOMMANDS = ("commit", "status", "claim", "repair", "install", "uninstall", "hook",
+SUBCOMMANDS = ("commit", "status", "claim", "repair", "install", "uninstall", "hook", "message-hook",
                "guard-staged", "guard-amend", "settle", "settle-rewrite")
 
 

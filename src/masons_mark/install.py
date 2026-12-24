@@ -132,15 +132,16 @@ def hook_lines(name: str) -> str:
 
 
 def claude_settings(cmd: list[str] | None = None) -> dict:
-    hook_cmd = "masons-mark hook" if cmd is None else shlex.join([*cmd, "hook"])
-    entry = {"type": "command", "command": hook_cmd, "timeout": 20}
-    return {
-        "hooks": {
-            **{event: [{"matcher": "Edit|Write|MultiEdit|Bash", "hooks": [entry]}]
-               for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure")},
-            **{event: [{"hooks": [entry]}] for event in ("Stop", "SessionEnd")},
-        }
+    def entry(name: str) -> list[dict]:
+        command = f"masons-mark {name}" if cmd is None else shlex.join([*cmd, name])
+        return [{"type": "command", "command": command, "timeout": 20}]
+    hooks = {
+        **{event: [{"matcher": "Edit|Write|MultiEdit|Bash", "hooks": entry("hook")}]
+           for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure")},
+        **{event: [{"hooks": entry("hook")}] for event in ("Stop", "SessionEnd")},
     }
+    hooks["PreToolUse"].append({"matcher": "SendMessage", "hooks": entry("message-hook")})
+    return {"hooks": hooks}
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:

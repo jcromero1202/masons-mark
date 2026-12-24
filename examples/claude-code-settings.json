@@ -10,6 +10,16 @@
             "timeout": 20
           }
         ]
+      },
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "masons-mark message-hook",
+            "timeout": 20
+          }
+        ]
       }
     ],
     "PostToolUse": [

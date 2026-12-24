@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__
+from . import __version__, others
 from . import ledger as L
 from . import turns as T
 from .words import Dressed, dress
@@ -39,7 +39,7 @@ CODEX_SESSION_ID, else CLAUDE_CODE_SESSION_ID.
 """
 
 HOOK_SECS = 12                  # below the hook timeout: what is left of it goes to the wording
-HOOK_COMMANDS = {"hook", "guard-staged", "guard-amend", "settle", "settle-rewrite"}
+HOOK_COMMANDS = {"hook", "message-hook", "guard-staged", "guard-amend", "settle", "settle-rewrite"}
 REWRITE_KINDS = ("amend", "rebase")
 
 # Per-command usage. Every command answers -h/--help with its own entry and exits 0 BEFORE
@@ -69,6 +69,8 @@ COMMAND_HELP = {
                   "Remove the git hook shims, restoring any hook they replaced. A shim edited\n"
                   "since it was written is left in place and named (exit 1)."),
     "hook": ("hook < payload.json", "Agent hook entry: reads one Claude Code hook payload on stdin."),
+    "message-hook": ("message-hook < payload.json",
+                     "Claude Code hook for SendMessage: stops a message that would reach the wrong session."),
     "guard-staged": ("guard-staged", "pre-commit: refuse another live session's staged lines."),
     "guard-amend": ("guard-amend [--parent-pid N]",
                     "pre-commit: refuse amending a HEAD this session did not make."),
@@ -98,7 +100,7 @@ def parse(cmd: str, args: list[str]) -> dict:
     options = args[:args.index("--")] if "--" in args else args
     if "-h" in options or "--help" in options:
         return {"help": True}
-    if cmd in ("status", "repair", "hook", "guard-staged"):
+    if cmd in ("status", "repair", "hook", "message-hook", "guard-staged"):
         if args:
             raise Usage(f"{cmd} takes no arguments (got {args[0]!r})")
         return {}
@@ -205,6 +207,18 @@ def _turns_event(payload: dict) -> tuple[str, str]:
         return "", ""
 
 
+def _message_hook(payload: dict) -> int:
+    """The check of a message to another session. An entry point of its own: to `hook`, such a call is any
+    other call, which shows that the session is alive."""
+    refusal = ""
+    with contextlib.suppress(Exception):
+        refusal = others.check(payload, HOOK_SECS)
+    if refusal:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": refusal}}))
+    return 0
+
+
 def _agent_hook(payload: dict) -> int:
     event, end = payload.get("hook_event_name") or "", time.monotonic() + HOOK_SECS
     # Turns decide first: a refused edit must not be recorded as an open one.
@@ -220,6 +234,9 @@ def _agent_hook(payload: dict) -> int:
     if event != "PreToolUse":
         _, note = _turns_event(payload)
         context = "\n".join(filter(None, [context, note]))
+    if not context:             # what is known already does not wait for news; that is told next time
+        with contextlib.suppress(Exception):
+            context = others.note(payload, end - time.monotonic())
     if context:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": event or "PostToolUse", "additionalContext": dress(context, end - time.monotonic())}}))
@@ -229,6 +246,8 @@ def _agent_hook(payload: dict) -> int:
 def _run(cmd: str, args: list[str], opts: dict) -> int:
     if cmd == "hook":
         return _agent_hook(json.loads(sys.stdin.read() or "{}"))
+    if cmd == "message-hook":
+        return _message_hook(json.loads(sys.stdin.read() or "{}"))
     if cmd == "commit":
         from .commit import run
         return run(args)

@@ -275,6 +275,21 @@ File turns (one session at a time changes a file through the shell):
 or `No other session is live or owns uncommitted lines in this working tree.` The turns are listed only when there are any. The format
 may change between releases; do not parse it.
 
+### Who else is here
+
+Sessions come and go, and the others should know. After a command or an edit, a session is told once which other sessions
+opened or closed in the working tree since its last call, and in which files a closed one left uncommitted lines:
+
+```
+Claude Code session 3f2a9c1b ("Checkout redesign") closed. It left uncommitted lines in app.py.
+```
+
+Claude Code sessions can also write to each other by name. A message is stopped before it is sent, with the reason, when several
+open sessions have that name, when Claude Code made the name up (it looks like an id and is none), or when the text is about
+another session's id or commit. To send it anyway, the agent puts the reader's session id in the message, or with a name that several have,
+the `[ref]` that Claude Code lists behind it. This needs the `PreToolUse` entry for `SendMessage`, as in `examples/claude-code-settings.json`. `MASONS_MARK_NOTES=0` turns the notes and this check off; the check
+needs the names, so `MASONS_MARK_LABELS=0` turns it off too.
+
 ## Configuration
 
 All settings are environment variables.
@@ -290,6 +305,7 @@ All settings are environment variables.
 | `MASONS_MARK_ALLOW_AMEND` | `1` skips the amend guard for one command. |
 | `MASONS_MARK_LIVE_TTL` | Seconds a session stays live after its last tool call. Default 21600 (6 h). |
 | `MASONS_MARK_LOCK_WAIT` | Seconds `commit` and `repair` wait for another commit to finish, from 1 to 86400; any other value means the default, 120. Your commit hooks run under that lock, so raise it if they are slow. |
+| `MASONS_MARK_NOTES` | `0` leaves out the notes about sessions that opened or closed, and the check of messages between sessions. |
 | `MASONS_MARK_LABELS` | `0` shows a session by its id only: not which agent it is, its name or what it said. |
 | `MASONS_MARK_COMMAND` | How to call this tool here, for example `uv run masons-mark`. Messages that tell an agent to run a command then print that. Default `masons-mark`. |
 | `MASONS_MARK_OFF` | `1` turns everything off: no recording, no guards, whole-file commits. |

@@ -43,6 +43,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("MASONS_MARK_LABELS", "0")
+    monkeypatch.setenv("MASONS_MARK_NOTES", "0")
     state = tmp_path / "state"
     monkeypatch.setenv("MASONS_MARK_STATE_DIR", str(state))
     for name in (*IDENTITY_VARS, "MASONS_MARK_ADOPT", "MASONS_MARK_CLAIM", "MASONS_MARK_ENFORCE",

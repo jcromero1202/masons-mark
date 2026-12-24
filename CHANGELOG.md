@@ -6,9 +6,10 @@ All notable changes to this project are recorded here. The format follows
 
 ## [0.3.0] - 2026-12-24
 
-Messages say who the other session is and what it was doing. What is refused, what a commit takes, the agent
-settings, the git hooks and everything stored are as in 0.2.0. There is nothing to install again, and sessions on
-0.2.0 and 0.3.0 can share a working tree.
+Messages say who the other session is and what it was doing, and sessions learn who else is here. Which change to a file is
+refused, what a commit takes, the git hooks and the ownership and turn records are as in 0.2.0. Sessions on 0.2.0 and 0.3.0 can share
+a working tree. There is nothing to install again, with one exception: the check of messages needs the new `PreToolUse`
+entry for `SendMessage` from `examples/claude-code-settings.json`.
 
 ### Added
 
@@ -16,6 +17,11 @@ settings, the git hooks and everything stored are as in 0.2.0. There is nothing 
   for that wrote the file: `session 3f2a9c1b ("Checkout redesign"). It said: "Add the VAT column to the totals"`.
   Both are read from Claude Code's own files after the decision is made, by a separate process that gets two
   seconds. Nothing of it is stored. `MASONS_MARK_LABELS=0` turns it off.
+- After a command or an edit, a session is told once which other sessions opened or closed in the working tree, and in which
+  files a closed one left uncommitted lines.
+- A message from one Claude Code session to another is stopped when it would reach the wrong one: the name belongs to several
+  open sessions, Claude Code made it up, or the text is about another session's id or commit. The reason says how to
+  send it anyway. `MASONS_MARK_NOTES=0` turns this and the notes off; `MASONS_MARK_LABELS=0` turns the check off too.
 - `MASONS_MARK_COMMAND` sets how messages call this tool, for example `uv run masons-mark` when it is not on the PATH.
   An agent runs the command it reads, so it should be one that works.
 

@@ -92,6 +92,20 @@ def dress(text: str, secs: float = SECS) -> str:
     return text
 
 
+def open_sessions(secs: float = SECS) -> list[dict]:
+    """The open sessions of Claude Code, with their names; none if that is not known in time."""
+    global _spent
+    began = time.monotonic()
+    try:
+        left = min(secs, SECS - _spent)
+        return [s for s in _ask({"open": True}, left) if isinstance(s["session"], str) and isinstance(s["name"], str)
+                and isinstance(s["derived"], bool)] if left > 0 and not is_off() else []
+    except Exception:  # noqa: BLE001 - see the text above
+        return []
+    finally:
+        _spent += time.monotonic() - began
+
+
 class Dressed:
     """A stream whose messages are dressed. What is written while something is held (`ledger.held`)
     waits for the first write or `close` afterwards; a `flush` sends it at once, as it is. A message that

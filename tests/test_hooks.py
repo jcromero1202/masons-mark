@@ -172,7 +172,7 @@ def test_install_prints_the_claude_code_settings_and_they_match_the_example(repo
     printed = json.loads(out[out.index("{"):])
     from pathlib import Path
     example = Path(__file__).resolve().parents[1] / "examples" / "claude-code-settings.json"
-    expected = json.loads(example.read_text().replace('"masons-mark hook"', '"/x/mm hook"'))
+    expected = json.loads(example.read_text().replace('"masons-mark ', '"/x/mm '))
     assert printed == expected, "the printed settings call the same command the git hooks use"
 
 

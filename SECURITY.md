@@ -73,6 +73,10 @@ that wrote the file and of its subagents, unless one is larger than 32 MB. The s
 other session, and nothing of it is stored. They are somebody else's words: they are cut to one line, without control
 characters, and stand between quotes. `MASONS_MARK_LABELS=0` stops all of this.
 
+For the notes about other sessions, `turns/` also holds one small file per session with the ids of the sessions it was told
+about. To check a message between sessions, the hook reads its text and its reader's name, and compares them with session ids, session
+names and commit ids. The text is not stored.
+
 The default state
 directory is inside `.git`, so it is never committed.
 

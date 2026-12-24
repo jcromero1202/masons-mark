@@ -1,0 +1,159 @@
+"""Who else is here: a note when a session opens or closes, and a check that a message reaches its reader.
+
+Neither decides about a file. The note comes after a call that ran, and the check looks only at calls that send
+a message to another agent session. Both read the turn record without its lock. All that is kept is what this session
+was told last, in a file of its own. Any doubt or error means no note, and lets the message go.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from . import ledger as L
+from . import turns as T
+from . import words
+
+LOOK_SECS = 60                  # a session that died without a word is noticed this often
+NEWS_SECS = 8                   # a hook with less time left than this says nothing about others
+MESSAGE_TOOLS = frozenset({"SendMessage"})
+_ID = re.compile(r"(?<![0-9A-Za-z-])[0-9a-f]{7,40}(?![0-9A-Za-z])")
+_TO = re.compile(r"(?P<name>.*?)(?:\s+\[(?P<ref>[0-9a-f]+)\])?", re.S)
+
+
+def is_off() -> bool:
+    return T.is_off() or (os.environ.get("MASONS_MARK_NOTES") or "").strip() == "0"
+
+
+# ── opened and closed ────────────────────────────────────────────────────────
+
+
+def _closed(state: T.State, procs: T.Processes) -> set[str]:
+    """Sessions known to be over: they said so, or their agent's process is gone. A quiet one is not."""
+    return {sid for sid, s in state["sessions"].items() if s.get("ended") or (
+        procs.known and s.get("agent") and s.get("host") == T._host() and not procs.alive(s["agent"]))}
+
+
+def _left(repo: Path, state: T.State, gone: list[str]) -> dict[str, str]:
+    """session -> the files in which it still has uncommitted lines."""
+    dirty = L.dirty_paths(repo, cap=None)[0] if gone else []
+    lines, left = L.open_files(repo, dirty), {}
+    for sid in gone:
+        files = sorted({*lines.get(sid, []), *(rel for rel, turn in state["turns"].items() if sid in turn["shell"] and rel in dirty)})
+        left[sid] = ", ".join(files[:6]) + (f" (+{len(files) - 6} more)" if len(files) > 6 else "")
+    return left
+
+
+def news(repo: Path, me: str) -> str:
+    """Which other sessions opened or closed in this working tree since `me` was told last; the first time,
+    which are open."""
+    record = T._state_path(repo)
+    if is_off() or not me or not record.exists():
+        return ""
+    state, told = T._load(record), record.with_suffix(".told") / f"{L._digest(me)}.json"
+    ended = sorted(sid for sid, s in state["sessions"].items() if s.get("ended"))
+    try:
+        last = json.loads(told.read_text(encoding="utf-8"))
+        known, before = set(last["open"]), [last["sessions"], last["ended"]]
+        age = time.time() - told.stat().st_mtime
+    except (OSError, ValueError, KeyError, TypeError):
+        known, before, age = None, None, 0.0
+    now = [sorted(state["sessions"]), ended]
+    if now == before and 0 <= age < LOOK_SECS:
+        return ""
+    procs = T.Processes()
+    opened, closed = T._open(state, procs) - {me}, _closed(state, procs) - {me}
+    told.parent.mkdir(mode=0o700, exist_ok=True)
+    part = told.with_suffix(f".{os.getpid()}.tmp")
+    part.write_text(json.dumps({"open": sorted(((known or set()) | opened) - closed), "sessions": now[0], "ended": ended}),
+                    encoding="utf-8")
+    os.replace(part, told)
+    if known is None:
+        return ("Other agent sessions are open in this working tree: " + ", ".join(map(L.session_label, sorted(opened)))
+                + f". `{L.COMMAND} status` shows their files.") if opened else ""
+    lines = [f"{L.session_label(sid)} opened in this working tree." for sid in sorted(opened - known)]
+    for sid, left in _left(repo, state, sorted(known & closed)).items():
+        lines.append(f"{L.session_label(sid)} closed." + (f" It left uncommitted lines in {left}." if left else ""))
+    return "\n".join(lines)
+
+
+# ── messages ─────────────────────────────────────────────────────────────────
+
+
+def _about(repo: Path | None, text: str, ids: set[str]) -> dict[str, str]:
+    """The sessions this text speaks about -> the commit by which it does, or nothing if by their own id."""
+    found: dict[str, str] = {}
+    for word in dict.fromkeys(_ID.findall(text)):
+        owners, commit = {sid for sid in ids if len(word) >= 8 and sid.replace("-", "").startswith(word)}, ""
+        if not owners and repo is not None:
+            made = [p.name for p in (L.state_root(repo) / "commits").glob(f"{word}*")]
+            owners, commit = {L.commit_owner(repo, made[0])} - {""} if len(made) == 1 else set(), word
+        if len(owners) == 1:
+            found.setdefault(owners.pop(), commit)
+    return found
+
+
+def wrong_reader(repo: Path | None, me: str, given: dict[str, Any], secs: float) -> str:
+    """Why this message would reach the wrong session, or nothing.
+
+    Only a message to the name of an open Claude Code session is judged. The sender's way through is to write the
+    reader's own id in the message: then it knows who it writes to."""
+    to, body = given.get("to"), given.get("message")
+    if is_off() or not isinstance(to, str) or body is None:
+        return ""
+    body = body if isinstance(body, str) else json.dumps(body)
+    name, ref = _TO.fullmatch(to.strip()).group("name", "ref")
+    sessions = {s["session"]: s for s in words.open_sessions(secs)}
+    readers = [s for s in sessions.values() if s["name"] == name and s["session"] != me]
+    if not readers or (len(readers) > 1 and ref):
+        return ""
+
+    def shown(sid: str) -> str:
+        called = words.one_line(sessions.get(sid, {}).get("name"), words.NAME_CHARS)
+        return f"session {sid[:8]}" + (f' ("{called}")' if called else "")
+
+    if len(readers) > 1:
+        return (f"Not sent: {len(readers)} open sessions have that name: " + ", ".join(shown(s["session"]) for s in readers)
+                + ". List the sessions and use the name with its [ref].")
+    reader = readers[0]["session"]
+    seen = set(L._live_sessions(repo)) if repo is not None else set()
+    about = _about(repo, body, {*sessions, *seen})
+    about.pop(me, None)
+    if reader in body or reader in about or not (about or readers[0]["derived"]):
+        return ""
+    lines = [f"Not sent: that name belongs to {shown(reader)}"
+             + (", and Claude Code made it up: it is not an id." if readers[0]["derived"] else ".")]
+    for sid, commit in about.items():
+        lines.append("The message is about " + (f"{commit}, which was committed by " if commit else "") + shown(sid)
+                     + (". Send it there instead." if sid in sessions else ", which is not open in Claude Code, so nobody would read it there."))
+    own = reader if any(sid[:8] == reader[:8] for sid in {*sessions, *seen} - {reader}) else reader[:8]
+    lines.append(f"If {reader[:8]} is the right one, write {own} in the message and send it again.")
+    return "\n".join(lines)
+
+
+# ── the hooks ────────────────────────────────────────────────────────────────
+
+
+def _where(payload: dict) -> tuple[Path | None, str]:
+    return (L.repo_of(Path(str(payload.get("cwd") or os.getcwd()))),
+            L.current_session(os.environ, str(payload.get("session_id") or "")))
+
+
+def check(payload: dict, secs: float) -> str:
+    """Why this message must not be sent, or nothing. Writes nothing."""
+    given = payload.get("tool_input")
+    if payload.get("hook_event_name") != "PreToolUse" or payload.get("tool_name") not in MESSAGE_TOOLS or not isinstance(given, dict):
+        return ""
+    return wrong_reader(*_where(payload), given, secs)
+
+
+def note(payload: dict, secs: float) -> str:
+    """What to tell the session after its call."""
+    if secs < NEWS_SECS or payload.get("hook_event_name") not in T.END_EVENTS or payload.get("tool_name") not in L.SHELL_TOOLS | L.EDIT_TOOLS:
+        return ""
+    repo, me = _where(payload)
+    return news(repo, me) if repo is not None else ""

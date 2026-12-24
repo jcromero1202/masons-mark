@@ -63,6 +63,7 @@ installed, which is the safer choice when the agent's `PATH` may differ from you
   sessions' shell commands overlap in time and the change may belong to the other one.
 - `PreToolUse` on `Bash` starts [turns](../README.md#taking-turns-in-the-shell). A command, or an
   edit, that names a file another open session has is refused. Without this event turns stay off.
+- `PreToolUse` on `SendMessage`, with the command `masons-mark message-hook`, stops a message whose text or reader's name shows that it would [reach the wrong session](../README.md#who-else-is-here).
 - `PostToolUseFailure`, `Stop` and `SessionEnd` tell turns that a call, a reply or a session is
   over. Without them a failed command counts as running until the session's transcript shows its
   result, and a closed session keeps its files until its process is gone.
