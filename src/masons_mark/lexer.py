@@ -27,7 +27,7 @@ LIVE = re.compile(r"[$*?`\[{]")   # the shell turns these into something else
 _PLAIN = re.compile(r"[^\s'\"\\$`|&;()<>#]+")
 _IN_DOUBLE = re.compile(r'[^"\\$`]+')
 _IN_DOCUMENT = re.compile(r"[^\\$`]+")
-_BRACES = re.compile(r"\{(?:(\w+)|[^{}'\"`\\$]*(?:\$\w+[^{}'\"`\\$]*)*)\}")
+_BRACES = re.compile(r"\{(?:(\w+)|(?:[^{}'\"`\\$]|\$(?=\w))*)\}")
 _VARIABLE = re.compile(r"[A-Za-z_]\w*")
 _ANSI = re.compile(r"'((?:\\.|[^'\\])*)'", re.DOTALL)
 _TICKS = re.compile(r"`([^`\\]*)`")

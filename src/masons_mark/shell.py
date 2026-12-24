@@ -9,19 +9,25 @@ that ``masons_mark.lexer`` cannot divide for certain, may write any file.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import signal
 import sys
-from collections.abc import Iterable, Sequence
+import threading
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from glob import glob
 from pathlib import Path
+from typing import TypeVar
 
 from . import code, lexer
 from .lexer import LIVE, Command, hidden, shown
 
 READS, NAMED, ANYTHING = code.READS, code.NAMED, code.ANYTHING   # only reads; writes files the text names; may write any file
 MAX_SCRIPT_CHARS = 100_000
+READ_SECS = 2.0   # a command that takes longer to read may do anything
+_T = TypeVar("_T")
 
 #: Programs that leave repository files alone, apart from a redirect, which is read separately.
 READERS = frozenset("""
@@ -43,8 +49,11 @@ READER_WRITES = {name: re.compile(how) for names, how in {
     "source .": r"^\S+\s(?!\S*(?:venv/bin/activate|\.env)$)", "trap": r"^\S+\s+[^-\s]", "diff": r"\s--o",
     "psql": r"\s(?:-\w*[oLf]|--(?:output|log|file))|\\(?:o|g\w*|copy|w|i\w*|!)",
     "tmux": r"^\S+\s+(?!ls$|list-|capture-pane|display|has-session|show)"}.items() for name in names.split()}
-_AWK_WRITES = re.compile(r"print.*>|(?<!\|)\|(?!\|)|\bsystem\b|@", re.DOTALL)
+_AWK_WRITES = re.compile(r"\A(?:(?!print).)*print.*>|(?<!\|)\|(?!\|)|\bsystem\b|@", re.DOTALL)
 _AWK_OPTION = re.compile(r"-[Fv].+|--(?:field-separator|assign)=.+|--version|--posix|--re-interval|--", re.DOTALL)
+_RUFF_WRITES = re.compile(r"--(?:fix|fix-only|add-noqa)")
+_RUFF_READS = re.compile(r"--(?:check|diff|no-fix|show-fixes|(?:no-)?unsafe-fixes|(?:extend-)?(?:select|ignore|exclude)|output-format|statistics|quiet|verbose"
+                         r"|silent|no-cache|exit-zero|(?:no-)?preview|target-version|line-length|force-exclude|isolated|version|help)(?:=.*)?|-[qvsenhV]+")
 #: `cargo` and `go` without one of these may write a lock file, a program or a report.
 _CARGO_READS = re.compile(r"cargo (?:test|build|check|clippy)\b(?=.*\s--(?:locked|frozen)\b)(?!.*\s--fix\b)", re.DOTALL)
 _GO_READS = re.compile(r"go (?:vet|test)\b(?:\s+(?:-(?:v|race|short|count=\d+|run=\S+|timeout=\S+)|[^-\s]\S*))*")
@@ -153,7 +162,33 @@ def _start(commands: Sequence[Command], cwd: str) -> tuple[Command | None, str]:
 
 def start_dir(command: str, cwd: str) -> str:
     """Where a command that opens with `cd <folder> &&` does its work."""
-    return _start(lexer.read(command) or (), cwd)[1]
+    return _in_time(lambda: _start(lexer.read(command) or (), cwd)[1], cwd)
+
+
+class _Slow(BaseException):
+    """Reading took too long. Nothing on the way may take it for an error of its own."""
+
+
+def _in_time(work: Callable[[], _T], otherwise: _T) -> _T:
+    """The result of `work`, or `otherwise` after READ_SECS. The hook that waits for it has a time limit,
+    and no pattern, file or text in a command may use that up."""
+    if threading.current_thread() is not threading.main_thread():
+        return work()   # only there can a signal interrupt it
+
+    def stop(*_: object) -> None:
+        raise _Slow
+
+    before = signal.signal(signal.SIGALRM, stop)
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, READ_SECS)
+            return work()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except _Slow:
+        return otherwise
+    finally:
+        signal.signal(signal.SIGALRM, before if before is not None else signal.SIG_DFL)
 
 
 def _only(script: str, step: re.Pattern[str]) -> bool:
@@ -180,14 +215,15 @@ class _Reader:
         return self.moves and not word.startswith(("/", "~"))
 
     def outside(self, word: str) -> bool:
-        """An absolute path that is certainly not in the repository, variables and all."""
+        """An absolute path that is certainly not in the repository, nor a folder around it, variables and all."""
         fixed = shown(LIVE.split(word, maxsplit=1)[0])
         if not fixed.startswith("/") or ".." in word:
             return False
         head, tail = os.path.split(fixed)
         full, root = os.path.join(os.path.realpath(head), tail), os.path.realpath(self.root)
         if fixed == word:
-            return _within(_full(fixed, "/"), self.root) is None
+            full = os.path.realpath(fixed)
+            return not (root + os.sep).startswith(full.rstrip("/") + os.sep) and not full.startswith(root + os.sep)
         return not root.startswith(full) and not full.startswith(root + os.sep)
 
     def write(self, words: Iterable[str], through: bool = False) -> None:
@@ -243,12 +279,11 @@ class _Reader:
             text = self.scripts[full] if written == [full] else None
             self.python_text(text or "", text is not None)
         else:
-            try:
-                with open(full, encoding="utf-8") as handle:
+            text = "exec("
+            if full.endswith(".py") and os.path.isfile(full):   # opening a pipe would wait for its writer
+                with contextlib.suppress(OSError, ValueError), open(full, encoding="utf-8") as handle:
                     text = handle.read(MAX_SCRIPT_CHARS + 1)
-            except (OSError, ValueError):
-                text = "exec("
-            self.level = max(self.level, READS if full.endswith(".py") and self.judge(text, os.path.dirname(full))[0] == READS else ANYTHING)
+            self.level = max(self.level, READS if self.judge(text, os.path.dirname(full))[0] == READS else ANYTHING)
 
     # ── commands ─────────────────────────────────────────────────────────
 
@@ -319,8 +354,11 @@ class _Reader:
         elif name == "git":
             self.git(rest)
         elif name == "ruff":
-            if (plain[:1] == ["format"] and "--check" not in rest) or re.search(r"\s(?:-\w*o|--(?:\S*fix|add-noqa|output-file))", text):
+            options = [w for w in rest if w.startswith("-") and w != "-"]
+            if not {"--check", "--diff"} & {*rest} and (plain[:1] == ["format"] or any(_RUFF_WRITES.fullmatch(w) for w in options)):
                 self.write(plain[1:])
+                self.level = ANYTHING
+            elif not all(_RUFF_READS.fullmatch(w) for w in options):
                 self.level = ANYTHING
         elif _CARGO_READS.match(text) or _GO_READS.fullmatch(text):
             pass
@@ -344,7 +382,7 @@ class _Reader:
         if LIVE.search(re.sub(r"[*?\[{]", "", word)) or self.moves:
             self.level = ANYTHING
             return
-        seen = reach(shown(word), self.cwd, self.root)
+        seen = _reach(shown(word), self.cwd, self.root)
         self.level = max(self.level, seen.level)
         self.names |= seen.names
         self.hints |= seen.hints
@@ -355,6 +393,7 @@ class _Reader:
         for n, word in enumerate(rest):
             after = "".join(rest[n + 1:n + 2])
             if word in ("-C", "--directory"):
+                mode += "?" if into else ""
                 into = after
             elif m := re.fullmatch(r"--directory=(.+)|-C(.+)", word, re.DOTALL):
                 into = m[1] or m[2]
@@ -457,13 +496,13 @@ class _Reader:
                 if self.outside(to):
                     return   # another repository
                 known = known and not (LIVE.search(to) or self.lost(to))
-                cwd, rest = _full(shown(to), cwd), rest[2:]
+                cwd, rest = os.path.realpath(_full(shown(to), cwd)), rest[2:]
             elif rest[0] in ("-c", "--git-dir", "--work-tree"):
                 self.level = max(self.level, READS if rest[0] == "-c" else ANYTHING)
                 rest = rest[2:]
             else:
                 rest = rest[1:]
-        if not rest or known and not (cwd == self.cwd or _full(cwd, "/") == os.path.realpath(self.root) or relative(cwd, "/", self.root)):
+        if not rest or known and cwd != self.cwd and self.outside(hidden(cwd)):
             return   # another repository
         verb, plain, text = rest[0], _arguments(rest[1:]), " ".join(map(shown, rest))
         if known and _WHOLE_TREE.match(text) and (cwd != self.cwd or relative(os.path.join(cwd, "x"), "/", self.root)):
@@ -500,7 +539,9 @@ class _Reader:
                 elif given not in READER_MODULES or (given == "json.tool" and len(_arguments(list(words))) > 1):
                     self.level = ANYTHING
                 return
-            elif word != "-" and not word.startswith("-"):
+            elif word == "-":
+                break   # the code comes from its input, and what follows are arguments
+            elif not word.startswith("-"):
                 self.script(word)
                 return
         texts = c.documents or (fed.documents if fed and fed.words == ["cat"] else [])
@@ -528,6 +569,10 @@ def _words(words: list[str]) -> list[str]:
 
 def reach(command: str, cwd: str, root: str) -> Reach:
     """What `command`, run in `cwd`, can do to the repository at `root`."""
+    return _in_time(lambda: _reach(command, cwd, root), Reach(ANYTHING))
+
+
+def _reach(command: str, cwd: str, root: str) -> Reach:
     commands = lexer.read(command)
     if commands is None:
         return Reach(ANYTHING)

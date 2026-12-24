@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -704,3 +705,156 @@ def test_a_short_session_id_can_be_named_in_full(repo):
 def test_a_reader_that_quotes_a_redirect_is_not_refused(tree):
     tree.bash(A, by(3, "A"))
     assert tree.start(B, 'grep "x > f.txt" g.txt') == ""
+
+
+# ── the third review ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def folders(tree):
+    """The repository under three more names: a link to it, a link to a folder in it, and a folder that is not it."""
+    outer = tree.path.parent
+    (outer / "link").symlink_to(tree.path)
+    (outer / "docs-link").symlink_to(tree.path / "docs")
+    (outer / "elsewhere").mkdir()
+    return {"ROOT": str(tree.path), "LINK": str(outer / "link"), "DOCS": str(outer / "docs-link"), "OUT": str(outer / "elsewhere")}
+
+
+@pytest.mark.parametrize("command, level, names", [
+    ("git -C ROOT restore --source=other -- f.txt", NAMED, {"f.txt"}),
+    ("git -C ROOT/ rm -q f.txt", NAMED, {"f.txt"}),
+    ("git -C LINK restore -- f.txt", NAMED, {"f.txt"}),
+    ("git -C DOCS restore -- a.md", NAMED, {"docs/a.md"}),
+    ("cd LINK && git restore -- f.txt", NAMED, {"f.txt"}),
+    ("git -C ROOT stash pop", ANYTHING, set()),
+    ("git -C LINK stash pop", ANYTHING, set()),
+    ("git -C OUT restore -- f.txt", READS, set()),
+    ("git -C OUT stash pop", READS, set()),
+    ("tar -xf x.tar -C ROOT", ANYTHING, set()),
+    ("tar -xf x.tar -C LINK", ANYTHING, set()),
+    ("tar -xf x.tar -C ROOT -C OUT", ANYTHING, set()),
+    ("tar -xf x.tar -C OUT", READS, set()),
+    ("mktemp -p ROOT", ANYTHING, set()),
+    ("mktemp -p OUT", READS, set()),
+])
+def test_the_repository_by_its_full_path_is_the_repository(tree, folders, command, level, names):
+    for name, path in folders.items():
+        command = command.replace(name, path)
+    seen = shell.reach(command, str(tree.path), str(tree.path))
+    assert (seen.level, seen.names) == (level, names)
+
+
+@pytest.mark.parametrize("where", ["ROOT", "LINK"])
+@pytest.mark.parametrize("how", ["restore --source=other -- f.txt", "stash pop"])
+def test_a_change_git_makes_under_the_full_path_is_not_given_to_a_bystander(tree, folders, where, how):
+    git(tree.path, "checkout", "-q", "-b", "other")
+    tree.run(by(3, "A"))
+    git(tree.path, "stash", "-q") if "stash" in how else git(tree.path, "commit", "-qam", "theirs")
+    git(tree.path, "checkout", "-q", "-")
+    if "stash" in how:
+        tree.path.joinpath("g.txt").touch()
+    tree.start(B, "make test", "long")
+    tree.bash(A, f"git -C {folders[where]} {how}")
+    assert "by A" in (tree.path / "f.txt").read_text()
+    assert B not in tree.state()["turns"]["f.txt"]["shell"]
+    assert tree.mm(A, "claim", "f.txt").returncode == 0
+    git(tree.path, "add", "f.txt")
+    assert tree.mm(B, "guard-staged").returncode == 1
+
+
+def test_a_turn_that_names_the_wrong_session_does_not_cost_the_writer_its_claim(tree, monkeypatch):
+    tree.bash(A, "ls")
+    tree.start(A, "echo", "a")
+    tree.start(B, "make test", "b")
+    tree.run(by(3, "A"))
+    with T._locked(tree.path) as state:      # as if A's command had been read as one that only reads
+        for call in state["calls"].values():
+            if call["sid"] == A:
+                call["level"] = READS
+    tree.end(A, "echo", "a")
+    assert list(tree.state()["turns"]["f.txt"]["shell"]) == [B]
+    refused = tree.mm(A, "claim", "f.txt")
+    assert refused.returncode == 1 and "is recorded" in refused.stderr and "claim --from bbbbbbbb f.txt" in refused.stderr
+    assert list(tree.state()["turns"]["f.txt"]["shell"]) == [B]      # the turn stands
+    git(tree.path, "add", "f.txt")
+    done = tree.mm(B, "guard-staged")                                # and the released guard protects A's line
+    assert done.returncode == 1 and "aaaaaaaa" in done.stderr
+    assert L.claim(tree.path, "f.txt", A) == (0, 0)
+
+
+def test_the_ledgers_own_error_is_passed_on_when_the_turn_is_anothers(tree, monkeypatch):
+    tree.bash(A, by(3, "A"))
+    calls = []
+
+    def broken(*args):
+        calls.append(args)
+        raise OSError("no")
+
+    monkeypatch.setattr(L, "claim", broken)
+    with pytest.raises(OSError, match="no"):
+        T.claim(tree.path, "f.txt", B)
+    assert len(calls) == 1
+
+
+NESTED = 'echo "${file:-' + "$segment/" * 10 + '${name}}"'
+
+
+def test_a_default_with_many_variables_is_read_at_once(tree):
+    began = time.process_time()
+    assert shell.reach(NESTED, str(tree.path), str(tree.path)).level == ANYTHING
+    assert shell.reach(NESTED[:-9] + '}"', str(tree.path), str(tree.path)).level == READS
+    assert shell.reach("awk '" + "print " * 16_000 + "' f.txt", str(tree.path), str(tree.path)).level == ANYTHING
+    assert time.process_time() - began < 1
+
+
+def test_reading_a_command_stops_in_time(tree, monkeypatch):
+    def slow(*_):
+        while True:
+            try:
+                time.sleep(0.01)
+            except Exception:  # noqa: BLE001, S110 - nothing on the way may swallow the stop
+                pass
+
+    monkeypatch.setattr(shell, "READ_SECS", 0.2)
+    monkeypatch.setattr(shell.lexer, "read", slow)
+    before = signal.getsignal(signal.SIGALRM)
+    began = time.monotonic()
+    seen = shell.reach("echo x > f.txt", str(tree.path), str(tree.path))
+    assert (seen.level, seen.names, seen.whole_tree) == (ANYTHING, set(), False)
+    assert shell.start_dir("cd docs && ls", str(tree.path)) == str(tree.path)
+    assert time.monotonic() - began < 2
+    assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL)[0] == 0
+
+
+def test_a_command_is_read_outside_the_main_thread_too(tree):
+    seen = []
+    worker = threading.Thread(target=lambda: seen.append(shell.reach("rm f.txt", str(tree.path), str(tree.path))))
+    worker.start()
+    worker.join()
+    assert seen[0].names == {"f.txt"}
+
+
+@pytest.mark.parametrize("command, level", [
+    ("python3 - events <<'E'\nprint(1)\nE", READS), ("python3 -u - x.py <<'E'\nprint(1)\nE", READS),
+    ("python3 - events <<'E'\nopen('f.txt', 'w')\nE", NAMED), ("python3 events", ANYTHING),
+    ("python3 pipe.py", ANYTHING), ("python3 docs", ANYTHING), ("python3 -", ANYTHING),
+])
+def test_only_a_plain_file_is_opened_as_a_script(tree, command, level):
+    os.mkfifo(tree.path / "events")
+    os.mkfifo(tree.path / "pipe.py")
+    code = ("import sys; from masons_mark import shell; shell.READ_SECS = 99; "   # waiting for a pipe must not be hidden by it
+            "print(shell.reach(sys.argv[1], sys.argv[2], sys.argv[2]).level)")
+    done = subprocess.run([sys.executable, "-c", code, command, str(tree.path)], capture_output=True, text=True, timeout=10, check=True)
+    assert int(done.stdout) == level
+
+
+@pytest.mark.parametrize("options, level, names", [
+    ("check --no-fix", READS, set()), ("check --show-fixes", READS, set()), ("check --unsafe-fixes", READS, set()),
+    ("check --select=E501 -q", READS, set()), ("format --check", READS, set()), ("format --diff", READS, set()),
+    ("check --fix", ANYTHING, {"docs"}), ("check --fix-only", ANYTHING, {"docs"}), ("check --add-noqa", ANYTHING, {"docs"}),
+    ("format", ANYTHING, {"docs"}), ("check -o r.txt", ANYTHING, set()), ("check --output-file=r.txt", ANYTHING, set()),
+    ("check --config=fix=true", ANYTHING, set()),
+])
+def test_ruff_writes_only_with_the_options_that_write(tree, options, level, names):
+    seen = shell.reach(f"ruff {options} docs", str(tree.path), str(tree.path))
+    assert (seen.level, seen.names) == (level, names)

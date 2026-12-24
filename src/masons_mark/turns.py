@@ -687,8 +687,11 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
 
 
 def claim(repo: Path, rel: str, me: str, source: str = "") -> tuple[str, tuple[int, int], bool]:
-    """Record the shell changes in `rel` as this session's. Returns (why not, the added and removed
-    lines the ledger moved, whether an open question about the writer was settled).
+    """Record the shell changes in `rel` as this session's. Returns (why it is not this session's
+    turn, the added and removed lines the ledger moved, whether an open question about the writer was settled).
+
+    The ledger records the claim in every case, exactly as without turns: a turn that names the
+    wrong session must not cost this one its lines. The turn of another open session stands.
 
     Afterwards the ledger knows every line, so other sessions can use the edit tool on the file.
     `source`: the id prefix of a session whose change is taken over on purpose."""
@@ -704,11 +707,13 @@ def claim(repo: Path, rel: str, me: str, source: str = "") -> tuple[str, tuple[i
             _scan(repo, state, procs)
             turn = state["turns"].get(rel) or {"shell": {}, "doubt": []}
             others = [s for s in turn["shell"] if s != me and not _is_named(s, source)]
-            if now := sorted(set(others) & _open(state, procs)):
-                return (f"{rel} was changed through the shell by {_names(now)}, which is still open. Let it commit, or "
-                        f"agree with it first and then run: masons-mark claim --from {now[0][:8]} {_quoted([rel])}"), (0, 0), False
+            now = sorted(set(others) & _open(state, procs))
             tried = True
             moved = L.claim(repo, rel, me)
+            if now:
+                return (f"{rel} was changed through the shell by {_names(now)}, which is still open and keeps its turn. Your claim "
+                        "is recorded, so neither of you can commit the file now. Agree with that session, and then run: "
+                        f"masons-mark claim --from {now[0][:8]} {_quoted([rel])}"), moved, False
             settled = bool(turn["shell"] or turn["doubt"])
             turn.update(shell={}, doubt=[])
             state["reserved"].pop(rel, None)

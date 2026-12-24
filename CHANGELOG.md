@@ -26,8 +26,8 @@ new settings works in a tree, this release behaves there as 0.1.2.
 - `commit` exits 5, and the pre-commit guard refuses, when a file holds a shell change of another
   open session, or one that it may have made. 0.1.2 committed such lines as yours unless
   the other session also had edit-tool lines in the file.
-- `claim` refuses a file that another open session changed through the shell, and exits 1.
-  0.1.2 handed those lines over.
+- `claim` exits 1 for a file that another open session changed through the shell. The claim is
+  recorded as in 0.1.2, but that session keeps its turn until it commits, closes or you use `--from`.
 - `status` also lists the files with a turn and who waits for them.
 - The hook answers a tool call it refuses with Claude Code's and Codex's `permissionDecision:
   "deny"`. Its timeout in the example settings is 20 seconds.

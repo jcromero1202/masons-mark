@@ -339,7 +339,7 @@ def test_a_detached_child_is_followed(tree):
 
 def test_two_sessions_of_one_agent_process_keep_their_commands_apart(tree):
     """The same command, started by both: only the one whose process still runs is followed."""
-    command = f"sleep 3.{{0}}{RUN}; ./missing by {{0}}"
+    command = f"sleep 03.{{0}}{RUN}; ./missing by {{0}}"   # `sleep 3` of anybody else is part of `sleep 3.1`
     for sid in (A, B):
         tree.start(sid, command.format("ab".index(sid[0])))
     job = subprocess.Popen(["bash", "-c", command.format(0)], cwd=tree.path)

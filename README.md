@@ -79,7 +79,8 @@ They take turns instead: **first come, first served, one file at a time.**
 - A command can hide what it writes (`python3 build.py`). The disk is compared after every command,
   so the change is still found. If only one session's running commands could have made it, that
   session has the file. If two could have, each is told at its commit at the latest, and the one whose
-  command just ended often at once. Neither can commit the file until one of them has looked at the diff and claimed it.
+  command just ended often at once. While both are open, neither can commit the file until one of them has looked
+  at the diff and claimed it.
 - A commit, through `masons-mark commit` or plain `git commit`, is refused while it holds a file
   that another open session changed, or may have changed, through the shell.
 
@@ -212,7 +213,7 @@ argument) before it reads or writes anything. `claim` checks every path first: e
 must be a file inside the repository (existing, or a tracked deletion) and not ignored;
 a directory, a `.git` path or a misspelt name stops it with `2` and nothing is claimed.
 A claim that found no unattributed or uncertain lines exits `3`. A claim of a file that another
-open session changed through the shell exits `1`, unless you name that session:
+open session changed through the shell is recorded but exits `1`, because that session keeps its turn.
 `masons-mark claim --from <its id prefix> <path>` takes its change over.
 
 `masons-mark wait` exits `0` when you can go ahead (its text says whether the edit tool or
@@ -278,8 +279,8 @@ where it can.
 - **A change that another session brings back needs a claim.** When session A changes a file through the
   shell, stashes it, and session B runs `git stash pop`, nothing on disk says whether B also changed it. The
   file is then in doubt for both until one of them claims it.
-- **Some programs are taken at their word.** `pytest`, `mypy`, `git commit` and the like count as commands
-  that change no file. A test, a plugin, a commit hook or an alias that does change one is not seen as the
+- **Some programs are taken at their word.** Ordinary calls of `pytest`, `mypy`, `git commit` and the like count
+  as commands that change no file. A test, a plugin, a commit hook or an alias that does change one is not seen as the
   writer, and the change can be taken for that of another command that ran at the same time.
 - **Without `ps`, or in another container,** nobody can see that an agent has died. Its turn then
   lasts until 6 hours after its last tool call, or until someone uses `claim --from`. Turns
