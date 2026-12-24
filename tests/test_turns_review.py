@@ -556,12 +556,27 @@ def test_a_short_wait_is_not_stretched_by_the_time_between_two_looks(tree):
         assert code == 4 and time.monotonic() - began < 4
 
 
+def freeze(tree: Shared, process) -> None:
+    """Stop a waiting process at a moment when it does not hold the turn record."""
+    for _ in range(200):
+        process.send_signal(signal.SIGSTOP)
+        os.waitpid(process.pid, os.WUNTRACED)
+        with open(T._state_path(tree.path).with_suffix(".lock"), "a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                process.send_signal(signal.SIGCONT)
+                time.sleep(0.02)
+    raise AssertionError("it never let go of the turn record")
+
+
 def test_the_first_in_line_goes_first_even_when_it_looks_later(tree):
     tree.bash(A, by(3, "A"))
     first = tree.waiting(B, "f.txt")
     try:
         assert until(lambda: tree.state()["waits"])
-        first.send_signal(signal.SIGSTOP)
+        freeze(tree, first)
         assert tree.commit(A, "f.txt").returncode == 0
         code, text = T.wait(tree.path, ["f.txt"], C, limit=1, step=0.1)
         assert code == 4 and "bbbbbbbb" in text
