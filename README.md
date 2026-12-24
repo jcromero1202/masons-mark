@@ -4,22 +4,115 @@
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-informational)](LICENSE)
 
-Medieval stonemasons cut a small personal mark into each stone they shaped. Many hands
-built one cathedral, and every stone still said whose work it was.
+**Let several AI coding agents work in one git checkout. Each one commits only its own work.**
 
-Mason's Mark does the same for AI coding agents that share one git working tree. Every
-uncommitted line is attributed to the session that wrote it, and each session commits
-only its own lines. If an agent tries a plain `git commit` that would carry another
-session's unfinished work, or amends a commit some other session made, the commit is
-refused.
+Claude Code is fixing a test. Codex is refactoring the module next to it, in the same folder and
+sometimes in the same file. Git sees one pile of changes, so whoever commits first can ship the
+other's half-finished lines. Mason's Mark keeps them apart: it records which session wrote which line,
+and where that cannot be recorded, it makes the sessions take turns.
 
-<p align="center"><img src="docs/hero.svg" width="860" alt="Claude Code and Codex edit the same file in one working tree. Mason's Mark marks each uncommitted line with the session that wrote it, so each session commits only its own line, and a plain git commit -a that would carry the other session's line is refused."></p>
+<p align="center"><img src="docs/hero.svg" width="860" alt="Top: Claude Code and Codex edit the same file. Each new line carries the mark of the session that wrote it, each commit carries only its own session's line, and a plain git commit that would take both is refused. Bottom: in the shell they take turns. Claude Code has the file until it commits; Codex's command is stopped before it runs, Codex does other work, and is told when it is its turn."></p>
 
-It is a small Python tool (standard library only, Python 3.10 or newer) plus three git
-hook shims.
+- **Two agents, one file, two clean commits.** Every uncommitted line is recorded with the session
+  whose edit made it. `masons-mark commit` takes your lines and leaves theirs in the working tree.
+- **Turns in the shell (new in 0.2.0).** Nothing records who made a change with `sed`, a formatter or a
+  script. So the first session to change a file that way has it until it commits. Another
+  session's command that names the file is stopped before it runs. That agent carries on with
+  something else, and `masons-mark wait` tells it when it is its turn.
+- **The wrong commit is stopped, with a way forward.** A plain `git commit` that would carry another
+  session's lines is refused. So is an `--amend` of a commit someone else just made. Each refusal
+  says whose work it is and what to do next.
+- **Nothing to run or sign up for.** Python's standard library, three git hooks and a few lines in your
+  agent's settings. No server, no daemon, no network, no worktree per agent.
 
-> Status: 0.2.0 adds [turns for shell edits](#taking-turns-in-the-shell). The design has run
-> daily on a busy shared repository, but this standalone package is new. Read [Known limits](#known-limits) before you rely on it.
+The name comes from medieval stonemasons, who cut a small personal mark into each stone they
+shaped. Many hands built one cathedral, and every stone still said whose work it was.
+
+**[Try the demo](#60-second-demo)** · [Install](#install) · [How it works](#how-it-works) · [How it is tested](#how-it-is-tested) · [Known limits](#known-limits)
+
+> Keeping lines apart is in daily use on a busy repository with several agents at once. The design for
+> taking turns had its first real use there too, and is new in this package. It cannot see
+> everything a command does, so read [Known limits](#known-limits) before you rely on it.
+
+## 60-second demo
+
+```sh
+git clone https://github.com/jcromero1202/masons-mark && cd masons-mark
+examples/demo.sh
+```
+
+The script creates a throwaway repository and plays two sessions in it, through the real hooks. They
+edit the same file, a plain commit is refused, and each commits only its own line. Then both reach for
+one file in the shell, and the second one has to wait. It ends with `PASS` or `FAIL`. Abridged output:
+
+```
+== Alpha tries a plain 'git add + git commit': the pre-commit guard refuses
+  masons-mark: this commit would ship another live session's uncommitted lines:
+    app.py: 1 added and 1 removed line(s) staged here are not yours: 1 added and 1 removed line(s) from session beta-session-2222 (active 12 s ago)
+
+== Alpha commits through the lane: only alpha's line goes in
+  masons-mark: app.py: split. Committing your lines only; leaving 1 added and 1 removed line(s) from session beta-session-2222 (active 12 s ago) in the working tree.
+commit e04d542  Greet the whole world
+-    return "hello"
++    return "hello, world"
+still uncommitted in the working tree:
+  -    return "bye"
+  +    return "goodbye for now"
+
+== Both sessions now change notes.txt through the shell: the second one has to wait its turn
+  refused: notes.txt is being changed by session alpha-session-1111.
+  masons-mark: committed bb4ebc5 on main.
+  masons-mark: committed 332737d on main.
+
+PASS: two sessions, one file, two clean commits, and turns in the shell.
+```
+
+## Install
+
+```sh
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.2.0
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.2.0
+cd your-repo
+masons-mark install
+```
+
+Pin a release tag as above rather than installing whatever `main` holds today.
+
+`install` writes `.git/hooks/pre-commit`, `post-commit` and `post-rewrite`. It will not
+overwrite a hook it did not write; it prints the lines to add to your existing hook
+instead (or use `--force`, which keeps your old hook as `<name>.masons-mark-backup`).
+Each shim records its own hash, so a shim you have edited (a local check appended,
+say) is not overwritten by a reinstall either: `--force` keeps it as
+`<name>.masons-mark-modified`. Copy your additions into the new shim. This needs the
+shim's hash line: a shim whose hash line was removed or replaced reads like a hook written
+by 0.1.0, which has no hash, so it is never judged: `install` and `uninstall` keep it as
+`<name>.masons-mark-0.1.0` and leave it in place if that name is taken.
+It also refuses to write into a `core.hooksPath` directory outside the repository,
+because that would change every repository using it.
+
+Then wire up your agent. For Claude Code, merge
+[`examples/claude-code-settings.json`](examples/claude-code-settings.json) into
+`.claude/settings.json`. For Codex, merge
+[`examples/codex-hooks.json`](examples/codex-hooks.json) into `.codex/hooks.json`. For
+other agents, see [docs/agents.md](docs/agents.md). **Upgrading from 0.1.x:** the git hooks stay as they are,
+but the agent settings changed. Merge the example again, or shell edits get no turns. A headless run (`claude -p`) needs its
+identity set before it starts, because an allow rule does not match a command that begins
+with a variable assignment:
+
+```sh
+export MASONS_MARK_SESSION="nightly-docs-$(python3 -c 'import uuid; print(uuid.uuid4())')"   # unique per run
+claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status)"
+```
+
+[docs/agents.md](docs/agents.md#headless-runs-claude--p) has the full setup and what to do
+when a command is denied.
+
+To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
+hook they replaced. A shim you edited stays in place, named, and the command exits 1. A
+hook written by 0.1.0 (or a shim without its hash line) cannot be judged: it is moved,
+byte for byte, to `<hook>.masons-mark-0.1.0` instead, unless that name is taken. If the hooks live in a directory outside the repository (a shared
+`core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` entries from your agent settings,
+and, if you want the records gone too, the directory `uninstall` names.
 
 ## The problem
 
@@ -91,6 +184,26 @@ writer is not known is treated exactly as before. They need the hook settings of
 on a commit by any session there is checked, also one that still runs with the settings of 0.1.x. `MASONS_MARK_TURNS=0` turns
 them off.
 
+This is what the second agent reads instead of running its command:
+
+```
+masons-mark: nothing was run, and nothing was changed.
+app.py is being changed by session claude-3f2a9c1b.
+First come, first served. Choose one:
+  - Do other work, and be told when it is your turn. Run this in the BACKGROUND; it ends then:
+      masons-mark wait app.py
+  - Need the file now? Ask that session to commit it, or to run `masons-mark claim app.py`:
+    then both of you can change it with the edit tool.
+  - Is that session gone for good? Take its change over: masons-mark claim --from claude-3 app.py
+Do not write the file another way: the change is found afterwards, and it stops both commits.
+```
+
+And when the first one has committed:
+
+```
+Your turn: app.py. Read it again first, it may have changed. Kept for you for 5 minutes.
+```
+
 ### Quiet sessions and failures
 
 A session is "live" for 6 hours after its last tool call. Lines of a session that has
@@ -100,81 +213,6 @@ The hooks fail open. If Mason's Mark crashes or is missing, a plain `git commit`
 through as if it were not installed; only a positive finding of another live session's
 lines, or of its turn, blocks it. The `masons-mark commit` command is the opposite: when it cannot
 establish whose lines are whose, it commits nothing and tells you why.
-
-## 60-second demo
-
-```sh
-git clone https://github.com/jcromero1202/masons-mark && cd masons-mark
-examples/demo.sh
-```
-
-The script creates a throwaway repository, simulates two sessions editing the same file
-through the hook, shows the guard refusing a plain commit, then shows each session
-committing only its own line. It ends with `PASS` or `FAIL`. Abridged output:
-
-```
-== Alpha tries a plain 'git add + git commit': the pre-commit guard refuses
-  masons-mark: this commit would ship another live session's uncommitted lines:
-    app.py: 1 added and 1 removed line(s) staged here are not yours: 1 added and 1 removed line(s) from session beta-session-2222 (active 12 s ago)
-
-== Alpha commits through the lane: only alpha's line goes in
-  masons-mark: app.py: split. Committing your lines only; leaving 1 added and 1 removed line(s) from session beta-session-2222 (active 12 s ago) in the working tree.
-commit e04d542  Greet the whole world
--    return "hello"
-+    return "hello, world"
-still uncommitted in the working tree:
-  -    return "bye"
-  +    return "goodbye for now"
-
-PASS: two sessions, one file, two clean commits, and turns in the shell.
-```
-
-## Install
-
-```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.2.0
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.2.0
-cd your-repo
-masons-mark install
-```
-
-Pin a release tag as above rather than installing whatever `main` holds today.
-
-`install` writes `.git/hooks/pre-commit`, `post-commit` and `post-rewrite`. It will not
-overwrite a hook it did not write; it prints the lines to add to your existing hook
-instead (or use `--force`, which keeps your old hook as `<name>.masons-mark-backup`).
-Each shim records its own hash, so a shim you have edited (a local check appended,
-say) is not overwritten by a reinstall either: `--force` keeps it as
-`<name>.masons-mark-modified`. Copy your additions into the new shim. This needs the
-shim's hash line: a shim whose hash line was removed or replaced reads like a hook written
-by 0.1.0, which has no hash, so it is never judged: `install` and `uninstall` keep it as
-`<name>.masons-mark-0.1.0` and leave it in place if that name is taken.
-It also refuses to write into a `core.hooksPath` directory outside the repository,
-because that would change every repository using it.
-
-Then wire up your agent. For Claude Code, merge
-[`examples/claude-code-settings.json`](examples/claude-code-settings.json) into
-`.claude/settings.json`. For Codex, merge
-[`examples/codex-hooks.json`](examples/codex-hooks.json) into `.codex/hooks.json`. For
-other agents, see [docs/agents.md](docs/agents.md). **Upgrading from 0.1.x:** the git hooks stay as they are,
-but the agent settings changed. Merge the example again, or shell edits get no turns. A headless run (`claude -p`) needs its
-identity set before it starts, because an allow rule does not match a command that begins
-with a variable assignment:
-
-```sh
-export MASONS_MARK_SESSION="nightly-docs-$(python3 -c 'import uuid; print(uuid.uuid4())')"   # unique per run
-claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status)"
-```
-
-[docs/agents.md](docs/agents.md#headless-runs-claude--p) has the full setup and what to do
-when a command is denied.
-
-To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
-hook they replaced. A shim you edited stays in place, named, and the command exits 1. A
-hook written by 0.1.0 (or a shim without its hash line) cannot be judged: it is moved,
-byte for byte, to `<hook>.masons-mark-0.1.0` instead, unless that name is taken. If the hooks live in a directory outside the repository (a shared
-`core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` entries from your agent settings,
-and, if you want the records gone too, the directory `uninstall` names.
 
 ## Daily use
 
@@ -392,6 +430,20 @@ where it can.
 - **Commits made before installation have no recorded owner,** so amending one from an
   identified session is refused. Make a follow-up commit, or set
   `MASONS_MARK_ALLOW_AMEND=1` for that command.
+
+## How it is tested
+
+A tool that decides what goes into your commits has to earn that. For 0.2.0:
+
+- About 800 tests run on Linux and macOS, on Python 3.10 to 3.13, against real throwaway git repositories.
+- The part that reads shell commands was compared with the real thing: thousands of random commands
+  ran in actual bash. That turned up mistakes, and after they were fixed no command wrote a file that
+  Mason's Mark had said it would not.
+- Random histories of several sessions were played through this release and the one before it, to
+  check that the ownership record came out the same.
+- More than 100 faults were put into the code on purpose, one at a time, to see that the tests notice.
+- The code is written with an AI agent and reviewed by a model from another vendor. That reviewer
+  blocked 0.2.0 four times. Everything that held it back was fixed or taken out before release.
 
 ## Development
 
