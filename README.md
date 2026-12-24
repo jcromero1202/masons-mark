@@ -18,6 +18,10 @@ Agents change files in two ways, and Mason's Mark covers both:
 - **Shell commands** such as `sed`, formatters and scripts (new in 0.2.0). Nothing shows who wrote those
   lines, so agents take turns: the first one has the file until it commits, and the next is told when it can go.
 
+On top of that comes **session awareness** (new in 0.3.0): agents know who else works here. A refusal says which session has the file and
+what it was doing, a session hears when another one opens or closes and which files it left unfinished, and a message that would reach the
+wrong session is stopped.
+
 A commit that would carry someone else's work is refused, with whose it is and what to do next. It is all
 Python's standard library and git hooks: no server, no network, no worktree per agent.
 
@@ -103,7 +107,7 @@ To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts b
 hook they replaced. A shim you edited stays in place, named, and the command exits 1. A
 hook written by 0.1.0 (or a shim without its hash line) cannot be judged: it is moved,
 byte for byte, to `<hook>.masons-mark-0.1.0` instead, unless that name is taken. If the hooks live in a directory outside the repository (a shared
-`core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` entries from your agent settings,
+`core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` and `masons-mark message-hook` entries from your agent settings,
 and, if you want the records gone too, the directory `uninstall` names.
 
 ## The problem
@@ -197,9 +201,9 @@ Do not write the file another way: the change is found afterwards, and it stops 
 The name and the quoted words are Claude Code's own: the name you see in its session list, and the description
 the agent gave the command that wrote the file. They are looked up when the message is written, after the
 decision, and nothing of them is stored. A command is quoted when it is over and was the only tool call of that session, subagents
-included, at the time the file was last changed. While something runs in the background, or with a log of more than 32 MB, nothing is
-quoted. That is strong evidence and no proof: another program can have written the file at that moment, and `cp -p` gives a file an old
-time. Codex sessions are shown by their id.
+included, at the time the file was last changed. While a call is known to run in the background, or with a log of more than 32 MB, nothing is
+quoted. That is strong evidence and no proof, so take the quote as a hint: the file can have been written by a
+process that an earlier command left running (`nohup`, `&`) or by another program, and `cp -p` gives a file an old time. Codex sessions are shown by their id.
 `MASONS_MARK_LABELS=0` leaves all of this out.
 
 And when the first one has committed:

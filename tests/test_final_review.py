@@ -374,7 +374,9 @@ def test_uninstall_leaves_an_edited_shim_and_says_so(repo, capsys):
     hook.write_text(hook.read_text() + "echo mine\n")
     assert I.uninstall(repo) == 1
     assert hook.exists() and "echo mine" in hook.read_text()
-    assert "edited" in capsys.readouterr().err
+    said = capsys.readouterr()
+    assert "edited" in said.err
+    assert "`masons-mark hook` and `masons-mark message-hook` entries" in said.out
 
 
 def test_a_0_1_0_shim_is_never_judged_and_uninstall_sets_it_aside(repo):

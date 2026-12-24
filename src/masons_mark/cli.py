@@ -29,6 +29,7 @@ commands:
   install [--force]            write the git hook shims; print the Claude Code settings
   uninstall [--force]          remove the git hook shims (restoring any hook they replaced)
   hook                         agent hook entry: reads a Claude Code hook payload on stdin
+  message-hook                 the same for SendMessage: stops a message to the wrong session
   guard-staged                 pre-commit: refuse another live session's staged lines
   guard-amend [--parent-pid N] pre-commit: refuse amending a HEAD this session did not make
   settle [--parent-pid N]      post-commit: record the commit's owner and retire its credits

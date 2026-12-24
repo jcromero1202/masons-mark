@@ -296,6 +296,6 @@ def uninstall(repo: Path, *, force: bool = False) -> int:
     override = os.environ.get("MASONS_MARK_STATE_DIR")
     state = (Path(override) if override else common) / "masons-mark"
     print(f"masons-mark uninstall: ownership records are kept in {state}; that directory "
-          "holds nothing else, so delete it to remove them. Remove the `masons-mark hook` entries from your agent "
-          "settings (for Claude Code, .claude/settings.json) as well.")
+          "holds nothing else, so delete it to remove them. Remove the `masons-mark hook` and `masons-mark message-hook` entries "
+          "from your agent settings (for Claude Code, .claude/settings.json) as well.")
     return 1 if left_edited else 0

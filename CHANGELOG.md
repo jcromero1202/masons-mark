@@ -4,9 +4,9 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - 2026-12-24
+## [0.3.0] - 2026-12-25
 
-Messages say who the other session is and what it was doing, and sessions learn who else is here. Which change to a file is
+Session awareness: messages say who the other session is and what it was doing, and sessions learn who else is here. Which change to a file is
 refused, what a commit takes, the git hooks and the ownership and turn records are as in 0.2.0. Sessions on 0.2.0 and 0.3.0 can share
 a working tree. There is nothing to install again, with one exception: the check of messages needs the new `PreToolUse`
 entry for `SendMessage` from `examples/claude-code-settings.json`.
