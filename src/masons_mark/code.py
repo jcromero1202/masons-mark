@@ -70,7 +70,7 @@ class _Code:
             if isinstance(node, ast.Attribute):
                 self.attribute(node)
         for node in nodes:
-            if isinstance(node, ast.Name) and id(node) not in self.fine:
+            if isinstance(node, ast.Name) and id(node) not in self.fine:   # `os` too, unless its use was settled above
                 name = node.id
                 if name in _NO_NAMES or name == "open" or self.modules.get(name) in _ONLY \
                         or (name.startswith("__") and name not in _DUNDER):
@@ -208,6 +208,6 @@ class _Code:
         module, name = self.base(node), node.attr
         if module in _ONLY and name in _ONLY[module]:
             self.fine.add(id(node.value))
-        elif module in _ONLY or name in _NO_ATTRIBUTES or name in ("open", "copy", "replace") or name in _PATH_WRITES \
+        elif name in _NO_ATTRIBUTES or name in ("open", "copy", "replace") or name in _PATH_WRITES \
                 or (name.startswith("__") and name not in _DUNDER):
             raise _Unknown
