@@ -909,6 +909,9 @@ def test_python_with_arguments_names_only_what_it_certainly_writes(tree):
     assert (seen.level, seen.names) == (ANYTHING, set())
     seen = shell.reach("python3 - x <<'E'\nopen('f.txt', 'w').write('x')\nE", str(tree.path), str(tree.path))
     assert (seen.level, seen.names) == (NAMED, {"f.txt"})
+    code = " <<'E'\nimport helper\nopen('f.txt', 'w').write(helper.text())\nE"   # nobody knows what `helper` does
+    assert shell.reach("python3 -" + code, str(tree.path), str(tree.path)).names == {"f.txt"}
+    assert shell.reach("python3 - x" + code, str(tree.path), str(tree.path)).names == set()
 
 
 def test_a_reader_with_arguments_is_neither_refused_nor_the_only_writer(tree):
