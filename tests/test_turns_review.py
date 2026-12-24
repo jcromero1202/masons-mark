@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import subprocess
+import sys
 import time
 
 import pytest
@@ -176,6 +177,15 @@ def test_only_a_plain_stash_pop_by_somebody_else_keeps_the_writer(tree, command,
     assert (list(turn["shell"]), turn["doubt"]) == (([A], []) if own else ([], [A, B]))
 
 
+def test_a_stash_pop_does_not_hide_what_else_its_session_is_running(tree):
+    tree.bash(A, by(3, "A"))
+    tree.bash(A, "git stash")
+    tree.start(B, "make x", "long")
+    tree.bash(B, "git stash pop")
+    turn = tree.state()["turns"]["f.txt"]
+    assert (turn["shell"], turn["doubt"]) == ({}, [A, B])
+
+
 def test_a_change_its_own_session_brings_back_is_still_its_own(tree):
     tree.bash(A, by(3, "A"))
     tree.bash(A, "git stash")
@@ -261,6 +271,13 @@ def test_a_transcript_is_read_in_bounded_steps(tree, monkeypatch):
         looks += 1
         assert looks < 9
     assert looks > 2 and call["from"] <= log.stat().st_size
+
+
+@pytest.mark.parametrize("command", ["cd " + "$'a'" * 40 + "|x", "echo $(" * 3000, "echo x > " + "$'a'" * 40 + "'"])
+def test_no_command_takes_long_to_read(command):
+    code = "import sys; from masons_mark import shell; print(shell.reach(sys.stdin.read(), '/tmp', '/tmp').level)"
+    done = subprocess.run([sys.executable, "-c", code], input=command, capture_output=True, text=True, timeout=10, check=True)
+    assert "$(" not in command or done.stdout.strip() == str(ANYTHING)
 
 
 # ── the ways out that a refusal prints work ──────────────────────────────────

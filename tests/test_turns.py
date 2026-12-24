@@ -423,6 +423,7 @@ def test_a_stash_keeps_the_writer(tree):
     tree.bash(A, by(3, "A"))
     tree.bash(A, "git stash")
     assert tree.start(B, by(9, "B")) == ""
+    tree.end(B, by(9, "B"))
     tree.bash(B, "git stash pop")
     assert tree.commit(B, "f.txt").returncode == 5
     assert tree.commit(A, "f.txt").returncode == 0

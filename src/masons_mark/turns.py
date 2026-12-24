@@ -371,7 +371,9 @@ def _scan(repo: Path, state: State, procs: Processes, only: Iterable[str] = ()) 
         if not turn and back and back["print"] == seen:   # a stash or a revert came back as it was
             turn = turns[rel] = {k: v for k, v in state["aside"].pop(rel).items() if k != "until"} | {"stat": sig}
             able, _, _ = _writers(state, rel, opened)
-            back = {c["sid"] for c in calls.values() if c.get("restores")}   # `git stash pop` is nobody's writing
+            # `git stash pop` writes nothing new, unless its session runs something else as well.
+            back = {c["sid"] for c in calls.values() if c.get("restores")} - {
+                c["sid"] for c in calls.values() if not c.get("restores") and c["level"] != shell.READS}
             if able - back - {*turn["shell"], *turn["doubt"]}:   # or somebody else wrote the same thing again
                 turn.update(shell={}, doubt=sorted({*turn["shell"], *turn["doubt"], *able}))
                 moved.append(rel)

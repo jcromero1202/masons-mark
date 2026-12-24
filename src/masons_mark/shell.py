@@ -15,6 +15,7 @@ import shlex
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 
 READS, NAMED, ANYTHING = 0, 1, 2   # only reads; writes files the text names; may write any file
@@ -60,12 +61,13 @@ _WRITTEN = re.compile(r"(?:cat|tee)\s*(>{0,2})\s*['\"]?([^\s'\"<>|;&]+)['\"]?\s*
 _SINGLE_QUOTED = re.compile(r"""(?P<keep>"(?:\\.|[^"\\])*"|\\.)|'[^']*'""", re.DOTALL)
 _PATH_IN_CODE = re.compile(r"(?<=['\"])[\w.@+/-]{3,300}(?=['\"])")
 _QUOTED = r"""\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"|\\."""
-_NAME = rf"(?:{_QUOTED}|[^\s'\"\\|;&<>()])+"   # one word that may be a file name, quotes and all
+_NAME = rf"(?:{_QUOTED}|[^\s'\"\\|;&<>()$]|\$(?!'))+"   # one word that may be a file name, quotes and all
 #: `keep` is quoted text, where neither a `#` nor a `>` means anything to the shell.
 _COMMENT = re.compile(rf"(?P<keep>{_QUOTED})|(?<![^\s;|&()])#[^\n]*", re.DOTALL)
 _REDIRECT = re.compile(rf"(?P<keep>{_QUOTED})|(?:(?<!\S)\d+)?(?<!>)>(?:>|\||&(?!\s*[\d-]))?[ \t]*(?P<to>{_NAME})", re.DOTALL)
 _INPUT = re.compile(rf"(?P<keep>{_QUOTED})|(?:(?<!\S)\d+)?<{{1,3}}[ \t]*{_NAME}", re.DOTALL)
 _OUTPUT = re.compile(rf"\s(?:-\w*o|--output)(?:[ =]\s*|(?=\S))({_NAME})", re.DOTALL)
+MAX_INSIDE = 200   # more `$(...)` than this in one command are not read
 _UNREADABLE = re.compile(r"[$*?`\[{]")   # the shell turns these into something else
 _PIECE = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^;|&\n'"\\])+""", re.DOTALL)
 _WORD = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+""", re.DOTALL)
@@ -112,6 +114,8 @@ def relative(path: str, cwd: str, root: str) -> str | None:
 
 def _plain(word: str) -> str:
     """A word as the program gets it, without the quotes and backslashes the shell removes."""
+    if not re.search(r"['\"\\]", word):
+        return word
     try:
         return " ".join(shlex.split(word))
     except ValueError:
@@ -340,7 +344,7 @@ def reach(command: str, cwd: str, root: str) -> Reach:
         """Take a file the command writes itself out of the text, keeping what it says."""
         reader.scripts[m[2]] = (reader.scripts.get(m[2], "") + "\n" if m[1] == ">>" else "") + m[6]
         found.add(m[2])
-        live = "" if m[3] else " ".join(f"$({c})" for c in _substitutions(m[6]))
+        live = "" if m[3] else " ".join(f"$({c})" for c in islice(_substitutions(m[6]), MAX_INSIDE + 1))
         return f"{m[5]}\n{live}\n"
 
     text = _WRITTEN.sub(set_aside, text)
@@ -348,7 +352,9 @@ def reach(command: str, cwd: str, root: str) -> Reach:
     bodies = [m[4] for m in documents]
     shell = _COMMENT.sub(lambda m: m["keep"] or "", _HEREDOC.sub(lambda m: m[3] + "\n", text))
     unquoted = [m[4].replace("'", "") for m in documents if not m[1]]   # these run what they substitute
-    inside = list(_substitutions("\n".join([shell, *unquoted])))
+    inside = list(islice(_substitutions("\n".join([shell, *unquoted])), MAX_INSIDE + 1))
+    if endless := len(inside) > MAX_INSIDE:
+        inside = []
     redirects = [_plain(m["to"]) for part in (shell, *inside) for m in _REDIRECT.finditer(part) if m["to"]]
     for target in redirects:
         reader.scripts.setdefault(target, "exec()")   # rewritten in a way this cannot read, before it may run
@@ -357,7 +363,7 @@ def reach(command: str, cwd: str, root: str) -> Reach:
         _INPUT.sub(lambda m: m["keep"] or " ", _REDIRECT.sub(lambda m: m["keep"] or " ", part)))]
     # Where a redirect goes cannot be read when it hangs on a variable set elsewhere, and nothing
     # can be read for certain when a quote has no partner.
-    level = ANYTHING if any(_UNREADABLE.search(t) and not reader.outside(t.replace(_ROOT, root)) for t in redirects) \
+    level = ANYTHING if endless or any(_UNREADABLE.search(t) and not reader.outside(t.replace(_ROOT, root)) for t in redirects) \
         or re.search(r"['\"]", re.sub(_QUOTED, "", shell, flags=re.DOTALL)) else READS
     for piece in pieces:
         kind, names = reader.piece(piece.replace(_ROOT, root), bodies)
