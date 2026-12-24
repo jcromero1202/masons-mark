@@ -890,3 +890,57 @@ def test_a_writer_whose_commit_is_refused_is_told_how_to_keep_its_lines(tree):
     assert tree.mm(B, "guard-staged").returncode == 1
     assert tree.mm(A, "claim", "--from", "bbbbbbbb", "f.txt").returncode == 0
     assert tree.commit(A, "f.txt").returncode == 0
+
+
+# ── the fourth review ────────────────────────────────────────────────────────
+
+
+#: Reads f.txt and prints a line. Nothing here says whether `fileinput` writes, so it may write anything.
+PRINTS = """python3 - by <<'E'
+import sys, fileinput
+for line in fileinput.input('f.txt'):
+    if sys.argv[1] in line:
+        sys.stdout.write(line)
+E"""
+
+
+def test_python_with_arguments_names_only_what_it_certainly_writes(tree):
+    seen = shell.reach(PRINTS, str(tree.path), str(tree.path))
+    assert (seen.level, seen.names) == (ANYTHING, set())
+    seen = shell.reach("python3 - x <<'E'\nopen('f.txt', 'w').write('x')\nE", str(tree.path), str(tree.path))
+    assert (seen.level, seen.names) == (NAMED, {"f.txt"})
+
+
+def test_a_reader_with_arguments_is_neither_refused_nor_the_only_writer(tree):
+    tree.start(A, PRINTS, "a")
+    tree.start(B, "make test", "b")
+    tree.run(by(3, "B"))
+    tree.end(B, "make test", "b")
+    tree.end(A, PRINTS, "a")
+    turn = tree.state()["turns"]["f.txt"]
+    assert not turn["shell"] and sorted(turn["doubt"]) == [A, B]
+    tree.mm(B, "claim", "f.txt")
+    assert tree.start(A, PRINTS, "c") == ""
+
+
+@pytest.mark.parametrize("command, whole", [
+    ("git -C .. stash push -- f.txt", False), ("git -C .. stash", False), ("git -C .. reset --hard", False),
+    ("git -C ABOVE stash", False), ("git -C docs/../.. stash", False), ("git -C docs -C ../.. stash", False),
+    ("git -C . stash", True), ("git -C docs stash", True), ("git -C docs/.. stash", True), ("git -C ROOT stash", True),
+    ("git -C .. -C ROOT stash", True), ("git stash", True),
+])
+def test_the_whole_tree_is_this_repositorys(tree, command, whole):
+    tree.bash(B, by(3, "B"))
+    command = command.replace("ROOT", str(tree.path)).replace("ABOVE", str(tree.path.parent))
+    seen = shell.reach(command, str(tree.path), str(tree.path))
+    assert (seen.level, seen.names, seen.whole_tree) == (ANYTHING, set(), whole)
+    assert tree.start(A, command).startswith("DENY") == whole
+
+
+def test_a_claim_that_found_nothing_does_not_say_it_was_recorded(tree):
+    tree.bash(A, by(3, "A"))
+    first = tree.mm(B, "claim", "f.txt")
+    assert first.returncode == 1 and "claim of 2 line(s) is recorded" in first.stderr
+    again = tree.mm(B, "claim", "f.txt")
+    assert again.returncode == 1 and "changed nothing" in again.stderr and "neither" not in again.stderr
+    assert "claim --from aaaaaaaa f.txt" in again.stderr

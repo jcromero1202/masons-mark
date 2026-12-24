@@ -250,13 +250,13 @@ class _Reader:
         """What Python text can do. It looks for its modules in `folder` first."""
         return code.judge(text, (folder, self.cwd, self.root, os.path.join(self.root, "src"))) if len(text) <= MAX_SCRIPT_CHARS else (ANYTHING, set())
 
-    def python_text(self, text: str, known: bool) -> None:
-        """Python text that this command holds itself, with the paths it names."""
+    def python_text(self, text: str, known: bool, guess: bool = True) -> None:
+        """Python text that this command holds itself, with the paths it names. `guess`: also those it may write."""
         level, written = self.judge(text, self.cwd) if known else (ANYTHING, set())
         self.level = max(self.level, level)
         if level == NAMED:
             self.write(map(hidden, written), through=True)
-        if level < ANYTHING or len(text) > MAX_SCRIPT_CHARS:
+        if level < ANYTHING or not guess or len(text) > MAX_SCRIPT_CHARS:
             return
         if _CODE_WRITES.search(_CODE_READ_OPEN.sub("", text)) or re.search(r"\bexec\(\s*open", text):
             # Which of the paths in the text it writes cannot be known, so all of them count.
@@ -504,7 +504,7 @@ class _Reader:
         if not rest or away or known and cwd != self.cwd and self.outside(hidden(cwd)):
             return   # another repository
         verb, plain, text = rest[0], _arguments(rest[1:]), " ".join(map(shown, rest))
-        if known and _WHOLE_TREE.match(text) and (cwd != self.cwd or relative(os.path.join(cwd, "x"), "/", self.root)):
+        if known and _WHOLE_TREE.match(text) and relative(os.path.join(cwd, "x"), "/", self.root):   # not one around this one
             self.whole_tree = True
         if verb in GIT_READERS or (verb == "stash" and plain[:1] in (["list"], ["show"], ["drop"])):
             if "--out" in text or (verb in ("archive", "bundle", "read-tree") and re.search(r"\s(?:-\w*[ou]|create)", text)):
@@ -527,7 +527,7 @@ class _Reader:
     def python(self, rest: list[str], c: Command, fed: Command | None) -> None:
         if rest in (["--version"], ["-V"]):
             return
-        words = iter(rest)
+        words, argument = iter(rest), ""
         for word in words:
             if word in ("-W", "-X"):
                 next(words, "")
@@ -539,7 +539,8 @@ class _Reader:
                     self.level = ANYTHING
                 return
             elif word == "-":
-                break   # the code comes from its input, and what follows are arguments
+                argument = next(words, "")   # the code comes from its input, and what follows are arguments
+                break
             elif not word.startswith("-"):
                 self.script(word)
                 return
@@ -547,7 +548,7 @@ class _Reader:
         if len(texts) != 1:
             self.level = ANYTHING
         for text, known in texts:
-            self.python_text(text, known)
+            self.python_text(text, known, guess=not argument)
 
 
 def _arguments(words: list[str]) -> list[str]:

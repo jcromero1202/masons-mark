@@ -49,9 +49,9 @@ COMMAND_HELP = {
               "shell edits) in the named files. Every path is checked before any is claimed:\n"
               "it must be a file inside this repository, existing or a tracked deletion, and\n"
               "not ignored. Use -- before a file name that starts with a dash.\n"
-              "Afterwards other sessions can change the file with the edit tool. A file another\n"
-              "open session changed through the shell is refused; --from <id-prefix> takes that\n"
-              "session's change over on purpose."),
+              "Afterwards other sessions can change the file with the edit tool. When another open\n"
+              "session changed the file through the shell, the claim is recorded but exits 1, and\n"
+              "that session keeps its turn; --from <id-prefix> takes its change over on purpose."),
     "wait": ("wait [--alone] [--timeout <seconds>] [--] <path>...",
              "Return when this session may change the files; run it in the background. Exit 0:\n"
              "your turn. 3: waiting would not end, and the text says what to do instead. 4: the\n"

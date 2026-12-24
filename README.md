@@ -213,7 +213,7 @@ argument) before it reads or writes anything. `claim` checks every path first: e
 must be a file inside the repository (existing, or a tracked deletion) and not ignored;
 a directory, a `.git` path or a misspelt name stops it with `2` and nothing is claimed.
 A claim that found no unattributed or uncertain lines exits `3`. A claim of a file that another
-open session changed through the shell is recorded but exits `1`, because that session keeps its turn.
+open session changed through the shell is recorded for the lines it finds but exits `1`, because that session keeps its turn.
 `masons-mark claim --from <its id prefix> <path>` takes its change over.
 
 `masons-mark wait` exits `0` when you can go ahead (its text says whether the edit tool or
@@ -331,8 +331,9 @@ where it can.
 - **Shell edits have no author in the ownership record.** A change made by `sed`, a formatter or a script is
   recorded as unknown, whoever's turn it was. In a file where another live session has
   edit-tool lines the commit stops (exit 5) until you claim it. `claim` hands over every
-  unknown or uncertain line in the file, including one another session wrote, unless
-  turns know that the writer is still open; it never
+  unknown or uncertain line in the file, including one another session wrote. When turns
+  know that this session is still open, `claim` says so and exits 1, and the lines are
+  yours in the record all the same. It never
   takes a line a known live session wrote, even after that session moved the file. That
   needs `MASONS_MARK_ADOPT`.
 - **New, binary, deleted and symlinked files cannot be split.** If one is shared with a live

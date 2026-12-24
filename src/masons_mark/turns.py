@@ -711,10 +711,11 @@ def claim(repo: Path, rel: str, me: str, source: str = "") -> tuple[str, tuple[i
             tried = True
             moved = L.claim(repo, rel, me)
             if now:
-                return (f"{rel} was changed through the shell by {_names(now)}, which is still open and keeps its turn. Your claim "
-                        "is recorded, so neither of you can commit the file now. Agree with that session. If the change is "
-                        f"yours: masons-mark claim --from {now[0][:8]} {_quoted([rel])}. If it is not, that session "
-                        f"commits it with MASONS_MARK_ADOPT={me[:8]}"), moved, False
+                found = (f"Your claim of {sum(moved)} line(s) is recorded, so neither of you can commit the file now."
+                         if any(moved) else "Your claim found no line without an owner and changed nothing.")
+                return (f"{rel} was changed through the shell by {_names(now)}, which is still open and keeps its turn. {found} "
+                        f"Agree with that session. If the change is yours: masons-mark claim --from {now[0][:8]} {_quoted([rel])}. "
+                        f"If it is not, that session can commit lines you claimed with MASONS_MARK_ADOPT={me[:8]}"), moved, False
             settled = bool(turn["shell"] or turn["doubt"])
             turn.update(shell={}, doubt=[])
             state["reserved"].pop(rel, None)
