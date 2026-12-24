@@ -132,8 +132,8 @@ def _settled(word: str, cwd: str) -> str:
 def _start(commands: Sequence[Command], cwd: str) -> tuple[Command | None, str]:
     """The `cd` a command opens with, and the folder everything after it runs in."""
     for n, c in enumerate(commands):
-        if c.outputs:
-            break   # they are written in the old folder
+        if c.outputs or c.before in ("|", "|&", "||"):
+            break   # its files are written in the old folder; a pipe's `cd` moves nothing; `||` may not run it
         if c.top and c.words[:1] == ["cd"] and c.after in ("&&", ";", "\n", "||", ""):
             to = _settled(c.words[-1], cwd) if len(c.words) == 2 else "$"
             if next((d.after for d in commands[n:] if d.top and d.after not in ("&&", "||", "|", "|&")), "") == "&":

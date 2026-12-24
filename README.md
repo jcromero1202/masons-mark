@@ -70,7 +70,7 @@ They take turns instead: **first come, first served, one file at a time.**
 
 - The first open session to change a file through the shell has it until the change is committed.
   Another session's command, or edit-tool call, that names the file is refused before it runs.
-  A command that only reads the file goes ahead, and other files stay free.
+  A command that Mason's Mark can tell only reads the file goes ahead, and other files stay free.
 - The refusal says who has the file and what to do: work on something else and run
   `masons-mark wait <file>` in the background, which ends when it is your turn. Or ask that session
   to commit, or to run `masons-mark claim <file>`. After a claim both can change the file with
@@ -78,8 +78,8 @@ They take turns instead: **first come, first served, one file at a time.**
 - Two sessions that use only the edit tool on a file share it, as before. They never wait.
 - A command can hide what it writes (`python3 build.py`). The disk is compared after every command,
   so the change is still found. If only one session's running commands could have made it, that
-  session has the file. If two could have, the one whose command just ended is told at once and the
-  other at its commit. Neither can commit the file until one of them has looked at the diff and claimed it.
+  session has the file. If two could have, each is told at its commit at the latest, and the one whose
+  command just ended often at once. Neither can commit the file until one of them has looked at the diff and claimed it.
 - A commit, through `masons-mark commit` or plain `git commit`, is refused while it holds a file
   that another open session changed, or may have changed, through the shell.
 

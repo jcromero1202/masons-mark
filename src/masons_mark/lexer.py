@@ -278,6 +278,8 @@ class _Lexer:
             now.after = operator
             if words or now.outputs or now.documents:
                 self.found.append(now)
+            if next((w for w in words if w not in _BEGINS), "") in ("source", "."):
+                self.known.clear()   # that file may set any of them
             self.assign(now, words, inner or "(" in nested, bool(blocks or nested), in_list, for_list, for_block)
             if operator not in ("&&", "||", "|", "|&"):
                 self.forget(for_list)

@@ -56,6 +56,26 @@ def test_a_refused_call_keeps_the_lines_its_session_already_has(tree, tool):
 # ── 2: a fault in turns never costs a claim ──────────────────────────────────
 
 
+def test_a_claim_is_recorded_when_the_turn_record_cannot_be_reached(tree, monkeypatch):
+    calls = []
+    monkeypatch.setattr(T, "active", lambda repo: (_ for _ in ()).throw(PermissionError("no")))
+    monkeypatch.setattr(L, "claim", lambda *a: calls.append(a) or (1, 0))
+    assert T.claim(tree.path, "f.txt", B) == ("", (1, 0), False)
+    assert len(calls) == 1
+
+
+def test_a_commit_goes_on_when_the_turn_record_cannot_be_reached(tree):
+    assert tree.edit(B, 3, "B") == ""
+    folder = T._state_path(tree.path).parent
+    folder.chmod(0)
+    try:
+        done = tree.commit(B, "f.txt")
+        assert done.returncode == 0, done.stderr
+        assert os.geteuid() == 0 or "turn-taking skipped" in done.stdout + done.stderr
+    finally:
+        folder.chmod(0o700)
+
+
 def test_a_claim_is_recorded_when_the_turn_record_is_damaged(tree):
     assert tree.edit(B, 3, "B") == ""
     tree.bash(A, "echo by A > new.txt")
@@ -135,6 +155,75 @@ def test_a_command_names_exactly_the_files_it_writes_or_says_it_cannot_tell(repo
 
 
 @pytest.mark.parametrize("command, level, names", [
+    # The second review found the first five; running random commands in a real bash found the rest.
+    ("echo \"$(printf 'done)' > f.txt)\"", NAMED, {"f.txt"}),
+    ("cat <<E\n$(grep 'x > f.txt' g.txt)\nE", READS, set()),
+    ('cd "$dir" && echo x > f.txt', ANYTHING, set()),
+    ("cd $dir; sed -i s/a/b/ f.txt", ANYTHING, set()),
+    ("git stash pop\ncp g.txt f.txt", ANYTHING, {"f.txt"}),
+    ("cat <<E\n$(echo ')' > g.txt)\nE", NAMED, {"g.txt"}),
+    ("cat <<'E'\n$(echo x > g.txt)\nE", READS, set()),
+    ("cat <<-E > f.txt\n\trm g.txt\n\tE", NAMED, {"f.txt"}),
+    ("bash <<E\nrm g.txt\nE", ANYTHING, set()),
+    ("echo `echo x > f.txt`", NAMED, {"f.txt"}),
+    ("rm $'my file.txt'", NAMED, {"my file.txt"}),
+    ("rm $'f\\x2etxt'", ANYTHING, set()),
+    ("bash -c $'echo x > f.txt'", NAMED, {"f.txt"}),
+    ("[[ b > a ]]; rm f.txt", NAMED, {"f.txt"}),
+    ("[[ b > a ]] && ls", READS, set()),
+    ("(( 3 > 2 )) && echo $((1 + 2)) > f.txt", NAMED, {"f.txt"}),
+    ("case x in x) rm f.txt;; *) ls;; esac", NAMED, {"f.txt"}),
+    ("for x in 1 2; do rm f.txt; done > g.txt", NAMED, {"f.txt", "g.txt"}),
+    ("f() { rm f.txt; }; f", ANYTHING, set()),
+    ("ls > >(cat > f.txt)", ANYTHING, set()),
+    ("ls 2>f.txt 1>g.txt", NAMED, {"f.txt", "g.txt"}),
+    ("cat g.txt >| f.txt", NAMED, {"f.txt"}),
+    ("ln -sf ../f.txt docs/l; echo x > docs/l", ANYTHING, None),
+    ("ln -sf $x f.txt", ANYTHING, None),
+    ("cd docs && ls &\nrm f.txt", ANYTHING, set()),
+    ("ls | cd docs; rm f.txt", ANYTHING, set()),
+    ("cd docs | ls; rm f.txt", ANYTHING, set()),
+    ("F=x | cd docs; rm f.txt", ANYTHING, set()),
+    ("F=x || cd docs; rm f.txt", ANYTHING, set()),
+    ("cd docs > f.txt; ls", ANYTHING, set()),
+    ("(cd docs); rm f.txt", ANYTHING, set()),
+    ("F=f.txt; rm $F", NAMED, {"f.txt"}),
+    ("F='f.txt g.txt'; rm $F", NAMED, {"f.txt", "g.txt"}),
+    ("F='f.txt g.txt'; rm \"$F\"", NAMED, {"f.txt g.txt"}),
+    ("F='*.txt'; rm $F", ANYTHING, set()),
+    ("IFS=.; F=f.txt; rm $F", ANYTHING, set()),
+    ("F=f.txt; F=g.txt; rm $F", ANYTHING, set()),
+    ("F=f.txt; . ./.env; rm $F", ANYTHING, set()),
+    ("F=f.txt & rm $F", ANYTHING, set()),
+    ("ls && F=f.txt &\nrm $F", ANYTHING, set()),
+    ("(F=f.txt); rm $F", ANYTHING, set()),
+    ("ls || F=f.txt; rm $F", ANYTHING, set()),
+    ("if ls; then F=f.txt; fi; rm $F", ANYTHING, set()),
+    ("sed -n 'w f.txt' g.txt", ANYTHING, set()),
+    ("sed 's/a/b/w f.txt' g.txt", ANYTHING, set()),
+    ("F=f.txt\npython3 -c open\\(\\'f.txt\\'\\,\\'w\\'\\).write\\(\\'x\\'\\)", NAMED, {"f.txt"}),
+    ("find . | xargs rm", ANYTHING, set()),
+    ("find . | xargs grep x", READS, set()),
+    ("git -C docs rm a.md", NAMED, {"docs/a.md"}),
+    ("git -C $x status", READS, set()),
+    ("git -C $x reset --hard", ANYTHING, set()),
+    ("tar -cf - docs", READS, set()),
+    ("tar -cf x.tar docs", ANYTHING, set()),
+    ("source .env", READS, set()),
+    ("source x.sh", ANYTHING, set()),
+    ("docker run x", ANYTHING, set()),
+    ("echo 'x > f.txt'\\''y'", READS, set()),
+    ("echo x >", ANYTHING, set()),
+    ("echo x\u00a0> f.txt", ANYTHING, None),
+])
+def test_a_command_is_divided_as_a_real_shell_divides_it(repo, command, level, names):
+    (repo / "docs").mkdir(exist_ok=True)
+    (repo / "docs/a.md").touch()
+    seen = shell.reach(command, str(repo), str(repo))
+    assert seen.level == level and (names is None or seen.names == names)
+
+
+@pytest.mark.parametrize("command, level, names", [
     ("sed -i s/a/b/ 'app/[slug]/page.tsx'", NAMED, {"app/[slug]/page.tsx"}),
     ("sed -i s/a/b/ app/[slug]/page.tsx", NAMED, {"app/[slug]/page.tsx"}),
     ("rm app/\\[slug\\]/page.tsx", NAMED, {"app/[slug]/page.tsx"}),
@@ -201,13 +290,14 @@ def test_a_change_that_comes_back_while_somebody_else_works_is_nobodys_alone(tre
     assert tree.mm(B, "claim", "f.txt").returncode == 0 and tree.commit(B, "f.txt").returncode == 0
 
 
-@pytest.mark.parametrize("command, own", [("git stash pop", True), ("git stash pop && make x", False)])
-def test_only_a_plain_stash_pop_by_somebody_else_keeps_the_writer(tree, command, own):
+@pytest.mark.parametrize("command", ["git stash pop", "git stash pop && make x", "git stash pop\ncp g.txt f.txt"])
+def test_a_stash_pop_by_somebody_else_never_names_one_writer(tree, command):
     tree.bash(A, by(3, "A"))
-    tree.bash(A, "git stash")
+    tree.bash(A, "cp f.txt g.txt")
+    tree.bash(A, "git stash push -- f.txt")
     tree.bash(B, command)
     turn = tree.state()["turns"]["f.txt"]
-    assert (list(turn["shell"]), turn["doubt"]) == (([A], []) if own else ([], [A, B]))
+    assert (turn["shell"], turn["doubt"]) == ({}, [A, B])
 
 
 def test_a_stash_pop_does_not_hide_what_else_its_session_is_running(tree):
@@ -225,6 +315,37 @@ def test_a_change_its_own_session_brings_back_is_still_its_own(tree):
     tree.bash(A, "git stash pop")
     turn = tree.state()["turns"]["f.txt"]
     assert (list(turn["shell"]), turn["doubt"]) == ([A], [])
+
+
+def test_a_change_whose_content_was_not_read_keeps_its_writer_through_a_stash(tree, monkeypatch):
+    monkeypatch.setattr(L, "DIRTY_SCAN_CAP", 3)
+    tree.bash(A, "for i in 1 2 3 4 5; do echo by A > a$i.txt; done; " + by(3, "A"))
+    assert tree.state()["turns"]["f.txt"]["print"].startswith("stat:")
+    tree.bash(A, "git stash push -- f.txt")
+    tree.bash(B, "git stash pop")
+    turn = tree.state()["turns"]["f.txt"]
+    assert (turn["shell"], turn["doubt"]) == ({}, [A, B])
+    assert tree.commit(A, "f.txt").returncode == 5 and tree.commit(B, "f.txt").returncode == 5
+
+
+def test_a_change_that_comes_back_when_the_look_has_read_enough_keeps_its_writer(tree, monkeypatch):
+    tree.bash(A, by(3, "A"))
+    tree.bash(A, "git stash")
+    monkeypatch.setattr(L, "DIRTY_SCAN_CAP", 0)
+    tree.bash(B, "git stash pop")
+    turn = tree.state()["turns"]["f.txt"]
+    assert turn["print"].startswith("stat:")
+    assert (turn["shell"], turn["doubt"]) == ({}, [A, B])
+
+
+def test_a_big_change_that_is_committed_leaves_nothing_behind(tree, monkeypatch):
+    monkeypatch.setattr(L, "DIRTY_SCAN_CAP", 0)
+    tree.bash(A, by(3, "A"))
+    assert tree.commit(A, "f.txt").returncode == 0
+    tree.bash(A, "ls")
+    assert not tree.state()["turns"] and not tree.state()["aside"]
+    tree.bash(B, by(9, "B"))
+    assert list(tree.state()["turns"]["f.txt"]["shell"]) == [B]
 
 
 # ── 5: what a background command wrote just before it ended ──────────────────
@@ -264,6 +385,26 @@ def test_a_wait_ends_in_time_while_the_record_is_busy(tree):
         code, text = T.wait(tree.path, ["f.txt"], B, limit=1, step=0.1)
         assert time.monotonic() - began < 5
     assert code == 4 and "busy" in text
+
+
+@pytest.mark.parametrize("jump", [-3600, 3600])
+def test_a_wait_does_not_follow_the_clock_on_the_wall(tree, monkeypatch, jump):
+    tree.bash(A, by(3, "A"))
+    real, began = time.time, time.monotonic()
+    monkeypatch.setattr(T.time, "time", lambda: real() + (jump if time.monotonic() > began + 0.5 else 0))
+    code, text = T.wait(tree.path, ["f.txt"], B, limit=2, step=0.1)
+    took = time.monotonic() - began
+    monkeypatch.undo()
+    assert code == 4 and "aaaaaaaa still has f.txt" in text and 1.9 < took < 6
+
+
+def test_a_short_wait_is_not_stretched_by_the_time_between_two_looks(tree):
+    tree.bash(A, by(3, "A"))
+    with open(T._state_path(tree.path).with_suffix(".lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        began = time.monotonic()
+        code, _ = T.wait(tree.path, ["f.txt"], B, limit=1, step=30)
+        assert code == 4 and time.monotonic() - began < 4
 
 
 def test_the_first_in_line_goes_first_even_when_it_looks_later(tree):
@@ -331,13 +472,53 @@ def test_a_transcript_is_read_in_bounded_steps(tree, monkeypatch):
     log.write_text("".join(json.dumps({"n": n, "pad": "x" * 80}) + "\n" for n in range(9))
                    + '{"type":"tool_result","id":"toolu_1"}\n{"half": ')
     looks = 1
-    while not T._answered(call):
+    while not T._answered(call, [300]):
         looks += 1
         assert looks < 9
     assert looks > 2 and call["from"] <= log.stat().st_size
 
 
-@pytest.mark.parametrize("command", ["cd " + "$'a'" * 40 + "|x", "echo $(" * 3000, "echo x > " + "$'a'" * 40 + "'"])
+@pytest.mark.parametrize("ending", ["\n", ""])
+def test_one_huge_line_is_read_in_pieces_and_never_twice(tree, monkeypatch, ending):
+    monkeypatch.setattr(T, "TRANSCRIPT_PIECE", 1000)
+    log = tree.log(A)
+    log.write_text('{"id":"toolu_1","pad":"' + "x" * 20_000 + '","type":"tool_result"}' + ending)
+    call, total = {"id": "toolu_1", "log": str(log), "from": 0}, 0
+    for _ in range(12):
+        budget = [3000]
+        answered = T._answered(call, budget)
+        assert 0 <= budget[0] <= 3000
+        total += 3000 - budget[0]
+        if answered:
+            break
+    assert answered == bool(ending) and total < 45_000
+    assert call["from"] > 19_000
+
+
+def test_a_mark_cut_in_two_by_a_piece_is_still_found(tree, monkeypatch):
+    monkeypatch.setattr(T, "TRANSCRIPT_PIECE", 1000)
+    log = tree.log(A)
+    for at in range(960, 1005, 3):
+        log.write_text("x" * at + '"toolu_1","type":"tool_result"' + "\n")
+        assert T._answered({"id": "toolu_1", "log": str(log), "from": 0}, [100_000])
+
+
+def test_all_open_calls_share_what_one_look_reads(tree, monkeypatch):
+    monkeypatch.setattr(T, "TRANSCRIPT_BYTES", 5000)
+    log = tree.log(A)
+    log.write_text("")
+    for n in range(6):
+        tree.hook(A, "PreToolUse", "Bash", {"command": f"make x{n}"}, f"k{n}", transcript_path=str(log))
+    log.write_text(("y" * 99 + "\n") * 1000)
+    before = [c["from"] for c in tree.state()["calls"].values()]
+    with T._locked(tree.path) as state:
+        T._scan(tree.path, state, T.Processes())
+    after = [c["from"] for c in tree.state()["calls"].values()]
+    assert len(after) == 6 and 0 < sum(after) - sum(before) <= 5000
+
+
+@pytest.mark.parametrize("command", ["cd " + "$'a'" * 40 + "|x", "echo $(" * 3000, "echo x > " + "$'a'" * 40 + "'",
+                                     "echo $(" * 120 + "echo x" + ")" * 120 + ' "' + "a b" * 40_000 + '"'])
 def test_no_command_takes_long_to_read(command):
     code = "import sys; from masons_mark import shell; print(shell.reach(sys.stdin.read(), '/tmp', '/tmp').level)"
     done = subprocess.run([sys.executable, "-c", code], input=command, capture_output=True, text=True, timeout=10, check=True)

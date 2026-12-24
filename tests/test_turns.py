@@ -420,13 +420,15 @@ def test_the_end_of_a_reply_ends_its_calls_but_not_a_subagents(tree):
     assert [c["agent"] for c in tree.state()["calls"].values()] == [True]
 
 
-def test_a_stash_keeps_the_writer(tree):
+def test_a_stash_that_another_session_brings_back_has_to_be_claimed(tree):
     tree.bash(A, by(3, "A"))
     tree.bash(A, "git stash")
     assert tree.start(B, by(9, "B")) == ""
     tree.end(B, by(9, "B"))
     tree.bash(B, "git stash pop")
     assert tree.commit(B, "f.txt").returncode == 5
+    assert tree.commit(A, "f.txt").returncode == 5
+    assert tree.mm(A, "claim", "f.txt").returncode == 0
     assert tree.commit(A, "f.txt").returncode == 0
 
 

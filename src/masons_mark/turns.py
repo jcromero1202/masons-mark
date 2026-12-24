@@ -52,7 +52,8 @@ IDLE_SECS = 300                 # a holder that stopped this long ago will not c
 WAIT_SECS = 3600
 BIG_FILE = 64 * 1024 * 1024     # above this, size and time stand for the content
 SCAN_BYTES = 256 * 1024 * 1024  # one look reads no more than this; size and time stand for the rest
-TRANSCRIPT_BYTES = 32 * 1024 * 1024   # nor more than this of a transcript; the next look goes on from there
+TRANSCRIPT_BYTES = 32 * 1024 * 1024   # nor more than this of all transcripts; the next look goes on from there
+TRANSCRIPT_PIECE = 1024 * 1024  # and holds no more than this of one line at a time
 START_SLACK_SECS = 2.0          # `ps` rounds start times, and two readings can differ by one
 MIN_PREFIX = 6
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "busybox"})
@@ -283,24 +284,32 @@ def _editors(repo: Path, rel: str) -> set[str]:
 # ── who wrote what ───────────────────────────────────────────────────────────
 
 
-def _answered(call: State) -> bool:
+def _answered(call: State, budget: list[int]) -> bool:
     """Whether the session's own transcript has this call's result. A call another hook refuses,
     or that is interrupted, gets a result but no further hook event; a call waiting for an
-    approval has neither. Looks only for the call's id, and only in what was added since."""
+    approval has neither. Looks only for the call's id, only in what was added since, and
+    reads no more than `budget[0]` bytes, which it lowers: all calls of one look share it."""
     if not call.get("id") or not call.get("log"):
         return False
+    mark = call["id"].encode()
+    overlap = len(mark) + 32   # what is looked for may be cut in two by the end of a piece
     try:
         with open(call["log"], "rb") as log:
-            log.seek(call["from"])
-            mark, end = call["id"].encode(), call["from"] + TRANSCRIPT_BYTES
-            for line in log:
-                if not line.endswith(b"\n"):
+            while budget[0] > overlap:
+                size = min(TRANSCRIPT_PIECE, budget[0])
+                log.seek(call["from"])
+                piece = log.readline(size)
+                budget[0] -= len(piece)
+                named, result = call.get("line") or (False, False)
+                named, result = named or mark in piece, result or b'"tool_result"' in piece or b'_output"' in piece
+                if piece.endswith(b"\n"):
+                    call.update({"from": call["from"] + len(piece), "line": None})
+                    if named and result:
+                        return True
+                elif len(piece) == size > overlap:   # a part of a long line
+                    call.update({"from": call["from"] + size - overlap, "line": [named, result]})
+                else:
                     break   # still being written
-                call["from"] += len(line)
-                if mark in line and (b'"tool_result"' in line or b'_output"' in line):
-                    return True
-                if call["from"] >= end:
-                    break
     except OSError:
         pass
     return False
@@ -327,9 +336,9 @@ def _scan(repo: Path, state: State, procs: Processes, only: Iterable[str] = ()) 
     retired: what else changed belongs to a shell call, and the next look finds it."""
     now, turns, calls = time.time(), state["turns"], state["calls"]
     opened = _open(state, procs)
-    present, wanted = set(), set(only)
+    present, wanted, budget = set(), set(only), [TRANSCRIPT_BYTES]
     for call in calls.values():
-        if not wanted and not call["returned"] and _answered(call):
+        if not wanted and not call["returned"] and _answered(call, budget):
             call.update(returned=True, left=[])
     # Which leftovers still run is read BEFORE the disk, and they are dropped after it: what one
     # wrote just before it ended is still laid to its call.
@@ -349,9 +358,9 @@ def _scan(repo: Path, state: State, procs: Processes, only: Iterable[str] = ()) 
     present.update(dirty)
     for rel in [r for r in turns if r not in present and (not wanted or r in wanted)]:
         turn, sig = turns.pop(rel), _stat(repo / rel)
-        if turn["stat"] == sig or turn["print"].startswith("stat:"):
+        if turn["stat"] == sig:
             continue   # committed as it was
-        if read(rel, sig) != turn["print"]:
+        if turn["print"].startswith("stat:") or read(rel, sig) != turn["print"]:
             state["aside"][rel] = {**turn, "until": now + ASIDE_SECS}   # reverted or stashed, not committed
     state["aside"] = {r: t for r, t in state["aside"].items() if t["until"] > now}
     fresh, moved = state.pop("fresh", False), []
@@ -367,15 +376,15 @@ def _scan(repo: Path, state: State, procs: Processes, only: Iterable[str] = ()) 
         if turn and turn["print"] == seen:
             turn["stat"] = sig
             continue
-        back = state["aside"].get(rel)
-        if not turn and back and back["print"] == seen:   # a stash or a revert came back as it was
-            turn = turns[rel] = {k: v for k, v in state["aside"].pop(rel).items() if k != "until"} | {"stat": sig}
+        back = state["aside"].get(rel) if not turn else None
+        unread = back and (back["print"].startswith("stat:") or seen.startswith("stat:"))
+        if back and (unread or back["print"] == seen):   # it came back, or that cannot be told
+            old = {*back["shell"], *back["doubt"]}
             able, _, _ = _writers(state, rel, opened)
-            # `git stash pop` writes nothing new, unless its session runs something else as well.
-            back = {c["sid"] for c in calls.values() if c.get("restores")} - {
-                c["sid"] for c in calls.values() if not c.get("restores") and c["level"] != shell.READS}
-            if able - back - {*turn["shell"], *turn["doubt"]}:   # or somebody else wrote the same thing again
-                turn.update(shell={}, doubt=sorted({*turn["shell"], *turn["doubt"], *able}))
+            turn = turns[rel] = {"shell": back["shell"], "doubt": back["doubt"], "print": seen, "stat": sig}
+            del state["aside"][rel]
+            if unread or able - old:   # another session brought it back, or wrote the same thing again
+                turn.update(shell={}, doubt=sorted(old | able))
                 moved.append(rel)
             continue
         turn = turns.setdefault(rel, {"shell": {}, "doubt": []})
@@ -682,10 +691,13 @@ def claim(repo: Path, rel: str, me: str, source: str = "") -> tuple[str, tuple[i
 
     Afterwards the ledger knows every line, so other sessions can use the edit tool on the file.
     `source`: the id prefix of a session whose change is taken over on purpose."""
-    if is_off() or not active(repo):
+    if is_off():
         return "", L.claim(repo, rel, me), False
     moved, tried, settled = None, False, False
     try:
+        if not active(repo):
+            tried = True
+            return "", L.claim(repo, rel, me), False
         procs = Processes()
         with _locked(repo) as state:
             _scan(repo, state, procs)
@@ -731,35 +743,33 @@ def wait(repo: Path, paths: list[str], me: str, *, alone: bool = False, limit: f
     """Return when it is this session's turn: 0 its turn, 3 it has to act itself, 4 gave up."""
     if is_off() or not active(repo):
         return 0, "Turn-taking is not in use in this working tree; there is nothing to wait for."
-    pid, began, looked, end = str(os.getpid()), time.time(), None, time.monotonic() + limit
+    pid, began, end, looked = str(os.getpid()), time.time(), time.monotonic() + limit, None
     try:
         while True:
-            if _signs(repo, paths, began + limit) != looked:
-                left = end - time.monotonic()
+            left = end - time.monotonic()
+            # Cheap signs that something may have changed, and a look every so often without any.
+            signs = [*(_stat(repo / p) for p in paths), _stat(_state_path(repo)), int(left // 15), left <= 0]
+            if signs != looked:
                 try:
-                    if (answer := _look(repo, paths, me, alone, limit, pid, began, min(LOCK_WAIT_SECS, max(left, step)))) is not None:
+                    if (answer := _look(repo, paths, me, alone, pid, began, end - limit, end)) is not None:
                         return answer
-                    looked = _signs(repo, paths, began + limit)
+                    looked = [*signs[:-3], _stat(_state_path(repo)), *signs[-2:]]
                 except TimeoutError:   # busy: look again at the next step
-                    if left <= 0:
+                    if end <= time.monotonic():
                         return 4, (f"The turn record stayed busy, so it is not known whose turn {', '.join(paths)} is. "
                                    "Wait again.")
-            time.sleep(step)
+            time.sleep(max(0.0, min(step, end - time.monotonic())))
     finally:
-        with contextlib.suppress(Exception), _locked(repo, step) as state:
+        with contextlib.suppress(Exception), _locked(repo, min(step, 1)) as state:
             state["waits"].pop(pid, None)
 
 
-def _signs(repo: Path, paths: list[str], end: float) -> tuple:
-    """Cheap signs that something may have changed, and a look every so often without any."""
-    now = time.time()
-    return (*(_stat(repo / p) for p in paths), _stat(_state_path(repo)), int(now // 15), now > end)
-
-
-def _look(repo: Path, paths: list[str], me: str, alone: bool, limit: float, pid: str, began: float,
-          lock_wait: float) -> tuple[int, str] | None:
+def _look(repo: Path, paths: list[str], me: str, alone: bool, pid: str, began: float,
+          since: float, end: float) -> tuple[int, str] | None:
+    """One look for `wait`, which began at `began`. `since` and `end` are the same start and its
+    limit as `time.monotonic` gives them: how long this waits never depends on the wall clock."""
     procs = Processes()
-    with _locked(repo, lock_wait) as state:
+    with _locked(repo, min(LOCK_WAIT_SECS, max(end - time.monotonic(), 0.5))) as state:
         if (mine := state["sessions"].get(me)) and time.time() - mine["seen"] > 60:
             mine["seen"] = time.time()   # a session that waits is not gone
         _scan(repo, state, procs)
@@ -784,8 +794,8 @@ def _look(repo: Path, paths: list[str], me: str, alone: bool, limit: float, pid:
                        f"Kept for you for {RESERVE_SECS // 60} minutes.")
         holders = sorted({s for who in held.values() for s in who})
         stopped = [s for s in holders if (idle := state["sessions"][s].get("idle"))
-                   and time.time() - max(idle, began) > IDLE_SECS]
-        if stopped or time.time() - began > limit:
+                   and min(time.time() - idle, time.monotonic() - since) > IDLE_SECS]
+        if stopped or time.monotonic() >= end:
             who = _names(stopped or holders or sorted({w["sid"] for w in ahead}))
             return 4, (f"{who} {'has stopped working without committing' if stopped else 'still has'} "
                        f"{', '.join(held or paths)}. Ask it to commit, or to run `masons-mark claim`, then wait again.")
