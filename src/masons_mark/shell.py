@@ -489,20 +489,19 @@ class _Reader:
             self.links |= {_full(shown(w), self.cwd) for w in written}
 
     def git(self, rest: list[str]) -> None:
-        cwd, known = self.cwd, True
+        cwd, known, away = self.cwd, True, False
         while rest and rest[0].startswith("-"):
             if rest[0] == "-C" and len(rest) > 1:
                 to = _settled(rest[1], cwd)
-                if self.outside(to):
-                    return   # another repository
-                known = known and not (LIVE.search(to) or self.lost(to))
+                known = known and not away and not (LIVE.search(to) or self.lost(to))
+                away = bool(LIVE.search(to)) and self.outside(to)   # somewhere, but not here; a next `-C` can lead back
                 cwd, rest = os.path.realpath(_full(shown(to), cwd)), rest[2:]
             elif rest[0] in ("-c", "--git-dir", "--work-tree"):
                 self.level = max(self.level, READS if rest[0] == "-c" else ANYTHING)
                 rest = rest[2:]
             else:
                 rest = rest[1:]
-        if not rest or known and cwd != self.cwd and self.outside(hidden(cwd)):
+        if not rest or away or known and cwd != self.cwd and self.outside(hidden(cwd)):
             return   # another repository
         verb, plain, text = rest[0], _arguments(rest[1:]), " ".join(map(shown, rest))
         if known and _WHOLE_TREE.match(text) and (cwd != self.cwd or relative(os.path.join(cwd, "x"), "/", self.root)):
