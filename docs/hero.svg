@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="700" viewBox="0 0 960 700" role="img" aria-labelledby="t d">
   <title id="t">Mason's Mark: two agents, one working tree, clean commits</title>
-  <desc id="d">Top: Claude Code and Codex edit the same file. Each new line carries the mark of the session that wrote it, each commit carries only its own session's line, and a plain git commit that would take both is refused. Bottom: when both change the file through the shell they take turns. Claude Code has the file until it commits. Codex's command is stopped before it runs, Codex works on something else, and is told when it is its turn.</desc>
+  <desc id="d">Top, file edits: Claude Code and Codex edit the same file. Each new line carries the mark of the session that wrote it, each commit carries only its own session's line, and a plain git commit that would take both is refused. Bottom, shell commands: when both change the file through the shell they take turns. Claude Code has the file until it commits. Codex's command is stopped before it runs, Codex works on something else, and is told when it is its turn.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" fill="#8a8578"/>
@@ -24,7 +24,7 @@
   <rect x="1" y="1" width="958" height="698" rx="14" fill="#faf9f6" stroke="#d8d4ca"/>
 
   <!-- 1. one file, two owners -->
-  <text x="36" y="52" class="serif t">In one file, every line carries the mark of whoever wrote it</text>
+  <text x="36" y="52" class="serif t">File edits: every line carries its author’s mark</text>
 
   <g class="sans">
     <rect x="36" y="84" width="190" height="72" rx="10" fill="#fff" stroke="#0f766e" stroke-width="1.8"/>
@@ -71,7 +71,7 @@
   <line x1="36" y1="364" x2="924" y2="364" stroke="#d8d4ca"/>
 
   <!-- 2. turns in the shell -->
-  <text x="36" y="410" class="serif t">In the shell, they take turns: first come, first served</text>
+  <text x="36" y="410" class="serif t">Shell commands: agents take turns, first come, first served</text>
 
   <g class="sans">
     <use href="#markA" x="50" y="482"/>

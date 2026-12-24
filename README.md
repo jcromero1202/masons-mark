@@ -6,33 +6,25 @@
 
 **Let several AI coding agents work in one git checkout. Each one commits only its own work.**
 
-Claude Code is fixing a test. Codex is refactoring the module next to it, in the same folder and
-sometimes in the same file. Git sees one pile of changes, so whoever commits first can ship the
-other's half-finished lines. Mason's Mark keeps them apart: it records which session wrote which line,
-and where that cannot be recorded, it makes the sessions take turns.
+Claude Code is fixing a test while Codex refactors the same file. Git sees one pile of changes, so
+whoever commits first can ship the other's half-finished lines.
 
-<p align="center"><img src="docs/hero.svg" width="860" alt="Top: Claude Code and Codex edit the same file. Each new line carries the mark of the session that wrote it, each commit carries only its own session's line, and a plain git commit that would take both is refused. Bottom: in the shell they take turns. Claude Code has the file until it commits; Codex's command is stopped before it runs, Codex does other work, and is told when it is its turn."></p>
+<p align="center"><a href="docs/masons-mark.mp4"><img src="docs/masons-mark.gif" width="860" alt="A short animation in two parts. File edits: Claude Code and Codex change the same file, a plain git commit that would take both is refused, and each then commits only its own line. Shell commands: Claude Code changes a file with sed, Codex's sed on the same file is stopped before it runs, and after Claude Code commits, Codex is told it is its turn."></a></p>
 
-- **Two agents, one file, two clean commits.** Every uncommitted line is recorded with the session
-  whose edit made it. `masons-mark commit` takes your lines and leaves theirs in the working tree.
-- **Turns in the shell (new in 0.2.0).** Nothing records who made a change with `sed`, a formatter or a
-  script. So the first session to change a file that way has it until it commits. Another
-  session's command that names the file is stopped before it runs. That agent carries on with
-  something else, and `masons-mark wait` tells it when it is its turn.
-- **The wrong commit is stopped, with a way forward.** A plain `git commit` that would carry another
-  session's lines is refused. So is an `--amend` of a commit someone else just made. Each refusal
-  says whose work it is and what to do next.
-- **Nothing to run or sign up for.** Python's standard library, three git hooks and a few lines in your
-  agent's settings. No server, no daemon, no network, no worktree per agent.
+Agents change files in two ways, and Mason's Mark covers both:
 
-The name comes from medieval stonemasons, who cut a small personal mark into each stone they
-shaped. Many hands built one cathedral, and every stone still said whose work it was.
+- **File edits.** Every line is recorded with the session that wrote it. Two agents can change one
+  file, and each commits only its own lines.
+- **Shell commands** such as `sed`, formatters and scripts (new in 0.2.0). Nothing shows who wrote those
+  lines, so agents take turns: the first one has the file until it commits, and the next is told when it can go.
 
-**[Try the demo](#60-second-demo)** · [Install](#install) · [How it works](#how-it-works) · [How it is tested](#how-it-is-tested) · [Known limits](#known-limits)
+A commit that would carry someone else's work is refused, with whose it is and what to do next. It is all
+Python's standard library and git hooks: no server, no network, no worktree per agent.
 
-> Keeping lines apart is in daily use on a busy repository with several agents at once. The design for
-> taking turns had its first real use there too, and is new in this package. It cannot see
-> everything a command does, so read [Known limits](#known-limits) before you rely on it.
+**[Try the demo](#60-second-demo)** · [Install](#install) · [How it works](#how-it-works) · [How it is tested](#how-it-is-tested) · [Full video, 42 seconds](docs/masons-mark.mp4)
+
+> Tracking file edits is in daily use on a busy shared repository. Turns are new. Neither can see everything, so read
+> the [known limits](#known-limits) before you rely on it.
 
 ## 60-second demo
 
@@ -133,6 +125,10 @@ service or dev server reads from one fixed directory, the build is expensive to
 duplicate, or you simply want to watch one tree. Mason's Mark is for that case.
 
 ## How it works
+
+<p align="center"><img src="docs/hero.svg" width="860" alt="Top, file edits: Claude Code and Codex edit the same file. Each new line carries the mark of the session that wrote it, each commit carries only its own session's line, and a plain git commit that would take both is refused. Bottom, shell commands: the agents take turns. Claude Code has the file until it commits; Codex's command is stopped before it runs, Codex does other work, and is told when it is its turn."></p>
+
+Medieval stonemasons cut a small personal mark into each stone they shaped. This does the same for lines.
 
 1. **Recording.** A hook runs before and after each edit-tool call. It records the
    change the call made on disk (the HEAD-to-working-tree diff before and after) and
