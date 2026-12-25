@@ -18,7 +18,7 @@ def _watch(given):
     shared, copy, report = given["shared"], given["copy"], given["report"]
     # The Python that runs may be in the shared folder itself: its own files are not somebody's work.
     fine = [os.path.realpath(p) for p in (sys.prefix, sys.exec_prefix, sys.base_prefix)]
-    fine = [p for p in fine if p != shared]
+    fine = [p for p in fine if p.startswith(shared + os.sep)]
     folders, told = {}, set()
 
     def inside(path, folder):
@@ -30,7 +30,10 @@ def _watch(given):
         if folder not in folders:
             folders[folder] = os.path.realpath(folder)
         real = os.path.join(folders[folder], name) if name else folders[folder]
-        return real if inside(real, shared) and not any(inside(real, p) for p in fine) else None
+        for one in (real, os.path.realpath(real)) if os.path.islink(real) else (real,):
+            if inside(one, shared) and not any(inside(one, p) for p in fine):
+                return one
+        return None
 
     def moved(path):
         """The same place in the copy. What is not there stays as it is, and is written down when it is opened."""

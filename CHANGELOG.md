@@ -14,7 +14,7 @@ decide it are unchanged. There is nothing to install again.
 - `masons-mark check --run '<command>' -- <paths>` runs a command on exactly what `masons-mark commit` would record for these paths: the last
   commit plus your own lines, in a clean copy outside the repository. It finds a test that passes only because of another session's
   uncommitted line, and a file you forgot to name. The command runs outside the commit lock, so nobody waits for it.
-  - The copy gets its own version of an active Python environment, and of what `--with <path>` names (`.venv`, `node_modules`, `.env`). A package
+  - The copy gets its own version of an active virtual environment of Python, and of what `--with <path>` names (`.venv`, `node_modules`, `.env`). A package
     installed "editable" is the one of the copy, and an install during the check does not touch the environment you work with.
   - The full path of the shared folder, in the command or in a variable, means the copy.
   - When Python opens a file of the shared folder all the same, the answer is `NOT CHECKED`.

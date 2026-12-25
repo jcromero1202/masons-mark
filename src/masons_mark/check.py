@@ -5,7 +5,8 @@ writing, and it sees files that you forgot to name. This builds the tree that `m
 puts it in a clean copy outside the repository, runs the command there, and deletes the copy.
 
 * The tree is built under the commit lock, with the same steps as a commit. The command runs after the lock is
-  released: a long test run holds nobody up. Nothing is committed, and nothing in the shared folder changes.
+  released: a long test run holds nobody up. Nothing is committed, and nothing in the shared folder changes, the records of who wrote what
+  included: the check reads a copy of those.
 * The copy holds committed and committable files only. What git ignores (an environment, `node_modules`, a build) comes along when `--with`
   names it, and a Python environment also when it is active. The check then has its own (`private.py`): the command can install
   something in it, and an "editable" package in it is the one of the copy.
@@ -46,7 +47,9 @@ from . import turns as T
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_NOT_CHECKED, EXIT_REFUSED = 0, 1, 2, 3, 5
 COPIED_CONFIG = r"^(core\.(autocrlf|eol|safecrlf|symlinks|filemode|ignorecase)|filter\..*|user\.(name|email)|extensions\.objectformat)$"
+GIT_TIES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"}
 CUT_OFF = 128 + signal.SIGPIPE
+STOPS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 SHOWN = 5                       # files that are named in a message
 # A pipe into one of these can end before the program in front of it is done, which then may fail for that reason alone.
 STOPS_EARLY = re.compile(r"(?<!\|)\|&?\s*(?:\S*/)?(?:head\b|(?:[ef]?grep|rg)\s[^|;&]*?(?<=\s)(?:-\w*[qm]|--quiet|--silent|--max-count)|sed\s[^|;&]*\d\s*q\b)")
@@ -60,10 +63,10 @@ Run a command on exactly what `masons-mark commit` would commit for these paths:
 own lines, in a clean copy outside the repository. Use it before you commit.
 --with <path> gives the copy an ignored file or folder of its own, such as .venv, node_modules or .env.
 An active Python environment comes along by itself.
-The command starts in the top folder of the copy, wherever you are, and runs through bash; with a pipe it
-fails when any part of it fails.
-Exit 0: the command succeeded. 1: it failed. 3: not checked, and the text says why. 5: this commit
-would be refused.
+The command starts in the top folder of the copy, wherever you are, and runs through bash (sh when there is
+none); with a pipe it fails when any part of it fails.
+Exit 0: the command succeeded. 1: it failed. 2: this call is wrong. 3: not checked, and the text says why.
+5: this commit would be refused.
 """
 
 
@@ -175,6 +178,27 @@ def _tree(repo: Path, opts: Options, paths: list[str], me: str, index: str) -> t
     return head, tree, files
 
 
+@contextlib.contextmanager
+def _own_records(repo: Path, folder: str) -> Iterator[None]:
+    """To look at the records is to renew them: a line that nobody reported yet gets "unknown" as its author at that moment. A check may
+    come at any moment, also in the middle of somebody's edit, so it looks at a copy."""
+    name, root = "MASONS_MARK_STATE_DIR", L.state_root(repo)
+    before = os.environ.get(name)
+    for at, _, files in os.walk(root):
+        there = os.path.join(folder, root.name, os.path.relpath(at, root))
+        os.makedirs(there, mode=0o700, exist_ok=True)
+        for file in files:
+            with contextlib.suppress(FileNotFoundError):        # replaced meanwhile
+                shutil.copy2(os.path.join(at, file), there)
+    os.environ[name] = folder
+    try:
+        yield
+    finally:
+        os.environ.pop(name)
+        if before is not None:
+            os.environ[name] = before
+
+
 def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, str, list[str]]:
     lock = C._lock(repo)
     if lock is None:
@@ -182,7 +206,7 @@ def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, s
     try:
         if busy := L.operation_in_progress(repo):
             raise NotChecked(f"{busy} is in progress")
-        with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-index.") as folder:
+        with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-index.") as folder, _own_records(repo, folder):
             return _tree(repo, opts, paths, me, os.path.join(folder, "index"))
     finally:
         lock.close()
@@ -193,14 +217,16 @@ def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, s
 
 def _environment(repo: Path) -> dict[str, str]:
     """This environment without what ties it to the shared repository."""
-    tied = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, timeout=30).stdout.split()
-    return {k: v for k, v in os.environ.items() if k not in {*tied, "MASONS_MARK_STATE_DIR", "OLDPWD"}}
+    said = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, timeout=30)
+    if said.returncode != 0 or not said.stdout.strip():
+        raise NotChecked("git did not say which variables tie a command to a repository")
+    return {k: v for k, v in os.environ.items() if k not in {*said.stdout.split(), *GIT_TIES, "MASONS_MARK_STATE_DIR", "OLDPWD"}}
 
 
 def _copy(repo: Path, copy: Path, head: str, tree: str, env: dict[str, str]) -> None:
     """A repository of its own with this HEAD and the tree in its index and folder. It borrows the objects."""
-    def git(*args: str, where: Path = copy) -> str:
-        out = subprocess.run(["git", "-C", str(where), *args], capture_output=True, env=env, timeout=600)
+    def git(*args: str, where: Path = copy, given: str = "") -> str:
+        out = subprocess.run(["git", "-C", str(where), *args], input=os.fsencode(given), capture_output=True, env=env, timeout=600)
         if out.returncode != 0:
             raise NotChecked("the copy could not be made: " + (L._dec(out.stderr).strip() or f"git {args[0]} failed"))
         return L._dec(out.stdout)
@@ -209,6 +235,8 @@ def _copy(repo: Path, copy: Path, head: str, tree: str, env: dict[str, str]) -> 
     form = git("rev-parse", "--show-object-format", where=repo).strip()
     git("init", "-q", "--template=", f"--object-format={form}")
     common, mine = L.git_common_dir(repo).resolve(), copy / ".git"
+    if not (mine / "HEAD").is_file() or os.path.realpath(git("rev-parse", "--absolute-git-dir").rstrip("\n")) != os.path.realpath(mine):
+        raise NotChecked("git does not take the copy for a repository of its own")    # what follows writes in it
     for folder in ("objects/info", "info"):
         (mine / folder).mkdir(parents=True, exist_ok=True)
     objects = str(common / "objects")
@@ -228,6 +256,8 @@ def _copy(repo: Path, copy: Path, head: str, tree: str, env: dict[str, str]) -> 
             git("config", "--add", key, value)
     if head:
         git("update-ref", "--no-deref", "HEAD", head)
+    if tags := git("for-each-ref", "--format=create %(refname) %(objectname)", "refs/tags", where=repo):
+        git("update-ref", "--stdin", given=tags)        # a build may take its version from them
     git("read-tree", tree)
     git("checkout-index", "-a", "-f", "-q")
     git("update-index", "-q", "--refresh")
@@ -264,11 +294,13 @@ def _names(repo: Path) -> list[str]:
     below = os.path.relpath(os.path.realpath(os.getcwd()), real)
     top = here if below == "." else here.removesuffix(os.sep + below)
     names = [str(repo), real, *([top] if os.path.isabs(top) and os.path.realpath(top) == real else [])]
+    if real.startswith("/private/") and os.path.realpath(real[len("/private"):]) == real:
+        names.append(real[len("/private"):])            # macOS: /tmp and /var are links
     home = os.path.expanduser("~")
     return list(dict.fromkeys(names + [h + n[len(home):] for n in names if n != home and P.inside(n, home) for h in ("~", "$HOME", "${HOME}")]))
 
 
-def _take(repo: Path, folder: str, copy: Path, extras: list[str], env: dict[str, str]) -> tuple[dict[str, str], P.Moves]:
+def _take(repo: Path, folder: str, copy: Path, extras: list[str], files: list[str], env: dict[str, str]) -> tuple[dict[str, str], P.Moves]:
     """Give the copy its own version of what git ignores, and let `env` name it. Returns environment -> the one of this check, and what moved."""
     shared, moves, mine = os.path.realpath(repo), P.Moves(os.path.realpath(repo), str(copy), lambda rel: _ignored(repo, rel)), {}
     moves.add(str(copy), *_names(repo))
@@ -278,11 +310,17 @@ def _take(repo: Path, folder: str, copy: Path, extras: list[str], env: dict[str,
             raise NotChecked(f"--with {rel}: there is no such file or folder")
         if os.path.lexists(copy / rel):
             raise NotChecked(f"--with {rel}: it is part of the commit, so the copy has it. Name only what git ignores")
+        if not P.is_environment(repo / rel) and os.path.basename(rel) != "node_modules":
+            listed = C._git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", rel)
+            if listed.returncode != 0 or listed.stdout:
+                raise NotChecked(f"--with {rel}: git does not ignore {_some(L._nul(listed.stdout)) or 'it'}, and your commit will not have it. "
+                                 "Name it after `--` if the commit needs it")
         wanted.append((str(repo / rel), copy / rel))
+    named = any(P.is_environment(source) for source, _ in wanted)
     for n, source in enumerate(_active(env)):
         real = os.path.realpath(source)
-        if any(real == os.path.realpath(s) for s, _ in wanted) or not (P.inside(real, shared) or P.leads_to(real, shared)):
-            continue                                # one of another project has nothing of this folder in it
+        if any(real == os.path.realpath(s) for s, _ in wanted) or named and not (P.inside(real, shared) or P.leads_to(real, shared)):
+            continue                                # with a named one before it, one that has nothing of this folder in it is not used
         rel = os.path.relpath(real, shared) if P.inside(real, shared) else ""
         there = copy / rel if rel and not os.path.lexists(copy / rel) else Path(folder) / f"environment-{n}" / os.path.basename(real)
         wanted.append((source, there))
@@ -299,26 +337,15 @@ def _take(repo: Path, folder: str, copy: Path, extras: list[str], env: dict[str,
         if name != "HOME":
             env[name] = os.fsdecode(moves.text(os.fsencode(value), lacking=False))
     if mine or any(t.name == "node_modules" for _, t in wanted):
-        _say_needs(repo, copy)
+        _say_needs(repo, files)
     return mine, moves
 
 
-def _say_needs(repo: Path, copy: Path) -> None:
+def _say_needs(repo: Path, files: list[str]) -> None:
     """The packages are those that are installed now. Say so when the lists of what is needed are being changed, by this commit or by others."""
-    git = ["git", "-C", str(copy)]
-    listed = subprocess.run([*git, "ls-files", "-z"], capture_output=True, timeout=60).stdout
-    staged = set(L._nul(L._dec(subprocess.run([*git, "diff", "--cached", "--name-only", "-z", "--no-renames"], capture_output=True, timeout=60).stdout)))
-    changed = [rel for rel in L._nul(L._dec(listed)) if NEEDS.fullmatch(rel) and (rel in staged or _bytes(repo / rel) != _bytes(copy / rel))]
-    if changed:
+    if changed := sorted(rel for rel in {*files, *L.dirty_paths(repo, cap=None)[0]} if NEEDS.fullmatch(rel)):
         _say(f"NOTE {_some(changed)} has uncommitted changes. The check uses the packages that are installed now, whoever installed them. To test with "
              "what this commit asks for, let the command install it first")
-
-
-def _bytes(path: Path) -> bytes | None:
-    try:
-        return path.read_bytes()
-    except OSError:
-        return None
 
 
 def _activate(env: dict[str, str], mine: dict[str, str], named: list[str]) -> None:
@@ -372,12 +399,22 @@ class _Stopped(BaseException):
 def _stoppable() -> Iterator[None]:
     def stop(number: int, _frame: object) -> None:
         raise _Stopped(number)
-    before = {n: signal.signal(n, stop) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    before = {n: signal.signal(n, stop) for n in STOPS}
     try:
         yield
     finally:
         for number, handler in before.items():
             signal.signal(number, handler)
+
+
+@contextlib.contextmanager
+def _undisturbed() -> Iterator[None]:
+    """Around what has to be finished: a stop waits until it is."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def _end(process: subprocess.Popen) -> None:
@@ -404,7 +441,8 @@ def _execute(command: str, copy: Path, env: dict[str, str], limit: int) -> int:
     except subprocess.TimeoutExpired:
         raise NotChecked(f"the command was stopped after {limit} s") from None
     finally:
-        _end(process)
+        with _undisturbed():
+            _end(process)
 
 
 def _opened(report: Path, repo: Path) -> list[str]:
@@ -447,7 +485,7 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
         _copy(repo, copy, head, tree, env)
         known = _real_environments(repo, env)
         before = P.remember(known)
-        mine, moves = _take(repo, folder, copy, opts.extras, env)
+        mine, moves = _take(repo, folder, copy, opts.extras, files, env)
         command = os.fsdecode(moves.text(os.fsencode(opts.command)))
         settings = P.settings(shared, str(copy), str(report))
         for environment in mine.values():
@@ -459,7 +497,9 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
         try:
             code = _execute(command, copy, env, opts.limit)
         finally:
-            if astray := P.led_astray(known, before, folder):
+            with _undisturbed():
+                astray = P.led_astray(known, before, folder)
+            if astray:
                 where = _some([os.path.relpath(a, shared) if P.inside(a, shared) else a for a in astray])
                 _say(f"NOTE the command installed this copy in an environment that is not the check's own: {where}. What stood there before "
                      "is put back. Give the check its own with --with, or activate it")
@@ -483,7 +523,8 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
              "starts with the same when nothing changed since.")
         return EXIT_OK
     finally:
-        _remove(folder)
+        with _undisturbed():
+            _remove(folder)
 
 
 def _real_environments(repo: Path, env: dict[str, str]) -> list[str]:

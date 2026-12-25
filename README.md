@@ -116,7 +116,7 @@ the file. If it says that no other session is live, step 3 is not in place yet. 
 
 **You, at the keyboard.** Nobody reports what you type yourself. In a file that an agent also changes, your lines belong to nobody, and go along when
 that agent commits it. (With lines of two agents in the file, that commit is refused until somebody claims yours.) A plain `git commit` of yours is not
-refused for whose lines are in it: it is your repository. Only an amend of a pushed commit, and a commit that would undo the one before it, are. To be one of the
+refused for whose lines are in it: it is your repository. (Two checks that protect commits apply to you too: see "No identity, no split" in the [limits](#known-limits).) To be one of the
 sessions, with your lines kept apart like theirs, say who you are and claim what you typed:
 
 ```sh
@@ -331,7 +331,7 @@ commit, so a command that looks at `git diff --cached` works too.
   masons-mark check --with .venv --run "python -m pytest -q" -- src/parser.py tests/test_parser.py
   ```
 
-  An environment that is already active in your shell comes along by itself. It takes about a second for a large one, because its files are linked.
+  A virtual environment that is already active in your shell comes along by itself. It takes about a second for a large one, because its files are linked.
   Any other folder that you name is copied in full.
 - **Your own package is the one of the copy.** One installed with `pip install -e .`, or a workspace package in `node_modules`, normally leads back to the shared
   folder, where the tests would meet everybody's lines. And when the command installs something, it does so in the copy's environment and not in yours.
@@ -352,7 +352,8 @@ What it cannot see:
   `--run "uv sync && uv run pytest -q"`.
 - **A script or program that goes to the shared folder by its full path.** `check` is a clean copy, not a sandbox. Python is watched for this, other programs are not, and
   neither is a Python that starts with `-S`, or without the variables of the check (`-I`, `-E`, `env -i`) outside an environment of the copy.
-- **A tool in an environment of its own** that you did not name and that is not active, such as Conda's or one of `uv tool install`. It is used as it is.
+- **A Python that is no virtual environment, or one that you did not name and that is not active:** the system's, Conda's, a tool of `uv tool install`. It is used as it is,
+  and what the command installs there stays there.
 - **A change inside an installed file.** Files of an environment and of `node_modules` are the same files on disk as yours. Installers replace them, which is safe; a
   command that writes *into* an existing one changes yours too. (Scripts, settings and package records are real copies.)
 - **Commit hooks, submodules and Git LFS.** The commit hooks do not run, so a hook that changes the commit is not part of the check. Submodules are empty in the copy.

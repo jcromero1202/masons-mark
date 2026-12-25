@@ -213,6 +213,7 @@ def test_a_pipe_that_stops_early_gives_no_answer(repo):
     done = run(repo, "yes | head -1")
     assert done.returncode == NOT and "its result is not known" in done.stderr
     assert run(repo, "exit 141").returncode == FAILED
+    assert run(repo, "yes | true").returncode == NOT, "any program can stop reading"
 
 
 @pytest.mark.parametrize("end, early", [("| head -1", True), ("|head", True), ("2>&1 | /usr/bin/head -n 3", True), ("| grep -q x", True), ("| grep -c -m1 x", True), ("| sed 5q", True),
@@ -323,6 +324,30 @@ def test_the_command_runs_outside_the_commit_lock(repo, tmp_path):
     assert checking.returncode == OK
 
 
+def test_without_a_list_of_variables_from_git_there_is_no_copy(repo, monkeypatch, capfd):
+    """With GIT_DIR and GIT_WORK_TREE of the shared folder, what makes the copy would write there."""
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    before, real = everything(repo), check.subprocess.run
+    monkeypatch.chdir(repo)
+    for name, value in (("MASONS_MARK_SESSION", A), ("GIT_DIR", str(repo / ".git")), ("GIT_WORK_TREE", str(repo))):
+        monkeypatch.setenv(name, value)
+    assert check.run(["--run", 'test "$(git rev-parse --show-toplevel)" = "$(pwd -P)" && test -z "$GIT_DIR$GIT_WORK_TREE"', "--", "f.txt"]) == OK
+    monkeypatch.setattr(check.subprocess, "run", lambda args, *a, **k: subprocess.CompletedProcess(args, 1, "", "") if "--local-env-vars" in args else real(args, *a, **k))
+    assert check.run(["--run", "true", "--", "f.txt"]) == NOT and "which variables" in capfd.readouterr().err
+    monkeypatch.setattr(check, "_environment", lambda repo: dict(os.environ))
+    monkeypatch.setattr(check.subprocess, "run", real)
+    assert check.run(["--run", "true", "--", "f.txt"]) == NOT and "a repository of its own" in capfd.readouterr().err
+    changed = {k for k, v in everything(repo).items() if before.get(k) != v}
+    assert changed <= {".git/masons-mark-commit.lock"} and (repo / "f.txt").read_text().count("of A") == 1
+
+
+def test_the_copy_has_the_tags(repo):
+    git(repo, "tag", "v1.2")
+    git(repo, "tag", "-am", "said", "v1.3")
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    assert run(repo, 'test "$(git describe)" = v1.3 && test "$(git describe --tags --match v1.2)" = v1.2').returncode == OK
+
+
 def test_the_command_is_not_tied_to_the_shared_repository(repo):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     done = run(repo, 'test -z "$GIT_DIR$GIT_WORK_TREE$GIT_INDEX_FILE$MASONS_MARK_STATE_DIR"', env={"GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo)})
@@ -415,6 +440,17 @@ def test_the_files_of_the_python_that_runs_are_nobodys_work(tmp_path, prefix, re
     assert watched(tmp_path, "for f in ('/env/own.py', '/demo/__init__.py'): open(os.environ['SHARED'] + f)", prefix=prefix) == reported
 
 
+def test_the_folder_of_the_system_is_not_the_folder_of_its_python(tmp_path):
+    """A project in /usr/src/app, with the Python of /usr."""
+    code = "sys.prefix = os.path.dirname(os.environ['SHARED']); sys.audit"
+    assert watched(tmp_path, code + "; open(os.environ['SHARED'] + '/demo/__init__.py')", prefix="..") == ["demo/__init__.py"]
+
+
+def test_a_link_to_a_file_of_the_shared_folder_is_seen_through(tmp_path):
+    code = "os.symlink(os.environ['SHARED'] + '/demo/__init__.py', 'link'); open('link')"
+    assert watched(tmp_path, code) == ["demo/__init__.py"]
+
+
 def test_a_compiled_module_of_the_shared_folder_is_reported(tmp_path):
     code = "sys.audit('import', 'fast', os.environ['SHARED'] + '/fast.so', None, None, None)"
     assert watched(tmp_path, code) == ["fast.so"]
@@ -501,6 +537,22 @@ def test_what_does_not_listen_is_killed(repo, tmp_path):
     assert done.returncode == NOT and not alive(int(pid.read_text()))
 
 
+@pytest.mark.parametrize("during", ["_remove", "_end"])
+def test_a_stop_while_it_cleans_up_waits_for_that(repo, monkeypatch, tmp_path, during):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+    real, done = getattr(check, during), []
+
+    def stopped(what):
+        os.kill(os.getpid(), signal.SIGTERM)
+        real(what)
+        done.append(what)
+    monkeypatch.setattr(check, during, stopped)
+    assert check.run(["--run", "sleep 60 & true", "--", "f.txt"]) == 128 + signal.SIGTERM
+    assert len(done) == 1
+
+
 def test_folders_that_the_command_made_read_only_are_deleted_too(repo):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     assert run(repo, "mkdir -p a/b && touch a/b/c && chmod -R a-w a").returncode == OK
@@ -531,6 +583,20 @@ def test_an_ignored_file_deep_in_a_package_is_mentioned(repo):
 
 
 # ── no decision of its own ───────────────────────────────────────────────────
+
+
+def test_a_check_leaves_no_trace_in_the_records(repo, isolated):
+    both(repo)
+    shell_edit(repo, "line 9\n", "line 9 of nobody\n")
+    (repo / "f.txt").write_text((repo / "f.txt").read_text() + "in the middle of an edit\n")
+    def records():
+        return {str(p.relative_to(isolated)): (p.read_bytes(), p.stat().st_mtime_ns) for p in isolated.rglob("*") if p.is_file()}
+    before = records()
+    assert before
+    for me in (A, B):
+        for more in ((), ("--claim", "f.txt")):
+            run(repo, "true", me=me, more=more)
+    assert records() == before
 
 
 def test_a_check_takes_no_line_and_no_turn(repo):

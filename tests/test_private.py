@@ -92,9 +92,57 @@ def test_the_named_environment_goes_before_the_active_one(shop, tmp_path):
     assert done.returncode == OK, done.stderr
 
 
-def test_an_environment_of_another_project_is_left_alone(shop, tmp_path):
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(tmp_path / "another")], check=True)
-    assert run(shop, f'test "$(command -v python)" = {tmp_path}/another/bin/python', env=active(tmp_path / "another")).returncode == OK
+def test_an_install_in_an_active_environment_elsewhere_stays_in_the_copy(shop, tmp_path):
+    """Also when nothing in it leads to this folder yet: the first `pip install -e .` would do that."""
+    another = tmp_path / "another"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(another)], check=True)
+    before = files(another)
+    where = "$(python -c 'import site; print(site.getsitepackages()[0])')"
+    done = run(shop, f'echo "$PWD/src" > {where}/demo.pth && echo x > {where}/new.py && echo x > "$VIRTUAL_ENV/bin/new" && python use.py', env=active(another))
+    assert done.returncode == OK, done.stderr
+    assert files(another) == before
+
+
+def test_beside_a_named_environment_one_of_another_project_is_left_alone(shop, tmp_path):
+    another = tmp_path / "another"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(another)], check=True)
+    assert run(shop, f'case ":$PATH:" in *":$(cat {tmp_path}/name)/bin:"*) ;; *) exit 1;; esac' if (tmp_path / "name").write_text(str(another)) else "",
+               "--with", ".venv", env=active(another)).returncode == OK
+
+
+@pytest.mark.parametrize("linked", ["file", "folder"])
+def test_what_an_environment_links_to_is_not_written(shop, tmp_path, linked):
+    """uv can fill an environment with links to its cache."""
+    where, cache = site(shop / ".venv"), tmp_path / "cache"
+    if linked == "folder":
+        where.rename(cache)
+        where.symlink_to(cache)
+    else:
+        cache.mkdir()
+        for name in ("demo.pth", "demo-1.dist-info/direct_url.json"):
+            target = cache / name.replace("/", "-")
+            (where / name).rename(target)
+            (where / name).symlink_to(target)
+    before = files(cache)
+    done = run(shop, "python use.py", "--with", ".venv")
+    assert done.returncode == (OK if linked == "file" else NOT), done.stderr
+    assert files(cache) == before
+
+
+@pytest.mark.parametrize("name", ["helper.py", "tools", "staged.py"])
+def test_only_what_git_ignores_can_come_along(shop, name):
+    (shop / "tools").mkdir()
+    for file in ("helper.py", "tools/new.py", "staged.py"):
+        (shop / file).write_text("X = 1\n")
+    git(shop, "add", "staged.py")
+    done = run(shop, "true", "--with", name)
+    assert done.returncode == NOT and "git does not ignore" in done.stderr and "your commit will not have it" in done.stderr
+
+
+def test_an_environment_that_git_does_not_ignore_can_come_along(shop):
+    (shop / ".gitignore").write_text("node_modules\n")
+    git(shop, "commit", "-qm", "fewer", "--", ".gitignore")
+    assert run(shop, "python use.py", "--with", ".venv").returncode == OK
 
 
 @pytest.mark.parametrize("line", ["{repo}/src\n", "../../../../repo/src\n", "{name}/src\n"])
@@ -200,6 +248,13 @@ def test_an_environment_elsewhere_by_its_full_path_is_the_one_of_the_check(shop,
     assert done.returncode == OK, done.stderr
 
 
+def test_one_environment_under_two_names_is_the_one_of_the_check(shop, tmp_path):
+    (tmp_path / "link").symlink_to(shop / ".venv")
+    done = run(shop, 'test "$VIRTUAL_ENV" = "$PWD/.venv" && test "$(command -v python)" = "$PWD/.venv/bin/python"',
+               env={**active(shop / ".venv"), "VIRTUAL_ENV": str(tmp_path / "link")})
+    assert done.returncode == OK, done.stderr
+
+
 def test_variables_name_the_copy(shop, tmp_path):
     (shop / "build").mkdir()
     script = tmp_path / "script"                    # where the full path keeps its meaning
@@ -228,6 +283,10 @@ def test_a_changed_list_of_packages_is_mentioned(shop, name, who):
     git(shop, "add", name)
     git(shop, "commit", "-qm", "list")
     assert "installed now" not in run(shop, "true", "--with", ".venv").stderr
+    if who == B:
+        (shop / "sub/requirements.txt").write_text("new\n")
+        assert "sub/requirements.txt has uncommitted changes" in run(shop, "true", "--with", ".venv").stderr, "also a new one"
+        (shop / "sub/requirements.txt").unlink()
     edit(shop, who, "one\n", "two\n", name)
     done = mm(shop, "check", "--with", ".venv", "--run", "true", "--", "use.py", *([name] if who == A else []), env=as_session(A))
     assert done.returncode == OK and (f"{name} has uncommitted changes" in done.stderr) == (name != "notes.txt"), done.stderr

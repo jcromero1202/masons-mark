@@ -161,7 +161,7 @@ def _point(before: str, now: str, moves: Moves) -> None:
             continue
         data = script.read_bytes()
         if b"\0" not in data:
-            script.write_bytes(moves.text(_started_by(data, before, now)))
+            _write(script, moves.text(_started_by(data, before, now)), now)
     for path in _pointers(now):
         data = path.read_bytes()
         if path.suffix in (".pth", ".egg-link"):
@@ -169,7 +169,16 @@ def _point(before: str, now: str, moves: Moves) -> None:
             lines = os.fsdecode(data).splitlines()
             data = os.fsencode("".join((line if not line.strip() or line.startswith(("import ", "import\t", "#")) else moves.path(line.strip(), old)) + "\n"
                                        for line in lines))
-        path.write_bytes(moves.text(data) if path.suffix != ".pth" else data)
+        _write(path, moves.text(data) if path.suffix != ".pth" else data, now)
+
+
+def _write(path: Path, data: bytes, environment: str) -> None:
+    """Write in this environment itself: a link in it (some installers make them) leads to a file that others use too."""
+    if not inside(os.path.realpath(path.parent), os.path.realpath(environment)):
+        raise RuntimeError(f"{path.parent} is a link that leads out of the environment")
+    if path.is_symlink():
+        path.unlink()
+    path.write_bytes(data)
 
 
 def _started_by(script: bytes, before: str, now: str) -> bytes:
@@ -192,9 +201,9 @@ def _started_by(script: bytes, before: str, now: str) -> bytes:
 def watch(environment: str, settings: str) -> None:
     """Python in this environment starts the watch, also without the variables that this check sets."""
     for site in _sites(environment):
-        shutil.copyfile(WATCH / "_masons_mark_watch.py", site / "_masons_mark_watch.py")
-        (site / "_masons_mark_watch.json").write_text(settings, encoding="utf-8")
-        (site / "zzzz_masons_mark_watch.pth").write_text("import _masons_mark_watch; _masons_mark_watch.begin()\n", encoding="utf-8")
+        _write(site / "_masons_mark_watch.py", (WATCH / "_masons_mark_watch.py").read_bytes(), environment)
+        _write(site / "_masons_mark_watch.json", settings.encode(), environment)
+        _write(site / "zzzz_masons_mark_watch.pth", b"import _masons_mark_watch; _masons_mark_watch.begin()\n", environment)
 
 
 # ── the environments that are not the check's own ────────────────────────────
