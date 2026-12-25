@@ -630,6 +630,24 @@ def test_an_edit_that_is_reported_while_it_looks_is_not_nobodys(repo, monkeypatc
     assert times == 1 or "kept changing" in capfd.readouterr().err
 
 
+@pytest.mark.parametrize("more", [(), ("--claim", "f.txt")])
+def test_a_name_that_the_look_takes_out_of_the_records_is_no_change(repo, more):
+    both(repo)
+    (repo / "f.txt").write_text((repo / "f.txt").read_text().replace("line 15 of B", "line 15"))      # undone in a shell that nobody watches
+    for mark in (L.state_root(repo) / "live").iterdir():
+        if more:                                    # a claim makes who claims live, in the copy only
+            os.utime(mark, (1, 1))
+    done = run(repo, "grep 'of A' f.txt", more=more)
+    assert done.returncode == OK, done.stderr
+
+
+def test_lines_of_a_session_that_is_long_gone_go_along_as_in_a_commit(repo):
+    both(repo)
+    assert run(repo, "! grep 'of B' f.txt").returncode == OK
+    os.utime(L.state_root(repo) / "live" / L._digest(B), (1, 1))
+    assert run(repo, "grep 'of B' f.txt").returncode == OK
+
+
 def test_the_index_of_the_shared_folder_is_not_refreshed(repo):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     (repo / "g.txt").write_text("g\n")

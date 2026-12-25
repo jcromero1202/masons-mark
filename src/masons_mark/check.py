@@ -214,8 +214,10 @@ def _own_records(repo: Path, folder: str) -> dict[Path, tuple[int, int, int] | N
     return seen
 
 
-def _live(repo: Path, files: list[str]) -> set[str]:
-    return {sid for sid in L.open_files(repo, files) if L.is_live(repo, sid)}
+def _live(repo: Path) -> set[str]:
+    """Every session that counts as live. Not only those with lines in these files: a look can take a name out of the records that it reads."""
+    marks = L.state_root(repo) / "live"
+    return {sid for sid in (m.read_text(encoding="utf-8").strip() for m in (marks.iterdir() if marks.is_dir() else ())) if L.is_live(repo, sid)}
 
 
 def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, str, list[str]]:
@@ -230,9 +232,9 @@ def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, s
                 seen = _own_records(repo, folder)
                 with _variable("MASONS_MARK_STATE_DIR", folder):
                     head, tree, files = _tree(repo, opts, paths, me, os.path.join(folder, "index"))
-                    live = _live(repo, files)
+                    live = _live(repo)
                 # An edit of another session that was reported after the copy was made is in the file, and nobody's in the copy.
-                if live == _live(repo, files) and all(_sign(path) == seen.get(path) for path in (T._state_path(repo), *(L._record_path(repo, rel) for rel in files))):
+                if live - {me} == _live(repo) - {me} and all(_sign(path) == seen.get(path) for path in (T._state_path(repo), *(L._record_path(repo, rel) for rel in files))):
                     return head, tree, files
         raise NotChecked("other sessions kept changing these files. Run the check again")
     finally:
@@ -310,7 +312,7 @@ def _ignored(repo: Path, rel: str) -> bool:
 
 def _active(env: dict[str, str]) -> list[str]:
     """The Python environments that are active in this shell: those on the PATH, and those that are named."""
-    entries = [os.path.normpath(p) for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p)]
+    entries = [os.path.abspath(p) for p in env.get("PATH", "").split(os.pathsep) if p]      # a relative one is about where the caller is
     on_path = [os.path.dirname(p) for p in entries if os.path.basename(p) == "bin" and P.is_environment(os.path.dirname(p))]
     named = [env[k] for k in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT") if os.path.isabs(env.get(k, "")) and P.is_environment(env[k])]
     return list(dict.fromkeys(os.path.normpath(e) for e in [*on_path, *named]))

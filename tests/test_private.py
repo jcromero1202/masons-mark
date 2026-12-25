@@ -108,6 +108,14 @@ def test_an_install_in_an_active_environment_elsewhere_stays_in_the_copy(shop, t
     assert files(another) == before
 
 
+def test_an_environment_with_a_relative_place_on_the_path(shop):
+    (shop / "deep").mkdir()
+    env = {**as_session(A), "PATH": f"../.venv/bin{os.pathsep}{os.environ['PATH']}", "VIRTUAL_ENV": ""}
+    command = 'python use.py && test "$(command -v python)" = "$PWD/.venv/bin/python"'
+    done = mm(shop / "deep", "check", "--run", command, "--", "../use.py", env=env)
+    assert done.returncode == OK, done.stderr
+
+
 def test_an_install_with_the_tool_of_another_active_environment_stays_in_the_copy(shop, tmp_path):
     """The named one, made by uv, has no pip, so the shell finds the pip of the other one."""
     another = tmp_path / "another"
@@ -142,6 +150,7 @@ def test_what_an_environment_links_to_is_not_written(shop, tmp_path, linked):
     before = files(cache)
     done = run(shop, "python use.py", "--with", ".venv")
     assert done.returncode == (NOT if linked == "folder" else OK), done.stderr
+    assert "put back" not in done.stderr, "nothing had to be repaired"
     assert files(cache) == before
 
 
