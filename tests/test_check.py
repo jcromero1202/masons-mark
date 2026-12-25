@@ -122,6 +122,49 @@ def test_line_ends_are_as_this_repository_wants_them(repo):
     assert run(repo, f"""{sys.executable} -c "assert open('f.txt','rb').read() == b'one\\r\\ntwo\\r\\n'" """).returncode == OK
 
 
+def test_the_attributes_of_this_repository_count(repo):
+    (repo / ".git/info").mkdir(exist_ok=True)
+    (repo / ".git/info/attributes").write_text("*.txt eol=crlf\n")
+    (repo / "f.txt").write_bytes(b"one\r\n")
+    assert run(repo, f"""{sys.executable} -c "assert open('f.txt','rb').read() == b'one\\r\\n'" """).returncode == OK
+
+
+def meanwhile(monkeypatch, repo, step):
+    """Run the check here, with `step` at the moment that the lines are chosen."""
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+    before = L.stage
+    monkeypatch.setattr(L, "stage", lambda *a, **k: (step(), before(*a, **k))[1])
+    return check.run(["--run", "true", "--", "f.txt"])
+
+
+def test_a_commit_that_lands_meanwhile_is_no_answer(repo, monkeypatch, capfd):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    assert meanwhile(monkeypatch, repo, lambda: git(repo, "commit", "-q", "--allow-empty", "-m", "of somebody else")) == NOT
+    assert "another commit landed" in capfd.readouterr().err
+
+
+def test_a_merge_that_begins_while_it_waits_is_no_answer(repo, monkeypatch, capfd):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+    before = C._lock
+    monkeypatch.setattr(C, "_lock", lambda r: ((repo / ".git/MERGE_HEAD").write_text(git(repo, "rev-parse", "HEAD").stdout), before(r))[1])
+    assert check.run(["--run", "true", "--", "f.txt"]) == NOT
+    assert "in progress" in capfd.readouterr().err
+
+
+def test_the_reasons_of_a_refusal_wait_until_the_lock_is_free(repo, monkeypatch):
+    both(repo)
+    shell_edit(repo, "line 9\n", "line 9 of nobody\n")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+    seen, before = [], L._describe_foreign
+    monkeypatch.setattr(L, "_describe_foreign", lambda *a, **k: (seen.append(L.is_held()), before(*a, **k))[1])
+    assert check.run(["--run", "true", "--", "f.txt"]) == REFUSED
+    assert seen and all(seen) and not L.is_held()
+
+
 # ── the answers ──────────────────────────────────────────────────────────────
 
 
@@ -267,6 +310,22 @@ def test_a_folder_that_leads_back_to_the_shared_one_is_refused(repo, name):
     assert done.returncode == NOT and "packages/mine" in done.stderr
 
 
+def test_uv_leaves_a_linked_environment_alone(repo):
+    (repo / ".gitignore").write_text(".venv\n")
+    (repo / ".venv").mkdir()
+    assert run(repo, 'test "$UV_NO_SYNC" = 1', ".gitignore", more=("--link", ".venv")).returncode == OK
+    assert run(repo, 'test "$UV_NO_SYNC" = 1', ".gitignore", env={"UV_PROJECT_ENVIRONMENT": str(repo / ".venv")}).returncode == OK
+    assert run(repo, 'test -z "$UV_NO_SYNC"', ".gitignore", env={"UV_NO_SYNC": ""}).returncode == OK
+
+
+def test_the_rights_of_a_linked_folder_stay_as_they_are(repo):
+    (repo / ".gitignore").write_text("deps\n")
+    (repo / "deps").mkdir(mode=0o500)
+    (repo / "deps").chmod(0o500)
+    assert run(repo, "test -d deps", ".gitignore", more=("--link", "deps")).returncode == OK
+    assert (repo / "deps").stat().st_mode & 0o777 == 0o500
+
+
 # ── Python that reaches back ─────────────────────────────────────────────────
 
 
@@ -289,6 +348,59 @@ def test_a_package_that_points_to_the_shared_folder_points_to_the_copy(repo):
     assert subprocess.run([sys.executable, "use.py"], cwd=repo, env={**os.environ, **env}, capture_output=True).returncode == 1
     done = run(repo, PYTHON + "use.py && cd / && " + PYTHON + '-c "import demo; assert demo.X == 1"', env=env)
     assert done.returncode == OK, done.stderr
+
+
+def watched(tmp_path: Path, code: str, installed: dict | None = None) -> list[str]:
+    """What the watch writes down when Python runs `code` in a copy of `shared`, with these files among its packages."""
+    shared, copy, packages, report = (tmp_path / n for n in ("shared", "copy", "packages", "report"))
+    for folder in (shared / "demo", copy / "demo", packages):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "__init__.py").write_text(f"WHERE = {folder.parent.name!r}\n")
+    for name, text in (installed or {}).items():
+        (packages / name).write_text(text.replace("SHARED", str(shared)))
+    env = {**os.environ, "PYTHONPATH": str(Path(check.__file__).parent / "watch"), "PACKAGES": str(packages), "SHARED": str(shared),
+           "MASONS_MARK_CHECK": json.dumps({"shared": str(shared), "copy": str(copy), "report": str(report), "linked": []})}
+    # `site` reads the start files of the packages before it looks for sitecustomize, so this does the same in that order.
+    begin = "import os, site, sys\nsite.addsitedir(os.environ['PACKAGES'])\nsys.modules.pop('sitecustomize', None)\n" \
+            "sys.path.insert(0, os.environ['PYTHONPATH'])\nimport sitecustomize\n"
+    done = subprocess.run([sys.executable, "-c", begin + code], cwd=copy.parent, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return check._opened(report, shared)
+
+
+#: What setuptools writes for a package that it cannot install with a folder alone.
+TABLE = """
+import sys
+from importlib.util import spec_from_file_location
+MAPPING = {"demo": "SHARED/demo"}
+class Finder:
+    @classmethod
+    def find_spec(cls, name, path=None, target=None):
+        return spec_from_file_location(name, MAPPING[name] + "/__init__.py") if name in MAPPING else None
+sys.meta_path.append(Finder)
+"""
+
+
+def test_a_package_that_is_installed_with_a_table_comes_from_the_copy(tmp_path):
+    files = {"__editable___demo_finder.py": TABLE, "demo.pth": "import __editable___demo_finder\n"}
+    assert watched(tmp_path, "import demo; assert demo.WHERE == 'copy', demo.__file__", files) == []
+
+
+def test_another_kind_of_table_is_reported(tmp_path):
+    files = {"_other_finder.py": TABLE, "demo.pth": "import _other_finder\n"}
+    assert "demo/__init__.py" in watched(tmp_path, "import demo; assert demo.WHERE == 'shared'", files)
+
+
+def test_a_folder_that_the_copy_lacks_is_used_and_reported(tmp_path):
+    code = "import os; p = os.environ['SHARED'] + '/built'; assert p in sys.path; import made"
+    (tmp_path / "shared/built").mkdir(parents=True)
+    (tmp_path / "shared/built/made.py").write_text("")
+    assert "built/made.py" in watched(tmp_path, code, {"built.pth": "SHARED/built\n"})
+
+
+def test_a_compiled_module_of_the_shared_folder_is_reported(tmp_path):
+    code = "sys.audit('import', 'fast', os.environ['SHARED'] + '/fast.so', None, None, None)"
+    assert watched(tmp_path, code) == ["fast.so"]
 
 
 @pytest.mark.parametrize("code", [
@@ -369,6 +481,14 @@ def test_what_the_command_started_ends_with_it(repo, tmp_path, how, code):
     while alive(int(pid.read_text())):
         assert time.monotonic() < end
         time.sleep(0.05)
+
+
+def test_what_does_not_listen_is_killed(repo, tmp_path):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    pid = tmp_path / "pid"
+    code = f"import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(r'{pid}', 'w').write(str(os.getpid())); time.sleep(300)"
+    done = run(repo, f'exec {sys.executable} -c "{code}"', more=("--timeout", "3"))
+    assert done.returncode == NOT and not alive(int(pid.read_text()))
 
 
 def test_folders_that_the_command_made_read_only_are_deleted_too(repo):
