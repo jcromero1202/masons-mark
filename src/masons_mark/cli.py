@@ -22,6 +22,7 @@ usage: masons-mark [-C <dir>] <command> [args]
 
 commands:
   commit -m <msg> -- <paths>   commit only your own lines of the named paths
+  check --run <cmd> -- <paths> run a command on exactly what that commit would contain
   status                       list other sessions, their open files, and the commands that are running
   claim <path>...              take ownership of unattributed lines (your own shell edits)
   wait <path>...               return when it is this session's turn to change the files
@@ -252,6 +253,9 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
     if cmd == "commit":
         from .commit import run
         return run(args)
+    if cmd == "check":
+        from .check import run
+        return run(args)
     if cmd in ("install", "uninstall"):
         from .install import install, uninstall
         if cmd == "uninstall":
@@ -367,8 +371,8 @@ def main(argv: list[str] | None = None) -> int:
         print(__version__)
         return 0
     cmd, rest = args[0], args[1:]
-    if cmd == "commit":
-        opts: dict = {}          # commit parses its own arguments, help included
+    if cmd in ("commit", "check"):
+        opts: dict = {}          # these parse their own arguments, help included
     else:
         try:
             opts = parse(cmd, rest)
