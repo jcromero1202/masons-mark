@@ -16,6 +16,11 @@ the records are as in 0.3.0, and the files that decide it are unchanged. There i
   about which this cannot be known is said to be `not known`. It is read from Claude Code's own logs when you ask, and nothing is stored.
   `MASONS_MARK_LABELS=0` leaves it out.
 
+### Changed
+
+- A refusal quotes about twice as many commands: one in the background is quoted, and no longer keeps others from being quoted, once Claude Code's
+  log says that it ended. Logs of more than 32 MB, those of the longest sessions, are read too.
+
 ### Fixed
 
 - A command that Claude Code moved to the background after it had begun counted as over, so a refusal could quote another command for a

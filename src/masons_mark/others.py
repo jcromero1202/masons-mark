@@ -100,15 +100,19 @@ def running(repo: Path, me: str) -> str:
     now, ttl = time.time(), L.live_ttl()
     seen = {sid: at for sid, at in L._live_sessions(repo).items() if now - at <= ttl}
     if T.active(repo) and not T.is_off():
-        state = T._load(T._state_path(repo))
-        opened = T._open(state, T.Processes())
-        seen = {sid: at for sid, at in seen.items() if sid in opened or sid not in state["sessions"]}
+        state, procs = T._load(T._state_path(repo)), T.Processes()
+        for sid, s in state["sessions"].items():    # one that is quiet for a night still has its work, if its agent is there
+            if procs.known and s.get("agent") and s.get("host") == T._host() and procs.alive(s["agent"]):
+                seen.setdefault(sid, s.get("seen", 0))
+        seen = {sid: at for sid, at in seen.items() if sid not in _closed(state, procs)}
     sids = [me] * bool(me) + sorted(set(seen) - {me}, key=lambda sid: -seen[sid])
     if not sids:
         return ""
+    # Names are put in here and not over the whole text: a description may speak about a session too.
+    called = dict(zip(sids, words.dress("\n".join(map(L.session_label, sids))).split("\n"), strict=True))
     rows = []
     for sid, found in words.running(sids).items():
-        who = "you" if sid == me else L.session_label(sid)
+        who = "you" if sid == me else called[sid]
         if found is None:
             rows.append(f"- {who}: not known")
             continue

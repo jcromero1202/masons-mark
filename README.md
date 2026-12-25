@@ -202,7 +202,7 @@ Do not write the file another way: the change is found afterwards, and it stops 
 The name and the quoted words are Claude Code's own: the name you see in its session list, and the description
 the agent gave the command that wrote the file. They are looked up when the message is written, after the
 decision, and nothing of them is stored. A command is quoted when it is over and was the only tool call of that session, subagents
-included, at the time the file was last changed. While a call is known to run in the background, or with a log of more than 32 MB, nothing is
+included, at the time the file was last changed. While another call is known to run in the background, nothing is
 quoted. That is strong evidence and no proof, so take the quote as a hint: the file can have been written by a
 process that an earlier command left running (`nohup`, `&`) or by another program, and `cp -p` gives a file an old time. Codex sessions are shown by their id.
 `MASONS_MARK_LABELS=0` leaves all of this out.
@@ -286,8 +286,8 @@ may change between releases; do not parse it.
 The last part answers "is that still running, and is it still needed?" It lists the shell commands that Claude Code's own log shows as begun and not ended, with the
 description the agent gave them, for every open session in the working tree and its subagents. Of the session that asks, it lists the commands in the
 background. It decides nothing and stores nothing. `not known` means that the log or the record of the session could not be read, or that it is
-no Claude Code session. It is not in the list when a command was left running by one that ended (`nohup`, `&`), and a subagent that was
-broken off in the middle of a command can stay in it until the session closes. `MASONS_MARK_LABELS=0` leaves this part out.
+no Claude Code session. A process that an ended command left running (`nohup`, `&`) and a `Monitor` are not listed, and the
+command of a subagent that was broken off can stay in the list until the session closes. `MASONS_MARK_LABELS=0` leaves this part out.
 
 ### Who else is here
 

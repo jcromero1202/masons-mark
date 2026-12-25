@@ -69,7 +69,7 @@ running, it reads the process list with `ps`. Neither is stored.
 
 To word a message, a separate process reads the names of your Claude Code sessions (`~/.claude/sessions`), looks for the
 transcript of a session it mentions (`~/.claude/projects`, `~/.codex/sessions`), and reads the logs of the Claude Code session
-that wrote the file and of its subagents, unless one is larger than 32 MB. The session's name and the description of one command are then shown to the
+that wrote the file and of its subagents, unless one is larger than 512 MB. The session's name and the description of one command are then shown to the
 other session, and nothing of it is stored. They are somebody else's words: they are cut to one line, without control
 characters, and stand between quotes. `MASONS_MARK_LABELS=0` stops all of this.
 

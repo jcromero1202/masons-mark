@@ -14,6 +14,7 @@ if that is not known.
 
 from __future__ import annotations
 
+import functools
 import glob
 import itertools
 import json
@@ -22,14 +23,14 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
 NAME_BYTES = 64 * 1024
 NAME_FILES = 1000
 TEXT = 1000                     # characters of a name or a description that are passed on
-LOG_BYTES = 32 * 1024 * 1024    # of a session with a longer log nothing is quoted: half a log cannot say what else was running
-LONG_BYTES = 512 * 1024 * 1024  # and this much is read to list what is running: 85 MB took half a second
+LOG_BYTES = 512 * 1024 * 1024   # of a longer log nothing is used: half a log cannot say what else was running. 85 MB took half a second
 NOTICE = re.compile(r"\s*<task-notification>\s*<task-id>[\w-]+</task-id>\s*<tool-use-id>([\w-]+)</tool-use-id>\s*"
                     r"(?:<output-file>[^<]*</output-file>\s*)?<status>(?:completed|failed|killed|stopped)</status>")
 
@@ -89,13 +90,19 @@ def notice(entry: dict) -> str:
     return match[1] if match else ""
 
 
-def calls(log: Path, most: int) -> list[dict]:
-    """The tool calls in this log: from when to when each ran, and for a shell command what it was for. "over" is when it
-    ended, "to" the same except for one in the background: that counts as running ever since.
+def calls(log: Path) -> list[dict]:
+    """The tool calls in this log: from when to when each ran, and for a shell command what it was for. One whose end
+    is not in the log counts as running ever since.
     A call that starts a subagent is left out; what that does is in a log of its own.
-    OSError if the log is longer than `most` bytes, also when it grows past that while it is read."""
+    OSError if the log is longer than LOG_BYTES, also when it grows past that while it is read."""
+    most = LOG_BYTES
     found: dict[str, dict] = {}
     tasks: dict[str, dict] = {}     # the calls in the background, by the id Claude Code gave them
+
+    def over(call: dict | None, at: float) -> None:
+        if call and not call["twice"]:
+            call["to"] = min(call["to"], at)
+
     with log.open("rb") as file:
         while line := file.readline(most + 1):
             most -= len(line)
@@ -106,18 +113,17 @@ def calls(log: Path, most: int) -> list[dict]:
             try:
                 entry = json.loads(line)
                 at = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
-                if done := found.get(notice(entry)):
-                    done["over"] = min(done["over"], at)
+                over(found.get(notice(entry)), at)
                 if entry.get("type") not in ("assistant", "user"):
                     continue
                 for part in entry["message"]["content"]:
                     if part["type"] == "tool_use" and part["name"] not in ("Agent", "Task"):
                         given = part["input"]
                         if part["id"] in found:     # two calls with one id: neither explains anything
-                            found[part["id"]].update(to=math.inf, over=math.inf, why=None, behind=True, shell=False)
+                            found[part["id"]].update(to=math.inf, why=None, twice=True)
                         else:
                             shell = part["name"] == "Bash"
-                            found[part["id"]] = {"from": at, "to": math.inf, "over": math.inf, "shell": shell,
+                            found[part["id"]] = {"from": at, "to": math.inf, "shell": shell, "twice": False,
                                                  "why": given.get("description") if shell else None,
                                                  "behind": bool(given.get("run_in_background")),
                                                  "stops": given.get("task_id") if part["name"] == "TaskStop" else None}
@@ -128,12 +134,10 @@ def calls(log: Path, most: int) -> list[dict]:
                         task = told.get("backgroundTaskId") if isinstance(told, dict) else None
                         if isinstance(task, str):   # also one that was moved to the background when it had begun
                             call["behind"], tasks[task] = True, call
-                        elif part.get("is_error"):  # one that never started in the background, or did not stop anything
-                            call["over"] = at
-                        elif isinstance(call["stops"], str) and call["stops"] in tasks:
-                            tasks[call["stops"]]["over"] = min(tasks[call["stops"]]["over"], at)
-                        if not call["behind"]:      # one in the background goes on after its answer
-                            call["to"] = call["over"] = at
+                        elif isinstance(call["stops"], str) and not part.get("is_error"):
+                            over(tasks.get(call["stops"]), at)
+                        if not call["behind"] or part.get("is_error"):  # one in the background goes on after its answer, unless it never began
+                            over(call, at)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 continue
     return list(found.values())
@@ -147,16 +151,18 @@ def running(home: Path, sid: str, record: dict) -> list[dict] | None:
     if not all_logs or not all(isinstance(at, (int, float)) for at in began) or not is_running(record.get("pid")):
         return None
     return [{"why": c["why"][:TEXT] if isinstance(c["why"], str) else "", "from": c["from"], "behind": c["behind"], "sub": log.parent.name == "subagents"}
-            for log in all_logs for c in calls(log, LONG_BYTES) if c["shell"] and c["over"] == math.inf and c["from"] >= max(began) / 1000]
+            for log in all_logs for c in calls(log) if c["shell"] and not c["twice"] and c["to"] == math.inf and c["from"] >= max(began) / 1000]
 
 
-def said(home: Path, sid: str, file: str) -> str:
+def history(home: Path, sid: str) -> list[dict]:
+    return [c for log in logs(home, sid) for c in calls(log)]
+
+
+def said(home: Path, sid: str, file: str, read: Callable[[Path, str], list[dict]] = history) -> str:
     """What this session said the command was for that ran when `file` got its present time. Empty unless that
-    was its only call then, and is over. One in the background, or whose end is not in the log, counts as running ever since."""
-    wrote, all_logs = os.stat(file).st_mtime, logs(home, sid)
-    if any(log.stat().st_size > LOG_BYTES for log in all_logs):
-        return ""
-    ran = [c for log in all_logs for c in calls(log, LOG_BYTES) if c["from"] <= wrote <= c["to"]]
+    was its only call then, and is over."""
+    wrote = os.stat(file).st_mtime
+    ran = [c for c in read(home, sid) if c["from"] <= wrote <= c["to"]]
     return ran[0]["why"][:TEXT] if len(ran) == 1 and ran[0]["to"] < math.inf and isinstance(ran[0]["why"], str) else ""
 
 
@@ -184,9 +190,10 @@ def main() -> None:
     for sid in asked["sessions"]:
         agent = "Claude Code" if known.get(sid) or logs(home, sid) else "Codex" if is_codex(home, sid) else ""
         tell({"session": sid, "agent": agent, "name": known.get(sid, "")[:TEXT]})
+    once = functools.lru_cache(maxsize=None)(history)    # one message can name many files of one session
     for n, (sid, file) in enumerate(asked["changes"]):
         try:
-            tell({"change": n, "said": said(home, sid, file)})
+            tell({"change": n, "said": said(home, sid, file, once)})
         except OSError:
             continue
 

@@ -317,7 +317,7 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
                   f"{type(exc).__name__}: {exc}", file=sys.stderr)
         try:
             if work := others.running(repo, me):
-                print(dress(work))
+                print(work)
         except Exception as exc:  # noqa: BLE001 - what stands above stays
             print(f"masons-mark status: running commands not known after internal error "
                   f"{type(exc).__name__}: {exc}", file=sys.stderr)

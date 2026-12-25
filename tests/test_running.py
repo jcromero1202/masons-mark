@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from masons_mark import lookup, others, words
+from masons_mark import turns as T
 from test_words import CHANGE, Logged, stamp
 
 from conftest import A, B
@@ -174,7 +176,7 @@ def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
     elif damage == "no log":
         tree.log(A).unlink()
     else:
-        monkeypatch.setattr(lookup, "LONG_BYTES", 200)
+        monkeypatch.setattr(lookup, "LOG_BYTES", 200)
         assert lookup.records(tree.home)[A]
         with pytest.raises(OSError, match="too long"):
             lookup.running(tree.home, A, lookup.records(tree.home)[A])
@@ -234,3 +236,84 @@ def test_a_command_moved_to_the_background_does_not_explain_a_later_change(tree)
     changed = os.stat(tree.path / "f.txt").st_mtime
     tree.begin(A, "Run all tests", time.time() - changed + 0.5, asked=False)
     assert lookup.said(tree.home, A, str(tree.path / "f.txt")) == ""
+
+
+def test_a_session_that_was_quiet_for_a_night_still_has_its_work(tree):
+    tree.begin(A, "Run all tests", 60)
+    old, state = time.time() - 9 * 3600, tree.path / ".git/masons-mark"
+    for path in (state / "live").glob("*"):
+        if path.read_text().strip() == A:
+            os.utime(path, (old, old))
+    record = T._state_path(tree.path)
+    data = json.loads(record.read_text())
+    data["sessions"][A].update(seen=old, agent=[os.getpid(), T.Processes().start(os.getpid())], host=T._host())
+    record.write_text(json.dumps(data))
+    assert "Run all tests" in tree.work()[1]
+    data["sessions"][A]["agent"] = [os.getpid(), 1704067200.0]    # and not when that is another process by now
+    record.write_text(json.dumps(data))
+    assert tree.work() == ["- you: nothing in the background"]
+
+
+def test_a_description_that_speaks_about_a_session_stays_as_it_was(tree):
+    tree.begin(A, "Wait for session bbbbbbbb and session aaaaaaaa", 60)
+    assert tree.work()[1] == f'- {NAMED}: "Wait for session bbbbbbbb and session aaaaaaaa", for 1 min, in the background'
+
+
+# ── and what that says about a change ────────────────────────────────────────
+
+
+def changed(tree) -> tuple[str, float]:
+    file, ago = str(tree.path / "f.txt"), 100.0
+    os.utime(file, (time.time() - ago, time.time() - ago))
+    return file, ago
+
+
+@pytest.mark.parametrize("asked", [True, False])
+def test_a_command_in_the_background_explains_its_change_once_it_is_over(tree, asked):
+    file, ago = changed(tree)
+    key = tree.begin(A, "Build the site", ago + 20, asked=asked)
+    assert lookup.said(tree.home, A, file) == ""
+    tree.add(A, notices(key)[0])
+    assert lookup.said(tree.home, A, file) == "Build the site"
+    tree.note(A, "python3 x.py", "Something else", time.time() - ago - 5, time.time() - ago + 5)
+    assert lookup.said(tree.home, A, file) == ""
+
+
+def test_one_that_ended_before_the_change_does_not_explain_it_nor_stand_in_the_way(tree):
+    file, ago = changed(tree)
+    key = tree.begin(A, "Build the site", ago + 200)
+    row = notices(key)[0]
+    tree.add(A, {**row, "timestamp": stamp(time.time() - ago - 50)}, notices(key)[1])    # said twice: the first one counts
+    assert lookup.said(tree.home, A, file) == ""
+    tree.note(A, "python3 x.py", "Something else", time.time() - ago - 5, time.time() - ago + 5)
+    assert lookup.said(tree.home, A, file) == "Something else"
+
+
+def test_an_id_that_two_calls_have_explains_nothing(tree):
+    file, ago = changed(tree)
+    key = tree.begin(A, "Build the site", ago + 20)
+    tree.count -= 1
+    tree.note(A, "make", "Another one", time.time() - ago - 10, None, True)
+    assert f"t{tree.count}" == key
+    tree.add(A, notices(key)[0])
+    assert lookup.said(tree.home, A, file) == ""
+
+
+def test_a_log_is_read_once_for_all_files_of_a_message(tree, monkeypatch, capsys):
+    file, ago = changed(tree)
+    tree.note(A, "python3 x.py", "Fix it", time.time() - ago - 5, time.time() - ago + 5)
+    read = []
+    monkeypatch.setattr(lookup, "calls", lambda log, real=lookup.calls: read.append(log) or real(log))
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps({"sessions": [], "changes": [[A, file]] * 3}).encode())))
+    lookup.main()
+    assert [json.loads(line)["said"] for line in capsys.readouterr().out.splitlines()] == ["Fix it"] * 3 and len(read) == 1
+
+
+def test_a_log_that_grows_past_the_limit_explains_nothing(tree, monkeypatch):
+    file, ago = changed(tree)
+    tree.note(A, "python3 x.py", "Something else", time.time() - ago - 5, time.time() - ago + 5)
+    monkeypatch.setattr(lookup, "LOG_BYTES", tree.log(A).stat().st_size)
+    assert lookup.said(tree.home, A, file) == "Something else"
+    tree.add(A, {"type": "x"})
+    with pytest.raises(OSError, match="too long"):
+        lookup.said(tree.home, A, file)

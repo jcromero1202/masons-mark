@@ -306,7 +306,8 @@ def test_a_damaged_log_is_read_as_far_as_it_goes(tree, monkeypatch):
     tree.note(A, "sed -i s/a/b/ f.txt", "Fix it", 1000, 1005)
     assert said(tree) == "Fix it"
     monkeypatch.setattr(lookup, "LOG_BYTES", 40)
-    assert said(tree) == ""
+    with pytest.raises(OSError, match="too long"):
+        said(tree)
 
 
 def test_from_a_log_that_is_not_read_to_its_end_nothing_is_quoted(tree, monkeypatch):
@@ -315,7 +316,8 @@ def test_from_a_log_that_is_not_read_to_its_end_nothing_is_quoted(tree, monkeypa
     monkeypatch.setattr(lookup, "LOG_BYTES", tree.log(A).stat().st_size)
     assert said(tree) == "Build it"
     tree.note(A, "python3 other.py", "Something else", 1001, 1004)
-    assert said(tree) == ""
+    with pytest.raises(OSError, match="too long"):
+        said(tree)
 
 
 def test_a_change_with_the_edit_tool_is_not_explained_by_an_older_command(tree):
