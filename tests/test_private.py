@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -103,18 +104,25 @@ def test_an_install_in_an_active_environment_elsewhere_stays_in_the_copy(shop, t
     assert files(another) == before
 
 
-def test_beside_a_named_environment_one_of_another_project_is_left_alone(shop, tmp_path):
+def test_an_install_with_the_tool_of_another_active_environment_stays_in_the_copy(shop, tmp_path):
+    """The named one, made by uv, has no pip, so the shell finds the pip of the other one."""
     another = tmp_path / "another"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(another)], check=True)
-    assert run(shop, f'case ":$PATH:" in *":$(cat {tmp_path}/name)/bin:"*) ;; *) exit 1;; esac' if (tmp_path / "name").write_text(str(another)) else "",
-               "--with", ".venv", env=active(another)).returncode == OK
+    (another / "bin/pip").write_text(f'#!{another}/bin/python\nimport site\nopen(site.getsitepackages()[0] + "/new.py", "w")\n')
+    (another / "bin/pip").chmod(0o755)
+    before = files(another)
+    done = run(shop, "command -v pip | grep -q environment-0 && pip && python use.py", "--with", ".venv", env=active(another))
+    assert done.returncode == OK, done.stderr
+    assert files(another) == before
 
 
-@pytest.mark.parametrize("linked", ["file", "folder"])
+@pytest.mark.parametrize("linked", ["file", "folder", "folder of its own"])
 def test_what_an_environment_links_to_is_not_written(shop, tmp_path, linked):
     """uv can fill an environment with links to its cache."""
     where, cache = site(shop / ".venv"), tmp_path / "cache"
-    if linked == "folder":
+    if linked == "folder of its own":
+        cache = shop / ".venv/vendor"
+    if linked != "file":
         where.rename(cache)
         where.symlink_to(cache)
     else:
@@ -125,7 +133,7 @@ def test_what_an_environment_links_to_is_not_written(shop, tmp_path, linked):
             (where / name).symlink_to(target)
     before = files(cache)
     done = run(shop, "python use.py", "--with", ".venv")
-    assert done.returncode == (OK if linked == "file" else NOT), done.stderr
+    assert done.returncode == (NOT if linked == "folder" else OK), done.stderr
     assert files(cache) == before
 
 
@@ -137,6 +145,17 @@ def test_only_what_git_ignores_can_come_along(shop, name):
     git(shop, "add", "staged.py")
     done = run(shop, "true", "--with", name)
     assert done.returncode == NOT and "git does not ignore" in done.stderr and "your commit will not have it" in done.stderr
+
+
+def test_an_ignored_link_to_a_file_that_git_does_not_ignore_cannot_come_along(shop):
+    (shop / "helper.py").write_text("X = 1\n")
+    (shop / "build").symlink_to("helper.py")
+    done = run(shop, "true", "--with", "build")
+    assert done.returncode == NOT and "helper.py" in done.stderr
+    (shop / "node_modules").mkdir()
+    (shop / "build").unlink()
+    (shop / "build").symlink_to("node_modules")
+    assert run(shop, "test -d build", "--with", "build").returncode == OK
 
 
 def test_an_environment_that_git_does_not_ignore_can_come_along(shop):
@@ -290,7 +309,8 @@ def test_a_changed_list_of_packages_is_mentioned(shop, name, who):
     edit(shop, who, "one\n", "two\n", name)
     done = mm(shop, "check", "--with", ".venv", "--run", "true", "--", "use.py", *([name] if who == A else []), env=as_session(A))
     assert done.returncode == OK and (f"{name} has uncommitted changes" in done.stderr) == (name != "notes.txt"), done.stderr
-    assert "installed now" not in run(shop, "true").stderr
+    nothing_active = {"PATH": f"{Path(shutil.which('git')).parent}:/usr/bin:/bin", "VIRTUAL_ENV": ""}
+    assert "installed now" not in run(shop, "true", env=nothing_active).stderr
 
 
 def test_paths_are_replaced_whole():

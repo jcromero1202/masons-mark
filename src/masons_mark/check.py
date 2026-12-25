@@ -50,6 +50,7 @@ COPIED_CONFIG = r"^(core\.(autocrlf|eol|safecrlf|symlinks|filemode|ignorecase)|f
 GIT_TIES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"}
 CUT_OFF = 128 + signal.SIGPIPE
 STOPS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+LOOKS = 5                       # how often to look again when a record changes meanwhile
 SHOWN = 5                       # files that are named in a message
 # A pipe into one of these can end before the program in front of it is done, which then may fail for that reason alone.
 STOPS_EARLY = re.compile(r"(?<!\|)\|&?\s*(?:\S*/)?(?:head\b|(?:[ef]?grep|rg)\s[^|;&]*?(?<=\s)(?:-\w*[qm]|--quiet|--silent|--max-count)|sed\s[^|;&]*\d\s*q\b)")
@@ -64,7 +65,7 @@ own lines, in a clean copy outside the repository. Use it before you commit.
 --with <path> gives the copy an ignored file or folder of its own, such as .venv, node_modules or .env.
 An active Python environment comes along by itself.
 The command starts in the top folder of the copy, wherever you are, and runs through bash (sh when there is
-none); with a pipe it fails when any part of it fails.
+none). In bash a pipe fails when any part of it fails.
 Exit 0: the command succeeded. 1: it failed. 2: this call is wrong. 3: not checked, and the text says why.
 5: this commit would be refused.
 """
@@ -179,24 +180,38 @@ def _tree(repo: Path, opts: Options, paths: list[str], me: str, index: str) -> t
 
 
 @contextlib.contextmanager
-def _own_records(repo: Path, folder: str) -> Iterator[None]:
-    """To look at the records is to renew them: a line that nobody reported yet gets "unknown" as its author at that moment. A check may
-    come at any moment, also in the middle of somebody's edit, so it looks at a copy."""
-    name, root = "MASONS_MARK_STATE_DIR", L.state_root(repo)
+def _variable(name: str, value: str) -> Iterator[None]:
     before = os.environ.get(name)
-    for at, _, files in os.walk(root):
-        there = os.path.join(folder, root.name, os.path.relpath(at, root))
-        os.makedirs(there, mode=0o700, exist_ok=True)
-        for file in files:
-            with contextlib.suppress(FileNotFoundError):        # replaced meanwhile
-                shutil.copy2(os.path.join(at, file), there)
-    os.environ[name] = folder
+    os.environ[name] = value
     try:
         yield
     finally:
         os.environ.pop(name)
         if before is not None:
             os.environ[name] = before
+
+
+def _sign(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
+def _own_records(repo: Path, folder: str) -> dict[Path, tuple[int, int, int] | None]:
+    """To look at the records is to renew them: a line that nobody reported yet gets "unknown" as its author at that moment. A check may
+    come at any moment, also in the middle of somebody's edit, so it looks at a copy. Returns what each record was when it was copied."""
+    root, seen = L.state_root(repo), {}
+    for at, _, files in os.walk(root):
+        there = os.path.join(folder, root.name, os.path.relpath(at, root))
+        os.makedirs(there, mode=0o700, exist_ok=True)
+        for file in files:
+            path = Path(at, file)
+            seen[path] = _sign(path)
+            with contextlib.suppress(FileNotFoundError):        # replaced meanwhile
+                shutil.copy2(path, there)
+    return seen
 
 
 def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, str, list[str]]:
@@ -206,8 +221,15 @@ def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, s
     try:
         if busy := L.operation_in_progress(repo):
             raise NotChecked(f"{busy} is in progress")
-        with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-index.") as folder, _own_records(repo, folder):
-            return _tree(repo, opts, paths, me, os.path.join(folder, "index"))
+        for _ in range(LOOKS):
+            with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-index.") as folder:
+                seen = _own_records(repo, folder)
+                with _variable("MASONS_MARK_STATE_DIR", folder):
+                    head, tree, files = _tree(repo, opts, paths, me, os.path.join(folder, "index"))
+                # An edit of another session that was reported after the copy was made is in the file, and nobody's in the copy.
+                if all(_sign(path) == seen.get(path) for path in (T._state_path(repo), *(L._record_path(repo, rel) for rel in files))):
+                    return head, tree, files
+        raise NotChecked("other sessions kept changing these files. Run the check again")
     finally:
         lock.close()
 
@@ -311,16 +333,17 @@ def _take(repo: Path, folder: str, copy: Path, extras: list[str], files: list[st
         if os.path.lexists(copy / rel):
             raise NotChecked(f"--with {rel}: it is part of the commit, so the copy has it. Name only what git ignores")
         if not P.is_environment(repo / rel) and os.path.basename(rel) != "node_modules":
-            listed = C._git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", rel)
+            real = os.path.realpath(repo / rel)     # a link that git ignores can lead to a file that it does not
+            names = {rel, *([os.path.relpath(real, shared)] if P.inside(real, shared) else [])}
+            listed = C._git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *sorted(names))
             if listed.returncode != 0 or listed.stdout:
                 raise NotChecked(f"--with {rel}: git does not ignore {_some(L._nul(listed.stdout)) or 'it'}, and your commit will not have it. "
                                  "Name it after `--` if the commit needs it")
         wanted.append((str(repo / rel), copy / rel))
-    named = any(P.is_environment(source) for source, _ in wanted)
     for n, source in enumerate(_active(env)):
         real = os.path.realpath(source)
-        if any(real == os.path.realpath(s) for s, _ in wanted) or named and not (P.inside(real, shared) or P.leads_to(real, shared)):
-            continue                                # with a named one before it, one that has nothing of this folder in it is not used
+        if any(real == os.path.realpath(s) for s, _ in wanted):
+            continue
         rel = os.path.relpath(real, shared) if P.inside(real, shared) else ""
         there = copy / rel if rel and not os.path.lexists(copy / rel) else Path(folder) / f"environment-{n}" / os.path.basename(real)
         wanted.append((source, there))
@@ -341,9 +364,14 @@ def _take(repo: Path, folder: str, copy: Path, extras: list[str], files: list[st
     return mine, moves
 
 
+def _dirty(repo: Path) -> list[str]:
+    with _variable("GIT_OPTIONAL_LOCKS", "0"):      # else `git status` writes in the index of the shared folder
+        return L.dirty_paths(repo, cap=None)[0]
+
+
 def _say_needs(repo: Path, files: list[str]) -> None:
     """The packages are those that are installed now. Say so when the lists of what is needed are being changed, by this commit or by others."""
-    if changed := sorted(rel for rel in {*files, *L.dirty_paths(repo, cap=None)[0]} if NEEDS.fullmatch(rel)):
+    if changed := sorted(rel for rel in {*files, *_dirty(repo)} if NEEDS.fullmatch(rel)):
         _say(f"NOTE {_some(changed)} has uncommitted changes. The check uses the packages that are installed now, whoever installed them. To test with "
              "what this commit asks for, let the command install it first")
 
@@ -378,7 +406,7 @@ def _not_in_it(repo: Path, me: str, files: list[str]) -> tuple[list[str], list[s
     """Files with uncommitted changes that this commit does not have: those of this session that it did not name, and those of others."""
     if L.is_off():
         return [], []
-    dirty = L.dirty_paths(repo, cap=None)[0]
+    dirty = _dirty(repo)
     found = {sid: set(rels) for sid, rels in L.open_files(repo, dirty).items()}
     if T.active(repo) and not T.is_off():
         for rel, turn in T._load(T._state_path(repo))["turns"].items():

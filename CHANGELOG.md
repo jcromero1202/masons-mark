@@ -17,7 +17,7 @@ decide it are unchanged. There is nothing to install again.
   - The copy gets its own version of an active virtual environment of Python, and of what `--with <path>` names (`.venv`, `node_modules`, `.env`). A package
     installed "editable" is the one of the copy, and an install during the check does not touch the environment you work with.
   - The full path of the shared folder, in the command or in a variable, means the copy.
-  - When Python opens a file of the shared folder all the same, the answer is `NOT CHECKED`.
+  - When Python opens a file of the shared folder all the same, the answer is `NOT CHECKED`. What it cannot see is listed in the README.
   - After a failure it names what may explain it: files you also changed and did not name, files with open lines of other sessions, and what git
     ignores and is not in the copy. It also says when a list of packages has uncommitted changes, because it uses what is installed now.
 

@@ -334,7 +334,8 @@ commit, so a command that looks at `git diff --cached` works too.
   A virtual environment that is already active in your shell comes along by itself. It takes about a second for a large one, because its files are linked.
   Any other folder that you name is copied in full.
 - **Your own package is the one of the copy.** One installed with `pip install -e .`, or a workspace package in `node_modules`, normally leads back to the shared
-  folder, where the tests would meet everybody's lines. And when the command installs something, it does so in the copy's environment and not in yours.
+  folder, where the tests would meet everybody's lines. And when the command installs something, it does so in the copy's environment and not in yours, as long as
+  you use a virtual environment.
 - **The full path of the shared folder means the copy,** in the command and in the variables it gets. So `/home/me/shop/.venv/bin/pytest` works too.
 - **It says when it cannot answer.** If Python opens a file of the shared folder all the same, the result is `NOT CHECKED` with the names of the files.
 - The command starts in the top folder of the copy, wherever you are. It runs through `bash`, and a pipe fails when any part of it does, so `pytest | tail -1`
@@ -351,7 +352,8 @@ What it cannot see:
   When a list such as `pyproject.toml` or `package.json` has uncommitted changes, it says so. To test with what the commit asks for, let the command install first:
   `--run "uv sync && uv run pytest -q"`.
 - **A script or program that goes to the shared folder by its full path.** `check` is a clean copy, not a sandbox. Python is watched for this, other programs are not, and
-  neither is a Python that starts with `-S`, or without the variables of the check (`-I`, `-E`, `env -i`) outside an environment of the copy.
+  neither is a Python that starts with `-S`, or without the variables of the check (`-I`, `-E`, `env -i`) outside an environment of the copy. In Python itself it does not
+  see a file that is opened relative to an open folder above the shared one.
 - **A Python that is no virtual environment, or one that you did not name and that is not active:** the system's, Conda's, a tool of `uv tool install`. It is used as it is,
   and what the command installs there stays there.
 - **A change inside an installed file.** Files of an environment and of `node_modules` are the same files on disk as yours. Installers replace them, which is safe; a

@@ -142,18 +142,6 @@ def _pointers(environment: str) -> Iterable[Path]:
                 yield path
 
 
-def leads_to(environment: str, shared: str) -> bool:
-    """Whether a package in this environment is a folder of the shared one."""
-    for path in _pointers(environment):
-        data = path.read_bytes()
-        if os.fsencode(shared) in data:
-            return True
-        if path.suffix == ".pth" and any(inside(os.path.realpath(os.path.join(path.parent, line.strip())), shared)
-                                         for line in os.fsdecode(data).splitlines() if line.strip() and not line.startswith(("import ", "import\t", "#"))):
-            return True
-    return False
-
-
 def _point(before: str, now: str, moves: Moves) -> None:
     """Let the scripts and the editable packages of this environment point to the copy, and put the watch in it."""
     for script in (Path(now) / "bin").iterdir():
@@ -173,12 +161,15 @@ def _point(before: str, now: str, moves: Moves) -> None:
 
 
 def _write(path: Path, data: bytes, environment: str) -> None:
-    """Write in this environment itself: a link in it (some installers make them) leads to a file that others use too."""
+    """Always as a new file, in this environment itself. The one that is there may be somebody else's too: by a hard link, or by a link that an
+    installer made."""
     if not inside(os.path.realpath(path.parent), os.path.realpath(environment)):
         raise RuntimeError(f"{path.parent} is a link that leads out of the environment")
-    if path.is_symlink():
-        path.unlink()
-    path.write_bytes(data)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    new = path.with_name(path.name + ".new")
+    new.write_bytes(data)
+    new.chmod(mode)
+    os.replace(new, path)
 
 
 def _started_by(script: bytes, before: str, now: str) -> bytes:

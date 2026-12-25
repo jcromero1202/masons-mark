@@ -599,6 +599,43 @@ def test_a_check_leaves_no_trace_in_the_records(repo, isolated):
     assert records() == before
 
 
+@pytest.mark.parametrize("times, code, record", [(1, OK, ""), (99, NOT, "lines"), (99, NOT, "turns")])
+def test_an_edit_that_is_reported_while_it_looks_is_not_nobodys(repo, monkeypatch, capfd, times, code, record):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+    real, state, done = check._own_records, os.environ["MASONS_MARK_STATE_DIR"], []
+
+    def copied(*args):
+        seen = real(*args)
+        if len(done) < times:
+            assert os.environ["MASONS_MARK_STATE_DIR"] == state
+            done.append(1)
+            if times == 1:
+                edit(repo, B, "line 15\n", "line 15 of B\n")
+            elif record == "lines":
+                os.utime(L._record_path(repo, "f.txt"))
+            else:
+                turns = check.T._state_path(repo)
+                turns.parent.mkdir(exist_ok=True)
+                turns.write_text(json.dumps(check.T._load(turns)))
+        return seen
+    monkeypatch.setattr(check, "_own_records", copied)
+    assert check.run(["--run", "! grep 'of B' f.txt", "--", "f.txt"]) == code
+    assert times == 1 or "kept changing" in capfd.readouterr().err
+
+
+def test_the_index_of_the_shared_folder_is_not_refreshed(repo):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    (repo / "g.txt").write_text("g\n")
+    git(repo, "add", "g.txt")
+    os.utime(repo / "g.txt", (1, 1))                # `git status` would write down the new time
+    before = (repo / ".git/index").read_bytes()
+    for command in ("true", "false"):
+        run(repo, command)
+    assert (repo / ".git/index").read_bytes() == before
+
+
 def test_a_check_takes_no_line_and_no_turn(repo):
     both(repo)
     shell_edit(repo, "line 9\n", "line 9 of nobody\n")
