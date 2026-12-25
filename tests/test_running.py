@@ -5,11 +5,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
+from masons_mark import ledger as L
 from masons_mark import lookup, others, words
 from masons_mark import turns as T
 from test_words import CHANGE, Logged, stamp
@@ -24,7 +26,7 @@ class Busy(Logged):
     """Sessions that are open, in this process, since three hours ago."""
 
     def open(self, sid: str, n: int, name: str = "Fix the login", **more: object) -> None:
-        self.name(sid, name, n, **{"pid": os.getpid(), "startedAt": (time.time() - 10800) * 1000, **more})
+        self.name(sid, name, n, **{"pid": os.getpid(), "startedAt": (time.time() - 10800) * 1000, "cwd": str(self.path), **more})
         self.bash(sid, "ls")
         self.log(sid)
 
@@ -87,7 +89,12 @@ def test_nothing_running_is_said_and_not_left_out(tree):
 def test_a_command_another_session_waits_for_counts_and_my_own_question_does_not(tree):
     for sid in (A, B):
         tree.note(sid, "make", "Compile it", time.time() - 30, None)
-    assert tree.work() == ["- you: nothing in the background", f'- {NAMED}: "Compile it", for 30 s']
+    assert tree.work() == ["- you: nothing in the background", f'- {NAMED}: "Compile it", for 30 s (or it still waits for permission)']
+
+
+def test_one_in_the_background_that_nobody_allowed_yet_is_not_said_to_run_there(tree):
+    tree.note(A, "make", "Compile it", time.time() - 600, None, True)
+    assert tree.work()[1] == f'- {NAMED}: "Compile it", for 10 min (or it still waits for permission)'
 
 
 @pytest.mark.parametrize("place", [0, 1, 2])
@@ -138,6 +145,9 @@ def test_one_that_was_refused_never_ran(tree):
     tree.add(A, {"type": "user", "timestamp": stamp(time.time()), "message": {"content": [
         {"type": "tool_result", "tool_use_id": f"t{tree.count}", "is_error": True, "content": "denied"}]}})
     assert tree.work()[1:] == [f"- {NAMED}: nothing"]
+    file = str(tree.path / "f.txt")     # nor does it explain what somebody else changed while it waited for permission
+    os.utime(file, (time.time() - 30, time.time() - 30))
+    assert lookup.said(tree.home, A, file) == ""
 
 
 @pytest.mark.parametrize("since", ["startedAt", "sessionSince"])
@@ -155,7 +165,8 @@ def test_a_subagent_counts_for_its_session(tree):
     mine = tree.log(B).with_suffix("") / "subagents" / "agent-2.jsonl"
     mine.parent.mkdir(parents=True)
     tree.note(B, "make", "Look around", time.time() - 61, None, log=mine)
-    assert tree.work() == ['- you: "Look around", for 1 min, by a subagent', f'- {NAMED}: "Compile it", for 1 min, by a subagent']
+    waits = " (or it still waits for permission)"
+    assert tree.work() == [f'- you: "Look around", for 1 min, by a subagent{waits}', f'- {NAMED}: "Compile it", for 1 min, by a subagent{waits}']
 
 
 def test_a_closed_session_is_not_listed(tree):
@@ -164,7 +175,7 @@ def test_a_closed_session_is_not_listed(tree):
     assert tree.work() == ["- you: nothing in the background"]
 
 
-@pytest.mark.parametrize("damage", ["no record", "no start", "another process", "no log", "long log"])
+@pytest.mark.parametrize("damage", ["no record", "no start", "another process", "no log", "only a subagent's log", "half a line", "a damaged line", "one id twice", "long log"])
 def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
     tree.begin(A, "Run all tests", 60)
     if damage == "no record":
@@ -175,6 +186,17 @@ def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
         tree.name(A, "Fix the login", 1, pid=2 ** 22 + 1, startedAt=1)
     elif damage == "no log":
         tree.log(A).unlink()
+    elif damage == "only a subagent's log":
+        log = tree.log(A).with_suffix("") / "subagents" / "agent-1.jsonl"
+        log.parent.mkdir(parents=True)
+        tree.note(A, "make", "Compile it", 1000, 1005, log=log)
+        tree.log(A).unlink()
+    elif damage in ("half a line", "a damaged line"):
+        with tree.log(A).open("a") as file:
+            file.write('{"type": "assistant", "message": {"content": [{"type": "tool_use", "na' + "\n" * (damage == "a damaged line"))
+    elif damage == "one id twice":
+        tree.count -= 1
+        tree.note(A, "make", "Compile it", time.time() - 50, None)
     else:
         monkeypatch.setattr(lookup, "LOG_BYTES", 200)
         assert lookup.records(tree.home)[A]
@@ -182,6 +204,55 @@ def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
             lookup.running(tree.home, A, lookup.records(tree.home)[A])
         return
     assert tree.work()[1].endswith(": not known")
+
+
+def test_a_line_that_was_damaged_before_the_session_was_opened_again_does_not_matter(tree):
+    with tree.log(A).open("a") as file:
+        file.write(json.dumps({"timestamp": stamp(1000), "type": "tool_use"}).replace('"tool_use"', '"tool_use" ') + '\n{"tool_use" \n')
+    tree.begin(A, "Run all tests", 60)
+    assert "Run all tests" in tree.work()[1]
+
+
+def alive(tree, sid: str) -> Path:
+    """The file whose time says when this session was last heard of."""
+    return next(p for p in (L.state_root(tree.path) / "live").iterdir() if p.read_text().strip() == sid)
+
+
+def linked(tree) -> Path:
+    other = tree.path.parent / "linked"
+    subprocess.run(["git", "-C", str(tree.path), "worktree", "add", "-q", "-b", "other", str(other)], check=True)
+    return other
+
+
+def test_a_session_in_another_working_tree_of_the_repository_is_not_listed(tree):
+    """Sessions of all working trees of a repository leave their sign of life in one folder."""
+    other, c = linked(tree), "cccccccc-0000-4000-8000-000000000003"
+    tree.name(c, "Elsewhere", 3, pid=os.getpid(), startedAt=time.time() * 1000, cwd=str(other))
+    tree.begin(c, "Deploy it", 60)
+    (L.state_root(tree.path) / "live" / "c").write_text(c)
+    assert "Deploy it" not in "".join(tree.work()) and "cccccccc" not in "".join(tree.work())
+    (tree.home / ".claude/sessions/3.json").unlink()        # and when nothing says where it works, that is said
+    assert "- Claude Code session cccccccc: not known" in tree.work()
+
+
+@pytest.mark.parametrize("started", [0, -10800])
+def test_a_session_nobody_heard_of_for_days_is_found_by_its_process(tree, started):
+    tree.name(A, "Fix the login", 1, pid=os.getpid(), cwd=str(tree.path / "src"), startedAt=(time.time() + started) * 1000)
+    tree.begin(A, "Serve the site", 0)
+    (tree.path / "src").mkdir(exist_ok=True)
+    alive(tree, A).unlink()
+    record = T._state_path(tree.path)
+    data = json.loads(record.read_text())
+    del data["sessions"][A]
+    record.write_text(json.dumps(data))
+    assert ("Serve the site" in "".join(tree.work())) == (started == 0)     # a later process with its number is not it
+
+
+def test_the_processes_are_compared_once_and_not_for_every_session(tree, monkeypatch):
+    seen = []
+    monkeypatch.setattr(others, "_closed", lambda state, procs, real=others._closed: seen.append(1) or real(state, procs))
+    others.running(tree.path, B)
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize("source", ["import time; time.sleep(60)", "raise SystemExit(1)", "print('[]')", "print('{\"session\": 1}')"])
@@ -217,9 +288,11 @@ def test_a_long_list_is_cut_and_says_so(tree):
 
 def test_it_can_be_turned_off_and_stores_nothing(tree, monkeypatch):
     tree.begin(A, "Run all tests", 60)
-    before = {p: p.read_bytes() for p in tree.path.joinpath(".git/masons-mark").rglob("*") if p.is_file()}
-    assert tree.work()
-    assert before == {p: p.read_bytes() for p in tree.path.joinpath(".git/masons-mark").rglob("*") if p.is_file()}
+    def stored() -> dict:
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in L.state_root(tree.path).rglob("*") if p.is_file()}
+    before = stored()
+    assert before and tree.work()
+    assert before == stored()
     monkeypatch.setenv("MASONS_MARK_LABELS", "0")
     assert tree.work() == []
 
@@ -240,10 +313,8 @@ def test_a_command_moved_to_the_background_does_not_explain_a_later_change(tree)
 
 def test_a_session_that_was_quiet_for_a_night_still_has_its_work(tree):
     tree.begin(A, "Run all tests", 60)
-    old, state = time.time() - 9 * 3600, tree.path / ".git/masons-mark"
-    for path in (state / "live").glob("*"):
-        if path.read_text().strip() == A:
-            os.utime(path, (old, old))
+    old = time.time() - 9 * 3600
+    os.utime(alive(tree, A), (old, old))
     record = T._state_path(tree.path)
     data = json.loads(record.read_text())
     data["sessions"][A].update(seen=old, agent=[os.getpid(), T.Processes().start(os.getpid())], host=T._host())
@@ -309,11 +380,20 @@ def test_a_log_is_read_once_for_all_files_of_a_message(tree, monkeypatch, capsys
     assert [json.loads(line)["said"] for line in capsys.readouterr().out.splitlines()] == ["Fix it"] * 3 and len(read) == 1
 
 
+def test_a_log_that_is_too_long_is_not_read_at_all(tree, monkeypatch):
+    file, ago = changed(tree)
+    tree.note(A, "python3 x.py", "Fix it", time.time() - ago - 5, time.time() - ago + 5)
+    monkeypatch.setattr(lookup, "LOG_BYTES", 10)
+    monkeypatch.setattr(lookup, "calls", lambda log: pytest.fail("it was read"))
+    assert lookup.said(tree.home, A, file) == ""
+
+
 def test_a_log_that_grows_past_the_limit_explains_nothing(tree, monkeypatch):
     file, ago = changed(tree)
     tree.note(A, "python3 x.py", "Something else", time.time() - ago - 5, time.time() - ago + 5)
     monkeypatch.setattr(lookup, "LOG_BYTES", tree.log(A).stat().st_size)
     assert lookup.said(tree.home, A, file) == "Something else"
     tree.add(A, {"type": "x"})
-    with pytest.raises(OSError, match="too long"):
-        lookup.said(tree.home, A, file)
+    assert lookup.said(tree.home, A, file) == ""
+    with pytest.raises(OSError, match="too long"):      # also when it grew after its size was looked at
+        lookup.calls(tree.log(A))

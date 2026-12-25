@@ -47,7 +47,7 @@ REWRITE_KINDS = ("amend", "rebase")
 # it reads the repository, stdin or any state (final review, finding 5: `settle --help`
 # recorded the caller as the owner of HEAD, `repair --help` ran recovery).
 COMMAND_HELP = {
-    "status": ("status", "List the other sessions, the files they have open lines in, and the commands that every\nsession is running, this one included."),
+    "status": ("status", "List the other sessions, the files they have open lines in, and the shell commands of every\nsession in this working tree that have not ended (ten each at most)."),
     "claim": ("claim [--from <id-prefix>] [--] <path>...",
               "Take ownership of the unattributed lines (edits no hook saw, such as your own\n"
               "shell edits) in the named files. Every path is checked before any is claimed:\n"

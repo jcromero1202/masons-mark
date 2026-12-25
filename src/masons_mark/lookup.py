@@ -2,14 +2,15 @@
 
 Reads, and writes nothing: the names Claude Code keeps of its open sessions, and the session's own log,
 which has every command with the description the agent gave it and the time it ran. Whoever asks waits
-two seconds at most and then does without, so a folder that hangs, a log that is damaged or a format
+two seconds at most (six for "running") and then does without, so a folder that hangs, a log that is damaged or a format
 that changes costs a few words of a message and nothing else.
 
 Question, on stdin: {"sessions": [id], "changes": [[id, file]]}. Answer, one JSON line each as soon as it is
 known: {"session": id, "agent": "Claude Code", "name": "..."} and {"change": n, "said": "..."}.
-Or {"open": true}: every session of Claude Code that is open, with its name and whether that is "derived" (made up).
+Or {"open": true}: every session of Claude Code that is open, with its name, whether that is "derived" (made up), its folder "cwd", its
+process "pid" and when that "started".
 Or {"running": [id]}: {"session": id, "running": [{"why", "from", "behind", "sub"}]}, the shell commands that have not ended, or null
-if that is not known.
+if that is not known. "behind": Claude Code confirmed that it runs in the background.
 """
 
 from __future__ import annotations
@@ -90,12 +91,13 @@ def notice(entry: dict) -> str:
     return match[1] if match else ""
 
 
-def calls(log: Path) -> list[dict]:
+def calls(log: Path, damaged: list[float] | None = None) -> list[dict]:
     """The tool calls in this log: from when to when each ran, and for a shell command what it was for. One whose end
     is not in the log counts as running ever since.
     A call that starts a subagent is left out; what that does is in a log of its own.
+    `damaged` gets the time of every line that cannot be read, also of a last one that is still being written.
     OSError if the log is longer than LOG_BYTES, also when it grows past that while it is read."""
-    most = LOG_BYTES
+    most, at = LOG_BYTES, 0.0
     found: dict[str, dict] = {}
     tasks: dict[str, dict] = {}     # the calls in the background, by the id Claude Code gave them
 
@@ -108,10 +110,17 @@ def calls(log: Path) -> list[dict]:
             most -= len(line)
             if most < 0:
                 raise OSError("the log is too long")
+            if damaged is not None and not line.endswith(b"\n"):
+                damaged.append(os.fstat(file.fileno()).st_mtime)
             if b'"tool_use"' not in line and b'"tool_result"' not in line and b"<task-notification>" not in line:
                 continue
             try:
                 entry = json.loads(line)
+            except (ValueError, RecursionError):
+                if damaged is not None:
+                    damaged.append(at)
+                continue
+            try:
                 at = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
                 over(found.get(notice(entry)), at)
                 if entry.get("type") not in ("assistant", "user"):
@@ -123,7 +132,7 @@ def calls(log: Path) -> list[dict]:
                             found[part["id"]].update(to=math.inf, why=None, twice=True)
                         else:
                             shell = part["name"] == "Bash"
-                            found[part["id"]] = {"from": at, "to": math.inf, "shell": shell, "twice": False,
+                            found[part["id"]] = {"from": at, "to": math.inf, "shell": shell, "twice": False, "sure": False,
                                                  "why": given.get("description") if shell else None,
                                                  "behind": bool(given.get("run_in_background")),
                                                  "stops": given.get("task_id") if part["name"] == "TaskStop" else None}
@@ -133,9 +142,11 @@ def calls(log: Path) -> list[dict]:
                             continue
                         task = told.get("backgroundTaskId") if isinstance(told, dict) else None
                         if isinstance(task, str):   # also one that was moved to the background when it had begun
-                            call["behind"], tasks[task] = True, call
+                            call["behind"], call["sure"], tasks[task] = True, True, call
                         elif isinstance(call["stops"], str) and not part.get("is_error"):
                             over(tasks.get(call["stops"]), at)
+                        elif call["behind"] and part.get("is_error"):
+                            call["why"] = None      # it never began, so it explains nothing
                         if not call["behind"] or part.get("is_error"):  # one in the background goes on after its answer, unless it never began
                             over(call, at)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -147,15 +158,25 @@ def running(home: Path, sid: str, record: dict) -> list[dict] | None:
     """The shell commands of this session, its subagents included, that have not ended. None if that is not known.
     What began before the session's present process did, or before the session was opened in it, went with the last one."""
     began = [record.get("startedAt"), record.get("sessionSince") or 0]
-    all_logs = logs(home, sid)
-    if not all_logs or not all(isinstance(at, (int, float)) for at in began) or not is_running(record.get("pid")):
+    all_logs, damaged = logs(home, sid), []
+    if not any(log.stem == sid for log in all_logs) or not all(isinstance(at, (int, float)) for at in began) or not is_running(record.get("pid")):
         return None
-    return [{"why": c["why"][:TEXT] if isinstance(c["why"], str) else "", "from": c["from"], "behind": c["behind"], "sub": log.parent.name == "subagents"}
-            for log in all_logs for c in calls(log) if c["shell"] and not c["twice"] and c["to"] == math.inf and c["from"] >= max(began) / 1000]
+    left = [(log, c) for log in all_logs for c in calls(log, damaged) if c["shell"] and c["to"] == math.inf and c["from"] >= max(began) / 1000]
+    if any(c["twice"] for _, c in left) or any(at >= max(began) / 1000 for at in damaged):
+        return None
+    return [{"why": c["why"][:TEXT] if isinstance(c["why"], str) else "", "from": c["from"], "behind": c["sure"],
+             "sub": log.parent.name == "subagents"} for log, c in left]
 
 
 def history(home: Path, sid: str) -> list[dict]:
-    return [c for log in logs(home, sid) for c in calls(log)]
+    """Every call of this session; none at all if one of its logs is too long or cannot be read."""
+    try:
+        all_logs = logs(home, sid)
+        if any(log.stat().st_size > LOG_BYTES for log in all_logs):     # known before anything is read
+            return []
+        return [c for log in all_logs for c in calls(log)]
+    except OSError:
+        return []
 
 
 def said(home: Path, sid: str, file: str, read: Callable[[Path, str], list[dict]] = history) -> str:
@@ -176,7 +197,8 @@ def main() -> None:
     if asked.get("open"):
         for sid, data in known.items():
             if is_running(data.get("pid")):
-                tell({"session": sid, "name": data["name"], "derived": data.get("nameSource") == "derived"})
+                tell({"session": sid, "name": data["name"], "derived": data.get("nameSource") == "derived",
+                      "cwd": data.get("cwd"), "pid": data.get("pid"), "started": data.get("startedAt")})
         return
     if "running" in asked:
         for sid in asked["running"]:

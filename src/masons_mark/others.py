@@ -90,35 +90,59 @@ def _for(secs: float) -> str:
     return f"{max(0, int(secs))} s" if not mins else f"{mins} min" if mins < 120 else f"{mins // 60} h {mins % 60} min"
 
 
+def _works_in(repo: Path, folder: object) -> bool:
+    """Whether this folder is in this working tree, and not in another one that lies inside it."""
+    return isinstance(folder, str) and Path(folder).is_relative_to(repo) and L.repo_of(Path(folder)) == repo
+
+
+def _is_its_process(procs: T.Processes, s: dict) -> bool:
+    """Whether the process with the number in this record is the one that wrote it, and not a later one."""
+    return procs.known and isinstance(s["pid"], int) and isinstance(s["started"], (int, float)) and (
+        0 < procs.start(s["pid"]) <= s["started"] / 1000 + T.START_SLACK_SECS)
+
+
 def running(repo: Path, me: str) -> str:
     """The commands that this session and the other open ones in this working tree are running, for `masons-mark status`.
 
     Of `me` only those in the background and those of its subagents: what it does itself it knows, and one of them is this
-    question. A session whose log cannot be read is said to be "not known", never left out as if it did nothing."""
+    question. A session whose log cannot be read, or of which nothing says that it works in this very working tree, is said to
+    be "not known", never left out as if it did nothing."""
     if words.is_off():
         return ""
     now, ttl = time.time(), L.live_ttl()
     seen = {sid: at for sid, at in L._live_sessions(repo).items() if now - at <= ttl}
+    procs, here, closed = T.Processes(), {me}, set()
     if T.active(repo) and not T.is_off():
-        state, procs = T._load(T._state_path(repo)), T.Processes()
+        state = T._load(T._state_path(repo))
+        closed = _closed(state, procs)
+        here |= set(state["sessions"])
         for sid, s in state["sessions"].items():    # one that is quiet for a night still has its work, if its agent is there
             if procs.known and s.get("agent") and s.get("host") == T._host() and procs.alive(s["agent"]):
                 seen.setdefault(sid, s.get("seen", 0))
-        seen = {sid: at for sid, at in seen.items() if sid not in _closed(state, procs)}
+    for s in words.open_sessions():     # quiet for longer than that, or in another working tree of this repository
+        if _works_in(repo, s["cwd"]):
+            if _is_its_process(procs, s):
+                here.add(s["session"])
+                seen.setdefault(s["session"], 0)
+        elif s["session"] not in here:
+            seen.pop(s["session"], None)
+    seen = {sid: at for sid, at in seen.items() if sid not in closed}
     sids = [me] * bool(me) + sorted(set(seen) - {me}, key=lambda sid: -seen[sid])
     if not sids:
         return ""
     # Names are put in here and not over the whole text: a description may speak about a session too.
     called = dict(zip(sids, words.dress("\n".join(map(L.session_label, sids))).split("\n"), strict=True))
     rows = []
-    for sid, found in words.running(sids).items():
-        who = "you" if sid == me else called[sid]
+    asked = words.running([sid for sid in sids if sid in here])
+    for sid in sids:
+        who, found = "you" if sid == me else called[sid], asked.get(sid)
         if found is None:
             rows.append(f"- {who}: not known")
             continue
         found = sorted((c for c in found if sid != me or c["behind"] or c["sub"]), key=lambda c: c["from"])
         rows += [f"- {who}: " + (f'"{c["why"]}"' if c["why"] else "a command without a description") + f", for {_for(now - c['from'])}"
-                 + (", in the background" if c["behind"] else "") + (", by a subagent" if c["sub"] else "") for c in found[:ROWS]]
+                 + (", in the background" if c["behind"] else "") + (", by a subagent" if c["sub"] else "")
+                 + ("" if c["behind"] else " (or it still waits for permission)") for c in found[:ROWS]]
         if len(found) > ROWS:
             rows.append(f"- {who}: and {len(found) - ROWS} more")
         if not found:

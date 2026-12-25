@@ -12,8 +12,8 @@ the records are as in 0.3.0, and the files that decide it are unchanged. There i
 ### Added
 
 - `masons-mark status` lists the shell commands that have not ended, of the session that asks and of every other open Claude Code session in
-  the working tree: what each is for, for how long it has run, and whether it runs in the background or in a subagent. A session
-  about which this cannot be known is said to be `not known`. It is read from Claude Code's own logs when you ask, and nothing is stored.
+  the working tree: what each is for, for how long it has run, and whether it runs in the background or in a subagent. The log does not say when a person
+  gives permission, so a command that nothing was heard of yet is shown with that remark. A session about which this cannot be known is said to be `not known`. It is read from Claude Code's own logs when you ask, and nothing is stored.
   `MASONS_MARK_LABELS=0` leaves it out.
 
 ### Changed

@@ -67,8 +67,8 @@ PASS: two sessions, one file, two clean commits, and turns in the shell.
 ## Install
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.3.0
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.3.0
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.4.0
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.4.0
 cd your-repo
 masons-mark install
 ```
@@ -283,10 +283,12 @@ Commands that have not ended (this does not say whether they get anywhere):
 or `No other session is live or owns uncommitted lines in this working tree.` The turns are listed only when there are any. The format
 may change between releases; do not parse it.
 
-The last part answers "is that still running, and is it still needed?" It lists the shell commands that Claude Code's own log shows as begun and not ended, with the
-description the agent gave them, for every open session in the working tree and its subagents. Of the session that asks, it lists the commands in the
-background. It decides nothing and stores nothing. `not known` means that the log or the record of the session could not be read, or that it is
-no Claude Code session. A process that an ended command left running (`nohup`, `&`) and a `Monitor` are not listed, and the
+The last part helps to answer "is that still running, and is it still needed?" It lists the shell commands that Claude Code's own log shows as begun and not ended, with the
+description the agent gave them, for every open session in the working tree and its subagents, ten for each session at most. Of the session that
+asks, it lists the commands in the background and those of its subagents. The log does not say when somebody gives permission, so a command that
+nothing was heard of yet is shown with "(or it still waits for permission)". It decides nothing and stores nothing. `not known` means that the log
+or the record of the session could not be read in full, that nothing says whether it works in this working tree or in another one of the repository, or
+that it is no Claude Code session. A process that an ended command left running (`nohup`, `&`) and a `Monitor` are not listed, and the
 command of a subagent that was broken off can stay in the list until the session closes. `MASONS_MARK_LABELS=0` leaves this part out.
 
 ### Who else is here
