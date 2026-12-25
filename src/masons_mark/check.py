@@ -214,6 +214,10 @@ def _own_records(repo: Path, folder: str) -> dict[Path, tuple[int, int, int] | N
     return seen
 
 
+def _live(repo: Path, files: list[str]) -> set[str]:
+    return {sid for sid in L.open_files(repo, files) if L.is_live(repo, sid)}
+
+
 def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, str, list[str]]:
     lock = C._lock(repo)
     if lock is None:
@@ -226,8 +230,9 @@ def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, s
                 seen = _own_records(repo, folder)
                 with _variable("MASONS_MARK_STATE_DIR", folder):
                     head, tree, files = _tree(repo, opts, paths, me, os.path.join(folder, "index"))
+                    live = _live(repo, files)
                 # An edit of another session that was reported after the copy was made is in the file, and nobody's in the copy.
-                if all(_sign(path) == seen.get(path) for path in (T._state_path(repo), *(L._record_path(repo, rel) for rel in files))):
+                if live == _live(repo, files) and all(_sign(path) == seen.get(path) for path in (T._state_path(repo), *(L._record_path(repo, rel) for rel in files))):
                     return head, tree, files
         raise NotChecked("other sessions kept changing these files. Run the check again")
     finally:
@@ -305,7 +310,8 @@ def _ignored(repo: Path, rel: str) -> bool:
 
 def _active(env: dict[str, str]) -> list[str]:
     """The Python environments that are active in this shell: those on the PATH, and those that are named."""
-    on_path = [os.path.dirname(p) for p in env.get("PATH", "").split(os.pathsep) if os.path.basename(p.rstrip(os.sep)) == "bin" and P.is_environment(os.path.dirname(p))]
+    entries = [os.path.normpath(p) for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p)]
+    on_path = [os.path.dirname(p) for p in entries if os.path.basename(p) == "bin" and P.is_environment(os.path.dirname(p))]
     named = [env[k] for k in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT") if os.path.isabs(env.get(k, "")) and P.is_environment(env[k])]
     return list(dict.fromkeys(os.path.normpath(e) for e in [*on_path, *named]))
 
@@ -332,8 +338,8 @@ def _take(repo: Path, folder: str, copy: Path, extras: list[str], files: list[st
             raise NotChecked(f"--with {rel}: there is no such file or folder")
         if os.path.lexists(copy / rel):
             raise NotChecked(f"--with {rel}: it is part of the commit, so the copy has it. Name only what git ignores")
-        if not P.is_environment(repo / rel) and os.path.basename(rel) != "node_modules":
-            real = os.path.realpath(repo / rel)     # a link that git ignores can lead to a file that it does not
+        real = os.path.realpath(repo / rel)         # a link that git ignores can lead to a file that it does not
+        if not P.is_environment(real) and not (os.path.isdir(real) and os.path.basename(real) == "node_modules"):
             names = {rel, *([os.path.relpath(real, shared)] if P.inside(real, shared) else [])}
             listed = C._git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *sorted(names))
             if listed.returncode != 0 or listed.stdout:

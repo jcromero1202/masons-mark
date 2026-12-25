@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -166,9 +167,10 @@ def _write(path: Path, data: bytes, environment: str) -> None:
     if not inside(os.path.realpath(path.parent), os.path.realpath(environment)):
         raise RuntimeError(f"{path.parent} is a link that leads out of the environment")
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
-    new = path.with_name(path.name + ".new")
-    new.write_bytes(data)
-    new.chmod(mode)
+    handle, new = tempfile.mkstemp(dir=path.parent)     # a name that nothing has
+    with open(handle, "wb") as file:
+        file.write(data)
+    os.chmod(new, mode)
     os.replace(new, path)
 
 

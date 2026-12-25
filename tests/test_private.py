@@ -93,13 +93,17 @@ def test_the_named_environment_goes_before_the_active_one(shop, tmp_path):
     assert done.returncode == OK, done.stderr
 
 
-def test_an_install_in_an_active_environment_elsewhere_stays_in_the_copy(shop, tmp_path):
+@pytest.mark.parametrize("how", ["active", "on the path", "on the path with a slash", "in a variable"])
+def test_an_install_in_an_active_environment_elsewhere_stays_in_the_copy(shop, tmp_path, how):
     """Also when nothing in it leads to this folder yet: the first `pip install -e .` would do that."""
     another = tmp_path / "another"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(another)], check=True)
     before = files(another)
     where = "$(python -c 'import site; print(site.getsitepackages()[0])')"
-    done = run(shop, f'echo "$PWD/src" > {where}/demo.pth && echo x > {where}/new.py && echo x > "$VIRTUAL_ENV/bin/new" && python use.py', env=active(another))
+    done = run(shop, f'echo "$PWD/src" > {where}/demo.pth && echo x > {where}/new.py && echo x > "$(dirname "$(command -v python)")/new" && python use.py',
+               env={"active": active(another), "in a variable": {**active(another), "PATH": f"{another}/bin/../bin{os.pathsep}{os.environ['PATH']}"},
+                    "on the path": {"PATH": f"{another}/bin{os.pathsep}{os.environ['PATH']}", "VIRTUAL_ENV": ""},
+                    "on the path with a slash": {"PATH": f"{another}/bin/{os.pathsep}{os.environ['PATH']}", "VIRTUAL_ENV": ""}}[how])
     assert done.returncode == OK, done.stderr
     assert files(another) == before
 
@@ -131,6 +135,10 @@ def test_what_an_environment_links_to_is_not_written(shop, tmp_path, linked):
             target = cache / name.replace("/", "-")
             (where / name).rename(target)
             (where / name).symlink_to(target)
+    for name in ("demo.pth", "_masons_mark_watch.py"):      # what a file is called while it is written must not be somebody's either
+        for end in (".new", ".tmp"):
+            (cache / ("of-others" + name + end)).write_text("theirs\n")
+            (where / (name + end)).symlink_to(cache / ("of-others" + name + end))
     before = files(cache)
     done = run(shop, "python use.py", "--with", ".venv")
     assert done.returncode == (NOT if linked == "folder" else OK), done.stderr
@@ -152,6 +160,10 @@ def test_an_ignored_link_to_a_file_that_git_does_not_ignore_cannot_come_along(sh
     (shop / "build").symlink_to("helper.py")
     done = run(shop, "true", "--with", "build")
     assert done.returncode == NOT and "helper.py" in done.stderr
+    (shop / "node_modules").symlink_to("helper.py")
+    done = run(shop, "true", "--with", "node_modules")
+    assert done.returncode == NOT and "helper.py" in done.stderr
+    (shop / "node_modules").unlink()
     (shop / "node_modules").mkdir()
     (shop / "build").unlink()
     (shop / "build").symlink_to("node_modules")
@@ -309,7 +321,7 @@ def test_a_changed_list_of_packages_is_mentioned(shop, name, who):
     edit(shop, who, "one\n", "two\n", name)
     done = mm(shop, "check", "--with", ".venv", "--run", "true", "--", "use.py", *([name] if who == A else []), env=as_session(A))
     assert done.returncode == OK and (f"{name} has uncommitted changes" in done.stderr) == (name != "notes.txt"), done.stderr
-    nothing_active = {"PATH": f"{Path(shutil.which('git')).parent}:/usr/bin:/bin", "VIRTUAL_ENV": ""}
+    nothing_active = {"PATH": f"{Path(shutil.which('git')).parent}:/usr/bin:/bin", "VIRTUAL_ENV": "", "UV_PROJECT_ENVIRONMENT": ""}
     assert "installed now" not in run(shop, "true", env=nothing_active).stderr
 
 

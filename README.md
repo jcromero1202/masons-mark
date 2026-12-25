@@ -334,8 +334,7 @@ commit, so a command that looks at `git diff --cached` works too.
   A virtual environment that is already active in your shell comes along by itself. It takes about a second for a large one, because its files are linked.
   Any other folder that you name is copied in full.
 - **Your own package is the one of the copy.** One installed with `pip install -e .`, or a workspace package in `node_modules`, normally leads back to the shared
-  folder, where the tests would meet everybody's lines. And when the command installs something, it does so in the copy's environment and not in yours, as long as
-  you use a virtual environment.
+  folder, where the tests would meet everybody's lines. And with a virtual environment, what the command installs goes into the copy's and not into yours.
 - **The full path of the shared folder means the copy,** in the command and in the variables it gets. So `/home/me/shop/.venv/bin/pytest` works too.
 - **It says when it cannot answer.** If Python opens a file of the shared folder all the same, the result is `NOT CHECKED` with the names of the files.
 - The command starts in the top folder of the copy, wherever you are. It runs through `bash`, and a pipe fails when any part of it does, so `pytest | tail -1`

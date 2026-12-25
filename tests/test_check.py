@@ -599,19 +599,24 @@ def test_a_check_leaves_no_trace_in_the_records(repo, isolated):
     assert records() == before
 
 
-@pytest.mark.parametrize("times, code, record", [(1, OK, ""), (99, NOT, "lines"), (99, NOT, "turns")])
+@pytest.mark.parametrize("times, code, record", [(1, OK, ""), (1, OK, "back"), (99, NOT, "lines"), (99, NOT, "turns")])
 def test_an_edit_that_is_reported_while_it_looks_is_not_nobodys(repo, monkeypatch, capfd, times, code, record):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     monkeypatch.chdir(repo)
     monkeypatch.setenv("MASONS_MARK_SESSION", A)
     real, state, done = check._own_records, os.environ["MASONS_MARK_STATE_DIR"], []
+    if record == "back":                            # after a day B is no longer live, and comes back
+        edit(repo, B, "line 15\n", "line 15 of B\n")
+        os.utime(L.state_root(repo) / "live" / L._digest(B), (1, 1))
 
     def copied(*args):
         seen = real(*args)
         if len(done) < times:
             assert os.environ["MASONS_MARK_STATE_DIR"] == state
             done.append(1)
-            if times == 1:
+            if record == "back":
+                L.touch_live(repo, B)
+            elif times == 1:
                 edit(repo, B, "line 15\n", "line 15 of B\n")
             elif record == "lines":
                 os.utime(L._record_path(repo, "f.txt"))
