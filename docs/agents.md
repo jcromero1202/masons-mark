@@ -164,6 +164,7 @@ so it is only accurate when no other session ran a script on the same file.
 
 ```sh
 masons-mark status                            # optional: who else is here, and what is still running
+masons-mark check --run "<tests>" -- <paths>  # optional: test exactly what the commit would contain
 masons-mark commit -m "<message>" -- <paths>  # never git add -A, never --amend
 git push                                      # a separate step
 ```

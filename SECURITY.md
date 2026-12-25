@@ -77,6 +77,11 @@ characters, and stand between quotes. `MASONS_MARK_LABELS=0` stops all of this.
 list the commands that have not ended with their descriptions. It finds those sessions by the folder and the process number that
 Claude Code wrote down for each, and by the process list. Asking where the sessions work and reading their logs take six seconds each at most. It prints the commands and stores nothing.
 
+`masons-mark check` runs the command you give it, with your rights and your environment, in a copy of the committable files in the folder for temporary
+files (mode 0700). The copy is a place to test, not a sandbox: the command can reach everything that you can. The copy is deleted at the end, also after
+a stop; it stays when the process is killed with `SIGKILL`. While the command runs, a list of the files of the shared folder that Python
+opened is kept beside the copy, and is deleted with it.
+
 For the notes about other sessions, `turns/` also holds one small file per session with the ids of the sessions it was told
 about. To check a message between sessions, the hook reads its text and its reader's name, and compares them with session ids, session
 names and commit ids. The text is not stored.

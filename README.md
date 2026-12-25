@@ -11,25 +11,24 @@ whoever commits first can ship the other's half-finished lines.
 
 <p align="center"><a href="https://cdn.jsdelivr.net/gh/jcromero1202/masons-mark@2b3124d474c225594739fba64c8f31bdbec94e15/docs/masons-mark.mp4"><img src="docs/masons-mark.gif" width="860" alt="A short animation in two parts. File edits: Claude Code and Codex change the same file, a plain git commit that would take both is refused, and each then commits only its own line. Shell commands: Claude Code changes a file with sed, Codex's sed on the same file is stopped before it runs, and after Claude Code commits, Codex is told it is its turn."></a></p>
 
-Agents change files in two ways, and Mason's Mark covers both:
+It does four things:
 
-- **File edits.** Every line is recorded with the session that wrote it. Two agents can change one
+- **Keeps edits apart.** Every line is recorded with the session that wrote it. Two agents can change one
   file, and each commits only its own lines.
-- **Shell commands** such as `sed`, formatters and scripts (new in 0.2.0). Nothing shows who wrote those
-  lines, so agents take turns: the first one has the file until it commits, and the next is told when it can go.
-
-On top of that comes **session awareness** (new in 0.3.0): agents know who else works here. A refusal says which session has the file and
-what it was doing, a session hears when another one opens or closes and which files it left unfinished, and a message between sessions is
-stopped when its text or the name on it shows that it would reach the wrong one. `masons-mark status` lists what every session is still running, since when and
-what for (new in 0.4.0).
+- **Lets shell commands take turns.** Nothing shows who wrote the lines of a `sed`, a formatter or a script. So the first
+  session to change a file that way has it until it commits, and the next is told when it can go.
+- **Checks what you are about to commit.** Your tests pass in the shared folder, but is that because of a line that another agent has
+  not committed? `masons-mark check` runs them on exactly what your commit would contain.
+- **Says who else is here.** A refusal names the session that has the file and what it was doing. `masons-mark status` lists who works
+  here, in which files, and which commands are still running.
 
 A commit that would carry someone else's work is refused, with whose it is and what to do next. It is all
 Python's standard library and git hooks: no server, no network, no worktree per agent.
 
 **[Try the demo](#60-second-demo)** · [Install](#install) · [How it works](#how-it-works) · [How it is tested](#how-it-is-tested) · [Full video, 42 seconds](https://cdn.jsdelivr.net/gh/jcromero1202/masons-mark@2b3124d474c225594739fba64c8f31bdbec94e15/docs/masons-mark.mp4)
 
-> Tracking file edits is in daily use on a busy shared repository. Turns are new. Neither can see everything, so read
-> the [known limits](#known-limits) before you rely on it.
+> In daily use on one busy shared repository. It cannot see everything, so read the [known limits](#known-limits) before you
+> rely on it. macOS and Linux; no Windows yet.
 
 ## 60-second demo
 
@@ -40,7 +39,8 @@ examples/demo.sh
 
 The script creates a throwaway repository and plays two sessions in it, through the real hooks. They
 edit the same file, a plain commit is refused, and each commits only its own line. Then both reach for
-one file in the shell, and the second one has to wait. It ends with `PASS` or `FAIL`. Abridged output:
+one file in the shell, and the second one has to wait. At last a test passes in the shared folder and fails on what the commit would
+contain. It ends with `PASS` or `FAIL`. Abridged output:
 
 ```
 == Alpha tries a plain 'git add + git commit': the pre-commit guard refuses
@@ -61,55 +61,57 @@ still uncommitted in the working tree:
   masons-mark: committed bb4ebc5 on main.
   masons-mark: committed 332737d on main.
 
-PASS: two sessions, one file, two clean commits, and turns in the shell.
+== Alpha uses a function that beta has not committed yet. The test passes in the shared folder
+  passed here
+
+== Alpha checks what its commit would contain: there it fails, so alpha waits for beta
+  NameError: name 'shout' is not defined
+  masons-mark check: FAILED (exit 1) on what this commit would contain. Nothing was committed.
+  masons-mark: committed 91c0f5e on main.
+  PASSED on what this commit would contain
+  masons-mark: committed c2d7a18 on main.
+
+PASS: two sessions, one file, clean commits, turns in the shell, and a check that told the truth.
 ```
 
 ## Install
 
+You need Python 3.10 or later, git, and `pipx` or `uv`. Three steps, about five minutes.
+
+**1. The tool**
+
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.4.0
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.4.0
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.5.0
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.5.0
+```
+
+**2. The git hooks**, once per repository
+
+```sh
 cd your-repo
 masons-mark install
 ```
 
-Pin a release tag as above rather than installing whatever `main` holds today.
+It never overwrites a hook you already have: it prints the lines to add to it instead ([details](#hook-files)).
 
-`install` writes `.git/hooks/pre-commit`, `post-commit` and `post-rewrite`. It will not
-overwrite a hook it did not write; it prints the lines to add to your existing hook
-instead (or use `--force`, which keeps your old hook as `<name>.masons-mark-backup`).
-Each shim records its own hash, so a shim you have edited (a local check appended,
-say) is not overwritten by a reinstall either: `--force` keeps it as
-`<name>.masons-mark-modified`. Copy your additions into the new shim. This needs the
-shim's hash line: a shim whose hash line was removed or replaced reads like a hook written
-by 0.1.0, which has no hash, so it is never judged: `install` and `uninstall` keep it as
-`<name>.masons-mark-0.1.0` and leave it in place if that name is taken.
-It also refuses to write into a `core.hooksPath` directory outside the repository,
-because that would change every repository using it.
+**3. Your agents.** They have to say what they change, before and after each edit and command.
 
-Then wire up your agent. For Claude Code, merge
-[`examples/claude-code-settings.json`](examples/claude-code-settings.json) into
-`.claude/settings.json`. For Codex, merge
-[`examples/codex-hooks.json`](examples/codex-hooks.json) into `.codex/hooks.json`. For
-other agents, see [docs/agents.md](docs/agents.md). **Upgrading from 0.1.x:** the git hooks stay as they are,
-but the agent settings changed. Merge the example again, or shell edits get no turns. A headless run (`claude -p`) needs its
-identity set before it starts, because an allow rule does not match a command that begins
-with a variable assignment:
+- **Claude Code:** merge [`examples/claude-code-settings.json`](examples/claude-code-settings.json) into `.claude/settings.json` (no such
+  file yet? copy it there), and start new sessions.
+- **Codex:** merge [`examples/codex-hooks.json`](examples/codex-hooks.json) into `.codex/hooks.json`.
+- **Others, and headless runs (`claude -p`):** see [docs/agents.md](docs/agents.md).
 
-```sh
-export MASONS_MARK_SESSION="nightly-docs-$(python3 -c 'import uuid; print(uuid.uuid4())')"   # unique per run
-claude -p "..." --allowedTools "Edit,Write,MultiEdit,Bash(masons-mark commit *),Bash(masons-mark status)"
+Then tell them how to commit. Put this in the file they read first (`CLAUDE.md`, `AGENTS.md`):
+
+```
+Several agents work in this folder at once. Commit with `masons-mark commit -m "..." -- <the paths you changed>`.
+When it refuses, do what the message says. Never use `git add -A`, `git stash` or `--no-verify` here.
 ```
 
-[docs/agents.md](docs/agents.md#headless-runs-claude--p) has the full setup and what to do
-when a command is denied.
+**Does it work?** Ask an agent to change a file, do not commit, and run `masons-mark status` in another terminal. It shows the session and
+the file. If it says that no other session is live, step 3 is not in place yet.
 
-To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
-hook they replaced. A shim you edited stays in place, named, and the command exits 1. A
-hook written by 0.1.0 (or a shim without its hash line) cannot be judged: it is moved,
-byte for byte, to `<hook>.masons-mark-0.1.0` instead, unless that name is taken. If the hooks live in a directory outside the repository (a shared
-`core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` and `masons-mark message-hook` entries from your agent settings,
-and, if you want the records gone too, the directory `uninstall` names.
+Later: [upgrading](#upgrading-and-removing) and [removing it](#upgrading-and-removing).
 
 ## The problem
 
@@ -227,6 +229,7 @@ establish whose lines are whose, it commits nothing and tells you why.
 
 ```sh
 masons-mark status                          # who else is working here, in which files, and what is still running
+masons-mark check --run "pytest -q" -- src/parser.py tests/test_parser.py    # test what the next line would commit
 masons-mark commit -m "Fix the parser" -- src/parser.py tests/test_parser.py
 masons-mark commit -F msg.txt -- src/       # a directory covers the files under it
 masons-mark claim src/parser.py             # "the unattributed lines here are mine"
@@ -291,6 +294,31 @@ or the record of the session could not be read in full, that nothing says whethe
 that it is no Claude Code session. A process that an ended command left running (`nohup`, `&`) and a `Monitor` are not listed, and the
 command of a subagent that was broken off can stay in the list until the session closes. `MASONS_MARK_LABELS=0` leaves this part out.
 
+### Check what you are about to commit
+
+In a shared folder, green tests can depend on a line that another agent has not committed, and red ones can be somebody else's fault. Both also
+happen when you forget to name a file. So ask about the commit itself:
+
+```
+$ masons-mark check --run "python -m pytest -q" -- src/parser.py
+masons-mark check: 1 file(s) on top of 4be1c02a, in a clean copy: python -m pytest -q
+E   ImportError: cannot import name 'tokens' from 'lexer'
+masons-mark check: FAILED (exit 1) on what this commit would contain. Nothing was committed.
+```
+
+It builds the tree that `masons-mark commit` would record for these paths, with your lines only, puts it in a clean copy outside the
+repository, runs the command there through `sh`, and deletes the copy. Nothing in the shared folder changes, and others can commit while
+it runs. In the copy the change is staged on top of the last commit, so a command that looks at `git diff --cached` works too.
+
+- **What git ignores is not in the copy.** `--link .venv`, `--link node_modules` or `--link .env` puts a link to it there. An environment that is
+  active in your shell works without a link.
+- **It knows when the answer would be wrong.** A Python package installed with `pip install -e .` points to the shared folder, so a plain copy would still
+  test everybody's lines. Python started by the command is sent to the copy instead. If it opens a file of the shared folder all the same, the
+  result is `NOT CHECKED` with the names of the files, never a pass.
+- `--timeout <seconds>` stops a command that hangs. What the command started ends with it, unless it left the process group on purpose (`setsid`).
+
+Exit codes: `0` the command succeeded, `1` it failed, `2` usage error, `3` not checked and the text says why, `5` this commit would be refused.
+
 ### Who else is here
 
 Sessions come and go, and the others should know. After a command or an edit, a session is told once which other sessions
@@ -305,6 +333,31 @@ open sessions have that name, when Claude Code made the name up (it looks like a
 another session's id or commit. To send it anyway, the agent puts the reader's session id in the message, or with a name that several have,
 the `[ref]` that Claude Code lists behind it. This needs the `PreToolUse` entry for `SendMessage`, as in `examples/claude-code-settings.json`. `MASONS_MARK_NOTES=0` turns the notes and this check off; the check
 needs the names, so `MASONS_MARK_LABELS=0` turns it off too.
+
+### Hook files
+
+`install` writes `.git/hooks/pre-commit`, `post-commit` and `post-rewrite`. A hook it did not write stays as it is, unless you use
+`--force`, which keeps your old hook as `<name>.masons-mark-backup`.
+Each shim records its own hash, so a shim you have edited (a local check appended,
+say) is not overwritten by a reinstall either: `--force` keeps it as
+`<name>.masons-mark-modified`. Copy your additions into the new shim. This needs the
+shim's hash line: a shim whose hash line was removed or replaced reads like a hook written
+by 0.1.0, which has no hash, so it is never judged: `install` and `uninstall` keep it as
+`<name>.masons-mark-0.1.0` and leave it in place if that name is taken.
+It also refuses to write into a `core.hooksPath` directory outside the repository,
+because that would change every repository using it.
+
+### Upgrading and removing
+
+To upgrade, install the new tag. From 0.3.0 or later there is nothing else to do. From an older release, merge the agent settings again:
+without them shell edits get no turns (0.1.x) and messages between sessions are not checked (0.2.0). The git hooks stay as they are.
+
+To remove it: `masons-mark uninstall` deletes the hook shims it wrote and puts back any
+hook they replaced. A shim you edited stays in place, named, and the command exits 1. A
+hook written by 0.1.0 (or a shim without its hash line) cannot be judged: it is moved,
+byte for byte, to `<hook>.masons-mark-0.1.0` instead, unless that name is taken. If the hooks live in a directory outside the repository (a shared
+`core.hooksPath`), it changes nothing unless you add `--force`. Then delete the `masons-mark hook` and `masons-mark message-hook` entries from your agent settings,
+and, if you want the records gone too, the directory `uninstall` names.
 
 ## Configuration
 
@@ -338,6 +391,10 @@ where it can.
   session and is known. They cannot when turns are off or not wired up for one of the
   sessions, when the change was made by a program no hook sees, when its session has ended, or in
   the cases below.
+- **`check` watches Python, and nothing else.** A command that reads or writes the shared folder by its full path in another language, or in
+  Python started with `-I`, `-E` or `-S`, is not noticed. The same goes for a tool that looks for its files from a linked folder. The commit hooks do not run, so a
+  hook that changes the commit is not part of the check. Submodules are empty in the copy. Files that Git LFS or another filter fetches need
+  that filter's own settings.
 - **Turns read a command's text to stop it, and that is a heuristic.** A command that hides which
   file it writes is not stopped; the change is found afterwards. And a name counts for more than
   a possibility: if your command names a file while another session's command writes the

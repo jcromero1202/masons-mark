@@ -4,6 +4,23 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-25
+
+Check what you are about to commit. Which change is refused, what a commit takes, the hooks and the records are as in 0.4.0, and the files that
+decide it are unchanged. There is nothing to install again.
+
+### Added
+
+- `masons-mark check --run '<command>' -- <paths>` runs a command on exactly what `masons-mark commit` would record for these paths: the last
+  commit plus your own lines, in a clean copy outside the repository. It finds a test that passes only because of another session's
+  uncommitted line, and a file you forgot to name. The command runs outside the commit lock, so nobody waits for it.
+  A Python package installed "editable" is taken from the copy and not from the shared folder. When Python opens a file of the shared folder all the
+  same, the answer is `NOT CHECKED`.
+
+### Changed
+
+- The README starts with what the tool does for you, and the installation has three steps, the lines to give to your agents, and a way to see that it works.
+
 ## [0.4.0] - 2026-12-25
 
 What is running: `masons-mark status` answers "is that still running?" for every session. Which change is refused, what a commit takes, the hooks and

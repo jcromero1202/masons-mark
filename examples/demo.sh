@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Two agent sessions edit the same file in one working tree. Each commits only its own line.
+# Two agent sessions work in one folder. Each commits only its own lines, they take turns in the shell, and a
+# test that passes only because of the other one's line is found before the commit.
 #
 # Runs in a throwaway repository under $TMPDIR and touches nothing else.
-# Usage: examples/demo.sh          (uses `masons-mark` on PATH, or this checkout's src/)
+# Usage: examples/demo.sh          (uses `masons-mark` on PATH when it is this version, else this checkout's src/)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
-if command -v masons-mark >/dev/null 2>&1; then
+version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$here/src/masons_mark/__init__.py")"
+if [ "$(masons-mark --version 2>/dev/null)" = "$version" ]; then
   MM=(masons-mark)
 else
   export PYTHONPATH="$here/src${PYTHONPATH:+:$PYTHONPATH}"
@@ -18,7 +20,7 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 MASONS_MARK_LABELS=0
 unset MASONS_MARK_SESSION CODEX_SESSION_ID CLAUDE_CODE_SESSION_ID MASONS_MARK_STATE_DIR || true
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/masons-mark-demo.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" "$work.txt"' EXIT
 cd "$work"
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
@@ -90,14 +92,30 @@ agent_shell beta-session-2222 'echo beta >> notes.txt' || turns_ok=no
 MASONS_MARK_SESSION=beta-session-2222 "${MM[@]}" commit -m "Beta's note" -- notes.txt 2>&1 | grep committed | sed 's/^/  /'
 [ "$(cat notes.txt)" = "$(printf 'alpha\nbeta')" ] || turns_ok=no
 
+say "Alpha uses a function that beta has not committed yet. The test passes in the shared folder"
+agent_edit beta-session-2222 'return "goodbye for now"' $'return "goodbye for now"\n\n\ndef shout(text):\n    return text.upper()'
+agent_edit alpha-session-1111 'return "hello, world"' 'return shout("hello, world")'
+test='python3 -B -c "import app; assert app.greet() == \"HELLO, WORLD\""'
+check_ok=yes
+sh -c "$test" && echo "  passed here" || check_ok=no
+
+say "Alpha checks what its commit would contain: there it fails, so alpha waits for beta"
+alpha_check() { code=0; MASONS_MARK_SESSION=alpha-session-1111 "${MM[@]}" check --run "$test" -- app.py >"$work.txt" 2>&1 || code=$?; }
+alpha_check; [ "$code" = 1 ] || check_ok=no
+grep -E 'NameError|FAILED' "$work.txt" | sed 's/^/  /'
+MASONS_MARK_SESSION=beta-session-2222 "${MM[@]}" commit -m "Add shout" -- app.py 2>&1 | grep committed | sed 's/^/  /'
+alpha_check; [ "$code" = 0 ] || check_ok=no
+grep -o 'PASSED on what this commit would contain' "$work.txt" | sed 's/^/  /'
+MASONS_MARK_SESSION=alpha-session-1111 "${MM[@]}" commit -m "Greet louder" -- app.py 2>&1 | grep committed | sed 's/^/  /'
+
 say "Check: each commit carries exactly one session's line, and nothing is left over"
-alpha_ok=$(git show HEAD~3 -- app.py | grep -c '^+.*hello, world' || true)
-alpha_leak=$(git show HEAD~3 -- app.py | grep -c '^+.*goodbye' || true)
-beta_ok=$(git show HEAD~2 -- app.py | grep -c '^+.*goodbye for now' || true)
-beta_leak=$(git show HEAD~2 -- app.py | grep -c '^+.*hello' || true)
+alpha_ok=$(git show HEAD~5 -- app.py | grep -c '^+.*hello, world' || true)
+alpha_leak=$(git show HEAD~5 -- app.py | grep -c '^+.*goodbye' || true)
+beta_ok=$(git show HEAD~4 -- app.py | grep -c '^+.*goodbye for now' || true)
+beta_leak=$(git show HEAD~4 -- app.py | grep -c '^+.*hello' || true)
 if [ "$alpha_ok" = 1 ] && [ "$alpha_leak" = 0 ] && [ "$beta_ok" = 1 ] && [ "$beta_leak" = 0 ] \
-   && [ "$turns_ok" = yes ] && [ -z "$(git status --porcelain)" ]; then
-  echo "PASS: two sessions, one file, two clean commits, and turns in the shell."
+   && [ "$turns_ok" = yes ] && [ "$check_ok" = yes ] && [ -z "$(git status --porcelain)" ]; then
+  echo "PASS: two sessions, one file, clean commits, turns in the shell, and a check that told the truth."
 else
   echo "FAIL"; exit 1
 fi
