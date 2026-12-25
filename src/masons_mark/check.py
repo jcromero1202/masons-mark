@@ -6,11 +6,11 @@ puts it in a clean copy outside the repository, runs the command there, and dele
 
 * The tree is built under the commit lock, with the same steps as a commit. The command runs after the lock is
   released: a long test run holds nobody up. Nothing is committed, and nothing in the shared folder changes.
-* The copy holds committed and committable files only. What git ignores (an environment, a build) is not there; `--link`
-  puts a link to it in the copy.
-* A Python package that was installed "editable" points back to the shared folder. `watch/sitecustomize.py` lets it point
-  to the copy, and reports every shared file that Python opens all the same. Then the result says nothing about the
-  commit, and the answer is "not checked", whatever the command said.
+* The copy holds committed and committable files only. What git ignores (an environment, `node_modules`, a build) comes along when `--with`
+  names it, and a Python environment also when it is active. The check then has its own (`private.py`): the command can install
+  something in it, and an "editable" package in it is the one of the copy.
+* Another Python can still lead back to the shared folder. `watch/` lets it point to the copy too where it can, and reports every shared file
+  that Python opens all the same. Then the result says nothing about the commit, and the answer is "not checked", whatever the command said.
 
 Exit codes:
 
@@ -27,6 +27,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -38,6 +40,7 @@ from pathlib import Path
 
 from . import commit as C
 from . import ledger as L
+from . import private as P
 from . import turns as T
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_NOT_CHECKED, EXIT_REFUSED = 0, 1, 2, 3, 5
@@ -45,11 +48,14 @@ COPIED_CONFIG = r"^(core\.(autocrlf|eol|safecrlf|symlinks|filemode|ignorecase)|f
 SHOWN = 5                       # files that are named in a message
 
 USAGE = """\
-usage: masons-mark check [--link <path>]... [--claim <path>]... [--timeout <seconds>] --run '<command>' -- <path>...
+usage: masons-mark check [--with <path>]... [--claim <path>]... [--timeout <seconds>] --run '<command>' -- <path>...
 
-Run a command (through sh) on exactly what `masons-mark commit` would commit for these paths: the last
-commit plus your own lines, in a clean copy outside the repository. Use it before you commit.
---link <path> puts a link to an ignored file or folder in the copy, such as .venv or node_modules.
+Run a command on exactly what `masons-mark commit` would commit for these paths: the last commit plus your
+own lines, in a clean copy outside the repository. Use it before you commit.
+--with <path> gives the copy an ignored file or folder of its own, such as .venv, node_modules or .env.
+An active Python environment comes along by itself.
+The command starts in the top folder of the copy, wherever you are, and runs through bash; with a pipe it
+fails when any part of it fails.
 Exit 0: the command succeeded. 1: it failed. 3: not checked, and the text says why. 5: this commit
 would be refused.
 """
@@ -66,7 +72,7 @@ class Refused(Exception):
 @dataclass
 class Options:
     command: str = ""
-    links: list[str] = field(default_factory=list)
+    extras: list[str] = field(default_factory=list)
     claims: list[str] = field(default_factory=list)
     limit: int = 0
     paths: list[str] = field(default_factory=list)
@@ -87,7 +93,7 @@ def parse_args(argv: list[str]) -> Options:
             print(USAGE, end="")
             raise SystemExit(EXIT_OK)
         name, given, value = arg.partition("=")
-        if name not in ("--run", "--link", "--claim", "--timeout"):
+        if name not in ("--run", "--with", "--claim", "--timeout"):
             raise C.UsageError(f"unknown option {arg!r}" if arg.startswith("-") else f"unexpected {arg!r}: put the paths after `--`")
         if not given:
             if not rest:
@@ -104,7 +110,7 @@ def parse_args(argv: list[str]) -> Options:
                 raise C.UsageError("--timeout needs a number of seconds")
             opts.limit = int(value)
         else:
-            (opts.links if name == "--link" else opts.claims).append(value)
+            (opts.extras if name == "--with" else opts.claims).append(value)
     if not opts.command:
         raise C.UsageError("name the command: --run '<command>'")
     if not opts.paths:
@@ -221,35 +227,95 @@ def _copy(repo: Path, copy: Path, head: str, tree: str, env: dict[str, str]) -> 
     git("update-index", "-q", "--refresh")
 
 
-def _link(repo: Path, copy: Path, links: list[str]) -> list[str]:
-    """Put a link to each of these in the copy. Returns where they lead."""
-    shared, led = os.path.realpath(repo), []
-    for rel in links:
-        source, target = repo / rel, copy / rel
-        if not os.path.lexists(source):
-            raise NotChecked(f"--link {rel}: there is no such file or folder")
-        if os.path.lexists(target):
-            raise NotChecked(f"--link {rel}: it is part of the commit, so the copy has its own. Link only what git ignores")
+def _home(shared: str) -> str:
+    """A new folder for the copy: where temporary files go, or in the cache folder when only that one is on the disk of the repository."""
+    first = tempfile.gettempdir()
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "masons-mark")
+    choice = first
+    with contextlib.suppress(OSError):
+        if os.stat(first).st_dev != os.stat(shared).st_dev and os.stat(os.path.dirname(cache)).st_dev == os.stat(shared).st_dev:
+            os.makedirs(cache, mode=0o700, exist_ok=True)
+            choice = cache
+    if P.inside(os.path.realpath(choice), shared):
+        raise NotChecked("the folder for temporary files is inside the repository. Set TMPDIR to one outside it")
+    return os.path.realpath(tempfile.mkdtemp(prefix="masons-mark-check.", dir=choice))
+
+
+def _ignored(repo: Path, rel: str) -> bool:
+    return C._git(repo, "check-ignore", "-q", "--", rel, literal=False).returncode == 0
+
+
+def _active(env: dict[str, str]) -> list[str]:
+    """The Python environments that are active in this shell: the first one on the PATH, and the ones that are named."""
+    on_path = [os.path.dirname(p) for p in env.get("PATH", "").split(os.pathsep) if os.path.basename(p.rstrip(os.sep)) == "bin" and P.is_environment(os.path.dirname(p))]
+    named = [env[k] for k in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT") if os.path.isabs(env.get(k, "")) and P.is_environment(env[k])]
+    return list(dict.fromkeys(os.path.normpath(e) for e in [*on_path, *named]))
+
+
+def _take(repo: Path, folder: str, copy: Path, extras: list[str], env: dict[str, str]) -> dict[str, str]:
+    """Give the copy its own version of what git ignores. Returns environment -> the one of this check, and lets `env` name those."""
+    shared, moves, mine = os.path.realpath(repo), P.Moves(os.path.realpath(repo), str(copy), lambda rel: _ignored(repo, rel)), {}
+    moves.add(str(copy), str(repo), shared)
+    wanted = []
+    for rel in extras:
+        if not os.path.exists(repo / rel):
+            raise NotChecked(f"--with {rel}: there is no such file or folder")
+        if os.path.lexists(copy / rel):
+            raise NotChecked(f"--with {rel}: it is part of the commit, so the copy has it. Name only what git ignores")
+        wanted.append((str(repo / rel), copy / rel))
+    for n, source in enumerate(_active(env)):
         real = os.path.realpath(source)
-        # A package of this repository inside node_modules is a link to its folder here, with everybody's lines.
-        around = [e for e in _entries(real)] if os.path.isdir(real) else []
-        for entry in [*around, *(e for a in around if a.name.startswith("@") for e in _entries(a.path))]:
-            to = os.path.realpath(entry.path) if entry.is_symlink() else ""
-            if to.startswith(shared + os.sep) and not (to + os.sep).startswith(real + os.sep):
-                raise NotChecked(f"--link {rel}: {entry.name} in it leads back to {os.path.relpath(to, shared)} in the shared folder. "
-                                 "Install the dependencies in the copy instead, as part of --run")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.symlink_to(real)
-        led.append(real)
-    return led
+        if any(real == os.path.realpath(s) for s, _ in wanted) or not (P.inside(real, shared) or P.leads_to(real, shared)):
+            continue                                # one of another project has nothing of this folder in it
+        rel = os.path.relpath(real, shared) if P.inside(real, shared) else ""
+        there = copy / rel if rel and not os.path.lexists(copy / rel) else Path(folder) / f"environment-{n}" / os.path.basename(real)
+        wanted.append((source, there))
+    for source, target in wanted:
+        P.take(source, str(target), moves)
+        if P.is_environment(target):
+            mine[source] = str(target)
+    if moves.copied:
+        _say("NOTE files were copied, because hard links are not possible from there. A TMPDIR on the same disk as the repository is faster")
+    with open(copy / ".git/info/exclude", "a", encoding="utf-8", errors="surrogateescape") as file:
+        file.writelines("/" + re.sub(r"([\\*?\[\] ])", r"\\\1", os.path.relpath(t, copy)) + "\n" for _, t in wanted if P.inside(str(t), str(copy)))
+    _activate(env, mine, [mine[s] for s, t in wanted[:len(extras)] if s in mine])
+    return mine
 
 
-def _entries(folder: str) -> list[os.DirEntry]:
-    try:
-        with os.scandir(folder) as found:
-            return list(found)
-    except OSError:
+def _activate(env: dict[str, str], mine: dict[str, str], named: list[str]) -> None:
+    """Let the shell of the command find the environments of this check. One that `--with` names is active, before any other."""
+    now = {os.path.realpath(before): new for before, new in mine.items()}
+    path = []
+    for entry in env.get("PATH", os.defpath).split(os.pathsep):
+        top, last = os.path.split(entry.rstrip(os.sep))
+        new = now.get(os.path.realpath(top)) if last == "bin" else None
+        path.append(os.path.join(new, "bin") if new else entry)
+    for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"):
+        if env.get(name) and (new := now.get(os.path.realpath(env[name]))):
+            env[name] = new
+    if named:
+        env["VIRTUAL_ENV"] = named[0]
+        path = [os.path.join(e, "bin") for e in named] + path
+    env["PATH"] = os.pathsep.join(dict.fromkeys(path))
+
+
+def _missing(repo: Path, copy: Path) -> list[str]:
+    """What git ignores at the top of the shared folder and the copy does not have, without the caches."""
+    listed = C._git(repo, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory")
+    names = [n.rstrip("/") for n in L._nul(listed.stdout)]
+    return [n for n in names if "/" not in n and not n.endswith((".egg-info", "_cache", ".log")) and n not in ("__pycache__", ".DS_Store")
+            and not os.path.lexists(copy / n)]
+
+
+def _unnamed(repo: Path, me: str, files: list[str]) -> list[str]:
+    """Files with uncommitted changes of this session that are not part of this commit."""
+    if not me or L.is_off():
         return []
+    dirty = L.dirty_paths(repo, cap=None)[0]
+    mine = set(L.open_files(repo, dirty).get(me, []))
+    if T.active(repo) and not T.is_off():
+        mine |= {rel for rel, turn in T._load(T._state_path(repo))["turns"].items() if me in turn["shell"] and rel in dirty}
+    return sorted(mine - set(files))
 
 
 # ── the command ──────────────────────────────────────────────────────────────
@@ -285,7 +351,11 @@ def _end(process: subprocess.Popen) -> None:
 
 def _execute(command: str, copy: Path, env: dict[str, str], limit: int) -> int:
     sys.stdout.flush()
-    process = subprocess.Popen(["sh", "-c", command], cwd=copy, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    bash = shutil.which("bash")
+    if not bash and "|" in command.replace("||", ""):
+        _say("NOTE there is no bash here, so only the last part of a pipe decides")
+    start = [bash, "-o", "pipefail", "-c", command] if bash else ["sh", "-c", command]
+    process = subprocess.Popen(start, cwd=copy, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
     try:
         return process.wait(limit or None)
     except subprocess.TimeoutExpired:
@@ -313,25 +383,39 @@ def _some(names: list[str]) -> str:
     return ", ".join(names[:SHOWN]) + (f" and {len(names) - SHOWN} more" if len(names) > SHOWN else "")
 
 
+def _help(repo: Path, copy: Path, me: str, files: list[str]) -> None:
+    """What may explain that a command fails here and not in the shared folder."""
+    with contextlib.suppress(Exception):
+        if forgotten := _unnamed(repo, me, files):
+            _say(f"NOTE you also changed, and did not name: {_some(forgotten)}")
+        if missing := _missing(repo, copy):
+            _say(f"NOTE not in the copy, because git ignores it: {_some(missing)}. If the command needs one: --with {shlex.quote(missing[0])}")
+
+
 def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
     head, tree, files = _build(repo, opts, paths, me)
-    shared, folder = os.path.realpath(repo), os.path.realpath(tempfile.mkdtemp(prefix="masons-mark-check."))
+    shared = os.path.realpath(repo)
+    folder = _home(shared)
     try:
-        if folder.startswith(shared + os.sep):
-            raise NotChecked("the folder for temporary files is inside the repository. Set TMPDIR to one outside it")
         copy, report, env = Path(folder) / os.path.basename(shared), Path(folder) / "opened", _environment(repo)
         _copy(repo, copy, head, tree, env)
-        linked = _link(repo, copy, opts.links)
-        watch = os.path.join(os.path.dirname(os.path.abspath(__file__)), "watch")
-        env.update(PWD=str(copy), PYTHONPATH=os.pathsep.join(filter(None, [watch, env.get("PYTHONPATH")])),
-                   MASONS_MARK_CHECK=json.dumps({"shared": shared, "copy": str(copy), "report": str(report), "linked": linked}))
-        if linked or env.get("UV_PROJECT_ENVIRONMENT"):
-            env["UV_NO_SYNC"] = "1"     # `uv run` would let a linked environment point to the copy, for everybody
+        known = _real_environments(repo, env)
+        before = P.remember(known)
+        mine = _take(repo, folder, copy, opts.extras, env)
+        settings = P.settings(shared, str(copy), str(report))
+        for environment in mine.values():
+            P.watch(environment, settings)
+        env.update(PWD=str(copy), PYTHONPATH=os.pathsep.join(filter(None, [str(P.WATCH), env.get("PYTHONPATH")])), MASONS_MARK_CHECK=settings)
         _say(f"{len(files)} file(s) on top of {head[:8] or 'no commit'}, in a clean copy: {opts.command}")
-        code = _execute(opts.command, copy, env, opts.limit)
+        try:
+            code = _execute(opts.command, copy, env, opts.limit)
+        finally:
+            if astray := P.led_astray(known, before, folder):
+                _say(f"NOTE the command installed this copy in an environment that is not the check's own: {_some([os.path.relpath(a, shared) if P.inside(a, shared) else a for a in astray])}. What stood there before "
+                     "is put back. Give the check its own with --with, or activate it")
         if code in (126, 127):
-            raise NotChecked(f"the command could not be started (exit {code}). What git ignores is not in the copy: --link <path> puts a "
-                             "link to it there, such as .venv or node_modules")
+            _help(repo, copy, me, files)
+            raise NotChecked(f"a command could not be started (exit {code})")
         if opened := _opened(report, Path(shared)):
             raise NotChecked(f"the command (exit {code}) used files of the shared folder, with everybody's lines in them: {_some(opened)}")
         changed = L._nul(L._dec(subprocess.run(["git", "-C", str(copy), "diff", "--name-only", "-z", "--no-ext-diff"], capture_output=True,
@@ -339,6 +423,7 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
         if changed:
             _say(f"NOTE the command changed {_some(changed)} in the copy. Your commit will not have that change")
         if code:
+            _help(repo, copy, me, files)
             _say(f"FAILED (exit {code}) on what this commit would contain. Nothing was committed.")
             return EXIT_FAILED
         _say(f"PASSED on what this commit would contain, tree {tree[:12]}. After you commit, `git rev-parse HEAD^{{tree}}` "
@@ -346,6 +431,19 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
         return EXIT_OK
     finally:
         _remove(folder)
+
+
+def _real_environments(repo: Path, env: dict[str, str]) -> list[str]:
+    """The environments that a command can reach by their own path: the active ones, and those at the top of the shared folder."""
+    return [*_active(env), *(e.path for e in _entries(str(repo)) if e.is_dir() and P.is_environment(e.path))]
+
+
+def _entries(folder: str) -> list[os.DirEntry]:
+    try:
+        with os.scandir(folder) as found:
+            return list(found)
+    except OSError:
+        return []
 
 
 def _remove(folder: str) -> None:
@@ -370,7 +468,7 @@ def run(argv: list[str]) -> int:
         repo = Path(top.stdout.strip("\n"))
         paths = C.normalize_paths(Path.cwd(), repo, opts.paths)
         opts.claims = C.normalize_paths(Path.cwd(), repo, opts.claims)
-        opts.links = C.normalize_paths(Path.cwd(), repo, opts.links)
+        opts.extras = C.normalize_paths(Path.cwd(), repo, opts.extras)
         if busy := L.operation_in_progress(repo):
             raise C.UsageError(f"{busy} is in progress. Finish or abort it first")
         paths = C._keep_paths(repo, paths)

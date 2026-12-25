@@ -1,0 +1,248 @@
+"""What git ignores, given to a check as its own (`private.py`): the answer is about the copy, and the real one stays as it is."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from masons_mark import check
+from masons_mark import private as P
+
+from conftest import A, B, as_session, edit, git, mm
+
+OK, FAILED, NOT = 0, 1, 3
+
+
+def run(repo: Path, command: str, *more: str, env: dict | None = None):
+    return mm(repo, "check", *more, "--run", command, "--", "use.py", env={**as_session(A), **(env or {})})
+
+
+def files(folder: Path) -> dict:
+    return {str(p.relative_to(folder)): (os.readlink(p) if p.is_symlink() else (p.read_bytes(), p.stat().st_mode)) for p in sorted(folder.rglob("*"))
+            if "__pycache__" not in str(p) and (p.is_symlink() or p.is_file())}
+
+
+@pytest.fixture()
+def shop(repo):
+    """A package that is installed "editable" in `.venv`. A uses it; B has an unfinished line in it."""
+    (repo / "src/demo").mkdir(parents=True)
+    (repo / "src/demo/__init__.py").write_text("X = 1\n")
+    (repo / "use.py").write_text("import demo\nassert demo.X == 1, demo.__file__\n")
+    (repo / ".gitignore").write_text(".venv/\nnode_modules\nbuild\n.env\ndata\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "package")
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(repo / ".venv")], check=True)
+    install(repo / ".venv", f"{repo}/src\n")
+    edit(repo, B, "X = 1\n", "X = 2\n", "src/demo/__init__.py")
+    edit(repo, A, "import demo\n", "import demo  # of A\n", "use.py")
+    return repo
+
+
+def site(environment: Path) -> Path:
+    return next(environment.glob("lib/python*/site-packages"))
+
+
+def install(environment: Path, line: str) -> None:
+    where = site(environment)
+    (where / "demo.pth").write_text(line)
+    (where / "demo-1.dist-info").mkdir(exist_ok=True)
+    (where / "demo-1.dist-info/direct_url.json").write_text(json.dumps({"url": f"file://{line.strip()}", "dir_info": {"editable": True}}))
+    (where / "other").mkdir(exist_ok=True)
+    (where / "other/__init__.py").write_text("Y = 1\n")
+    tool = environment / "bin/tool"
+    tool.write_text(f"#!{environment}/bin/python\nimport demo, sys\nsys.exit(demo.X != 1)\n")
+    tool.chmod(0o755)
+
+
+def active(environment: Path) -> dict:
+    return {"VIRTUAL_ENV": str(environment), "PATH": f"{environment}/bin{os.pathsep}{os.environ['PATH']}"}
+
+
+COMMANDS = ["python use.py", "PYTHONPATH=. python use.py", "python -I use.py", "python -E use.py", 'env -i "$(command -v python)" use.py', "tool", "sh -c tool",
+            """python -c "import subprocess, sys; sys.exit(subprocess.run([sys.executable, 'use.py'], env={}).returncode)" """]
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("how", ["active", "with"])
+def test_an_editable_package_is_the_one_of_the_copy(shop, command, how):
+    before = files(shop / ".venv")
+    given = {"env": active(shop / ".venv")} if how == "active" else {}
+    more = () if how == "active" else ("--with", ".venv")
+    if how == "active":
+        real = subprocess.run(["sh", "-c", command], cwd=shop, env={**os.environ, **active(shop / ".venv")}, capture_output=True)
+        assert real.returncode == 1, "in the shared folder it meets the line of B"
+    done = run(shop, command, *more, **given)
+    assert done.returncode == OK, done.stderr
+    edit(shop, A, "== 1", "== 2", "use.py")
+    if "tool" not in command:
+        assert run(shop, command, *more, **given).returncode == FAILED
+    assert files(shop / ".venv") == before
+
+
+def test_the_named_environment_goes_before_the_active_one(shop, tmp_path):
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(tmp_path / "another")], check=True)
+    done = run(shop, 'python use.py && test "$VIRTUAL_ENV" = "$PWD/.venv" && test "$(command -v python)" = "$PWD/.venv/bin/python"', "--with", ".venv",
+               env=active(tmp_path / "another"))
+    assert done.returncode == OK, done.stderr
+
+
+def test_an_environment_of_another_project_is_left_alone(shop, tmp_path):
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(tmp_path / "another")], check=True)
+    assert run(shop, f'test "$(command -v python)" = {tmp_path}/another/bin/python', env=active(tmp_path / "another")).returncode == OK
+
+
+@pytest.mark.parametrize("line", ["{repo}/src\n", "../../../../repo/src\n", "{name}/src\n"])
+def test_an_environment_elsewhere_that_leads_to_this_folder_is_made_again_too(shop, tmp_path, line):
+    elsewhere = tmp_path / "env"
+    (tmp_path / "other-name").symlink_to(shop)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(elsewhere)], check=True)
+    install(elsewhere, line.format(repo=shop, name=tmp_path / "other-name").replace("../../../../repo", os.path.relpath(shop, site(elsewhere))))
+    assert subprocess.run([elsewhere / "bin/python", "use.py"], cwd=shop, capture_output=True).returncode == 1
+    for command in ("PYTHONPATH=. python use.py", "tool"):
+        done = run(shop, command, env=active(elsewhere))
+        assert done.returncode == OK, done.stderr
+
+
+def test_an_install_during_the_check_changes_nothing_here(shop):
+    before = files(shop / ".venv")
+    where = "$(echo .venv/lib/python*/site-packages)"
+    command = (f'echo "$PWD/src" > {where}/demo.pth && echo new > {where}/demo-1.dist-info/direct_url.json && rm -r {where}/other && echo x >> .venv/bin/tool '
+               "&& echo x >> .venv/pyvenv.cfg && python use.py")
+    assert run(shop, command, "--with", ".venv").returncode == OK
+    assert files(shop / ".venv") == before
+
+
+def test_an_install_in_the_real_environment_is_undone_and_told(shop):
+    before = files(shop / ".venv")
+    done = run(shop, f'echo "$PWD/src" > {site(shop / ".venv")}/demo.pth')
+    assert "is put back" in done.stderr and "demo.pth" in done.stderr
+    assert files(shop / ".venv") == before
+    assert "put back" not in run(shop, "true", "--with", ".venv").stderr
+
+
+def test_a_build_folder_that_git_ignores_is_reported_when_it_is_used(shop):
+    (shop / "build/demo").mkdir(parents=True)
+    (shop / "build/demo/__init__.py").write_text("X = 1\n")
+    install(shop / ".venv", f"{shop}/build\n")
+    done = run(shop, "python use.py", "--with", ".venv")
+    assert done.returncode == NOT and "build/demo" in done.stderr
+
+
+def test_a_package_that_the_commit_forgets_is_missing(shop):
+    (shop / "lib2/more").mkdir(parents=True)
+    (shop / "lib2/more/__init__.py").write_text("")
+    install(shop / ".venv", f"{shop}/src\n{shop}/lib2\n")
+    assert run(shop, 'python -c "import more"', "--with", ".venv").returncode == FAILED
+
+
+def test_the_copy_looks_clean_with_an_environment_in_it(shop):
+    assert run(shop, 'test -z "$(git status --porcelain | grep -v "^M  use.py")"', "--with", ".venv").returncode == OK
+
+
+@pytest.mark.parametrize("form", ["#!{python}\n", "#!/bin/sh\n'''exec' '{python}' \"$0\" \"$@\"\n' '''\n", "#!{up}/bin/python3 -E\n"])
+def test_a_script_starts_the_python_of_the_copy(tmp_path, form):
+    before, now = tmp_path / "env", tmp_path / ("a b" if "'''" in form else "new")
+    (before / "bin").mkdir(parents=True)
+    script = form.format(python=before / "bin/python", up=f"{tmp_path}/x/../env").encode() + b"print()\n"
+    (tmp_path / "x").mkdir()
+    said = P._started_by(script, str(before), str(now))
+    assert str(now).encode() + b"/bin/python" in said and str(before).encode() not in said and said.endswith(b"print()\n")
+
+
+@pytest.mark.parametrize("name", ["with space", "x" * 130])
+def test_a_path_that_a_first_line_cannot_hold(tmp_path, name):
+    for folder in ("env", name):
+        (tmp_path / folder / "bin").mkdir(parents=True)
+        (tmp_path / folder / "bin/python").symlink_to(sys.executable)
+    script = tmp_path / name / "bin/tool"
+    script.write_bytes(P._started_by(f"#!{tmp_path}/env/bin/python\nimport sys\nprint(sys.executable, sys.argv[1])\n".encode(), f"{tmp_path}/env", str(tmp_path / name)))
+    script.chmod(0o755)
+    done = subprocess.run([script, "given"], capture_output=True, text=True)
+    assert done.stdout.strip().endswith(f"{name}/bin/python given"), done.stderr
+
+
+def test_the_script_of_another_python_stays(tmp_path):
+    for script in (b"#!/usr/bin/env python3\n", b"#!/opt/other/bin/python\nx\n", b"echo /a/python\n", b""):
+        assert P._started_by(script, str(tmp_path / "env"), str(tmp_path / "new")) == script
+
+
+def test_paths_are_replaced_whole():
+    moves = P.Moves("/a/shop", "/copy", lambda rel: False)
+    moves.add("/copy", "/a/shop")
+    moves.add("/copy/.venv", "/a/shop/.venv")
+    given = b'"/a/shop/src" /a/shop-old /a/shop.bak /a/shop2 /a/shop/.venv/bin:/a/shop'
+    assert moves.text(given) == b'"/copy/src" /a/shop-old /a/shop.bak /a/shop2 /copy/.venv/bin:/copy'
+
+
+# ── node_modules, files and other folders ────────────────────────────────────
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_a_package_of_this_repository_in_node_modules_is_the_one_of_the_copy(shop, absolute):
+    (shop / "packages/mine").mkdir(parents=True)
+    (shop / "packages/mine/index.js").write_text("mine\n")
+    git(shop, "add", "packages")
+    git(shop, "commit", "-qm", "packages")
+    edit(shop, B, "mine\n", "mine and of B\n", "packages/mine/index.js")
+    (shop / "node_modules/@us").mkdir(parents=True)
+    (shop / "node_modules/plain").mkdir()
+    (shop / "node_modules/plain/index.js").write_text("plain\n")
+    (shop / "node_modules/.cache").mkdir()
+    (shop / "node_modules/.cache/x").write_text("cached\n")
+    (shop / "node_modules/@us/mine").symlink_to(shop / "packages/mine" if absolute else "../../packages/mine")
+    done = run(shop, "grep -qx mine node_modules/@us/mine/index.js && grep -q plain node_modules/plain/index.js && rm -r node_modules/plain "
+                     "&& echo x > node_modules/.cache/x", "--with", "node_modules")
+    assert done.returncode == OK, done.stderr
+    assert (shop / "node_modules/plain/index.js").exists() and (shop / "node_modules/.cache/x").read_text() == "cached\n"
+
+
+def test_a_file_and_a_folder_come_along_only_when_named(shop):
+    (shop / ".env").write_text("y\n")
+    (shop / "data").mkdir(mode=0o700)
+    (shop / "data/x").write_text("x\n")
+    (shop / "data").chmod(0o500)
+    command = "test -e data/x && test -e .env"
+    assert run(shop, command).returncode == FAILED
+    assert run(shop, command + " && echo z > .env && rm -f data/x", "--with", "data", "--with=.env").returncode == OK
+    assert (shop / ".env").read_text() == "y\n" and (shop / "data/x").read_text() == "x\n"
+    assert (shop / "data").stat().st_mode & 0o777 == 0o500
+
+
+def test_what_the_commit_has_or_nobody_has_cannot_be_named(shop):
+    for name, why in (("src", "part of the commit"), ("nothing", "no such file")):
+        done = run(shop, "true", "--with", name)
+        assert done.returncode == NOT and why in done.stderr
+
+
+# ── another disk ─────────────────────────────────────────────────────────────
+
+
+def test_without_hard_links_the_files_are_copied(shop, tmp_path, monkeypatch):
+    def another_disk(*_):
+        raise OSError(errno.EXDEV, "another disk")
+    monkeypatch.setattr(P.os, "link", another_disk)
+    copy = tmp_path / "copy"
+    (copy / "src/demo").mkdir(parents=True)
+    moves = P.Moves(str(shop), str(copy), lambda rel: False)
+    moves.add(str(copy), str(shop))
+    P.take(str(shop / ".venv"), str(copy / ".venv"), moves)
+    assert moves.copied and (site(copy / ".venv") / "other/__init__.py").read_text() == "Y = 1\n"
+    assert (site(copy / ".venv") / "demo.pth").read_text() == f"{copy}/src\n"
+
+
+def test_the_copy_goes_to_the_disk_of_the_repository_if_there_is_a_folder_for_it(tmp_path, monkeypatch):
+    shared, first, cache = (tmp_path / n for n in ("shared", "first", "cache"))
+    for folder in (shared, first, cache):
+        folder.mkdir()
+    monkeypatch.setattr(check.tempfile, "gettempdir", lambda: str(first))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    assert Path(check._home(str(shared))).parent == first
+    stat, other = os.stat, type("Stat", (), {"st_dev": -1})
+    monkeypatch.setattr(check.os, "stat", lambda p, *a, **k: other if str(p) == str(first) else stat(p, *a, **k))
+    assert Path(check._home(str(shared))).parent == cache / "masons-mark"

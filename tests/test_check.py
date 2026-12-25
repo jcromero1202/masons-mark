@@ -177,8 +177,46 @@ def test_a_command_that_fails(repo):
 
 def test_a_command_that_cannot_be_started_is_no_answer(repo):
     edit(repo, A, "line 2\n", "line 2 of A\n")
-    done = run(repo, ".venv/bin/python -m pytest")
-    assert done.returncode == NOT and "--link" in done.stderr
+    (repo / ".git/info").mkdir(exist_ok=True)
+    (repo / ".git/info/exclude").write_text(".venv\n__pycache__\n")
+    (repo / ".venv").mkdir()
+    (repo / ".venv/x").write_text("")
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__/x").write_text("")
+    for command in (".venv/bin/python -m pytest", "sh -c '.venv/bin/python; exit 2'"):
+        done = run(repo, command)
+        assert done.returncode == (NOT if command[0] == "." else FAILED)
+        assert "not in the copy, because git ignores it: .venv. If the command needs one: --with .venv" in done.stderr
+
+
+def test_a_failure_names_the_files_that_were_changed_and_not_named(repo):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    for name, who in (("mine.txt", A), ("theirs.txt", B)):
+        L.observe(repo, name, L.UNKNOWN)
+        (repo / name).write_text("x\n")
+        L.observe(repo, name, who)
+    said = run(repo, "false").stderr
+    assert "you also changed, and did not name: mine.txt\n" in said and "theirs" not in said
+    assert "did not name" not in run(repo, "true").stderr
+    assert "did not name" not in run(repo, "false", "f.txt", "mine.txt").stderr
+
+
+def test_a_pipe_does_not_hide_a_failure(repo):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    assert run(repo, "false | cat").returncode == FAILED
+    assert run(repo, "true | cat").returncode == OK
+
+
+def test_without_bash_a_pipe_is_mentioned(repo, monkeypatch, capfd):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MASONS_MARK_SESSION", A)
+    before = check.shutil.which
+    monkeypatch.setattr(check.shutil, "which", lambda name, *a, **k: None if name == "bash" else before(name, *a, **k))
+    assert check.run(["--run", "false | cat", "--", "f.txt"]) == OK
+    assert "only the last part of a pipe decides" in capfd.readouterr().err
+    assert check.run(["--run", "false || true", "--", "f.txt"]) == OK
+    assert "pipe" not in capfd.readouterr().err
 
 
 def test_a_commit_that_would_be_refused_is_not_checked(repo):
@@ -225,7 +263,7 @@ def test_an_interrupted_commit_is_left_to_repair(repo):
 @pytest.mark.parametrize("args", [
     [], ["--run", "true"], ["--", "f.txt"], ["--run", "true", "--"], ["--run", "", "--", "f.txt"], ["--run", "a", "--run", "b", "--", "f.txt"],
     ["--timeout", "0", "--run", "true", "--", "f.txt"], ["--timeout=x", "--run", "true", "--", "f.txt"], ["--run"], ["f.txt"],
-    ["--run", "true", "--", "."], ["--run", "true", "--", "../x"], ["--fast", "--run", "true", "--", "f.txt"], ["--run", "true", "--link", "..", "--", "f.txt"]])
+    ["--run", "true", "--", "."], ["--run", "true", "--", "../x"], ["--fast", "--run", "true", "--", "f.txt"], ["--run", "true", "--with", "..", "--", "f.txt"], ["--run", "true", "--link", "f.txt", "--", "f.txt"]])
 def test_a_wrong_call_is_a_usage_error(repo, args):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     assert mm(repo, "check", *args, env=as_session(A)).returncode == USAGE
@@ -279,53 +317,6 @@ def test_temporary_files_inside_the_repository_are_refused(repo):
     assert done.returncode == NOT and "TMPDIR" in done.stderr and list((repo / "tmp").iterdir()) == []
 
 
-# ── links ────────────────────────────────────────────────────────────────────
-
-
-def test_an_ignored_file_or_folder_is_there_only_with_a_link(repo):
-    (repo / ".gitignore").write_text("deps\n.env\n")
-    (repo / "deps").mkdir()
-    (repo / "deps/x").write_text("x")
-    (repo / ".env").write_text("y")
-    command = "test -e deps/x && test -e .env"
-    assert run(repo, command, ".gitignore").returncode == FAILED
-    assert run(repo, command, ".gitignore", more=("--link", "deps", "--link=.env")).returncode == OK
-    assert (repo / "deps/x").read_text() == "x", "deleting the copy does not follow the link"
-
-
-def test_a_link_to_what_the_commit_has_or_to_nothing_is_refused(repo):
-    edit(repo, A, "line 2\n", "line 2 of A\n")
-    assert run(repo, "true", more=("--link", "f.txt")).returncode == NOT
-    assert run(repo, "true", more=("--link", "nothing")).returncode == NOT
-
-
-@pytest.mark.parametrize("name", ["mine", "@us/mine"])
-def test_a_folder_that_leads_back_to_the_shared_one_is_refused(repo, name):
-    (repo / "packages/mine").mkdir(parents=True)
-    link = repo / "node_modules" / name
-    link.parent.mkdir(parents=True)
-    link.symlink_to(repo / "packages/mine")
-    edit(repo, A, "line 2\n", "line 2 of A\n")
-    done = run(repo, "true", more=("--link", "node_modules"))
-    assert done.returncode == NOT and "packages/mine" in done.stderr
-
-
-def test_uv_leaves_a_linked_environment_alone(repo):
-    (repo / ".gitignore").write_text(".venv\n")
-    (repo / ".venv").mkdir()
-    assert run(repo, 'test "$UV_NO_SYNC" = 1', ".gitignore", more=("--link", ".venv")).returncode == OK
-    assert run(repo, 'test "$UV_NO_SYNC" = 1', ".gitignore", env={"UV_PROJECT_ENVIRONMENT": str(repo / ".venv")}).returncode == OK
-    assert run(repo, 'test -z "$UV_NO_SYNC"', ".gitignore", env={"UV_NO_SYNC": ""}).returncode == OK
-
-
-def test_the_rights_of_a_linked_folder_stay_as_they_are(repo):
-    (repo / ".gitignore").write_text("deps\n")
-    (repo / "deps").mkdir(mode=0o500)
-    (repo / "deps").chmod(0o500)
-    assert run(repo, "test -d deps", ".gitignore", more=("--link", "deps")).returncode == OK
-    assert (repo / "deps").stat().st_mode & 0o777 == 0o500
-
-
 # ── Python that reaches back ─────────────────────────────────────────────────
 
 
@@ -359,7 +350,7 @@ def watched(tmp_path: Path, code: str, installed: dict | None = None) -> list[st
     for name, text in (installed or {}).items():
         (packages / name).write_text(text.replace("SHARED", str(shared)))
     env = {**os.environ, "PYTHONPATH": str(Path(check.__file__).parent / "watch"), "PACKAGES": str(packages), "SHARED": str(shared),
-           "MASONS_MARK_CHECK": json.dumps({"shared": str(shared), "copy": str(copy), "report": str(report), "linked": []})}
+           "MASONS_MARK_CHECK": json.dumps({"shared": str(shared), "copy": str(copy), "report": str(report)})}
     # `site` reads the start files of the packages before it looks for sitecustomize, so this does the same in that order.
     begin = "import os, site, sys\nsite.addsitedir(os.environ['PACKAGES'])\nsys.modules.pop('sitecustomize', None)\n" \
             "sys.path.insert(0, os.environ['PYTHONPATH'])\nimport sitecustomize\n"
@@ -423,20 +414,12 @@ def test_a_name_that_leads_to_the_shared_folder_is_seen_through(repo, tmp_path):
     assert done.returncode == NOT and "f.txt" in done.stderr
 
 
-def test_what_is_linked_on_purpose_may_be_read(repo):
-    package(repo)
-    (repo / ".gitignore").write_text("data\n")
-    (repo / "data").mkdir()
-    (repo / "data/x").write_text("x")
-    assert run(repo, PYTHON + """-c "open('data/x')" """, more=("--link", "data")).returncode == OK
-
-
 def test_another_sitecustomize_still_runs(repo, tmp_path):
     package(repo)
     (tmp_path / "own").mkdir()
-    (tmp_path / "own/sitecustomize.py").write_text("import os\nos.environ['OWN'] = 'ran'\n")
+    (tmp_path / "own/sitecustomize.py").write_text("import builtins\nbuiltins.OWN = 'ran'\n")     # not inherited, as a variable would be
     path = os.pathsep.join([os.environ.get("PYTHONPATH", ""), str(tmp_path / "own")])
-    assert run(repo, PYTHON + """-c "import os; assert os.environ['OWN'] == 'ran'" """, env={"PYTHONPATH": path}).returncode == OK
+    assert run(repo, PYTHON + """-c "assert OWN == 'ran'" """, env={"PYTHONPATH": path}).returncode == OK
 
 
 def test_the_watch_never_makes_a_command_fail():
