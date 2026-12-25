@@ -258,7 +258,6 @@ def test_the_check_of_messages_gets_the_answer_it_always_got(tree, monkeypatch, 
 
 @pytest.mark.parametrize("started", [0, -10800])
 def test_a_session_nobody_heard_of_for_days_is_found_by_its_process(tree, monkeypatch, started):
-    monkeypatch.setattr(words, "_spent", 1000.0)    # also when the names took all their time
     tree.name(A, "Fix the login", 1, pid=os.getpid(), cwd=str(tree.path / "src"), startedAt=(time.time() + started) * 1000)
     tree.begin(A, "Serve the site", 0)
     (tree.path / "src").mkdir(exist_ok=True)
@@ -268,6 +267,8 @@ def test_a_session_nobody_heard_of_for_days_is_found_by_its_process(tree, monkey
     del data["sessions"][A]
     record.write_text(json.dumps(data))
     assert ("Serve the site" in "".join(tree.work())) == (started == 0)     # a later process with its number is not it
+    monkeypatch.setattr(words, "_spent", 1000.0)    # the same in this process, when the names took all their time
+    assert ("Serve the site" in others.running(tree.path, B)) == (started == 0)
 
 
 def test_the_processes_are_compared_once_and_not_for_every_session(tree, monkeypatch):

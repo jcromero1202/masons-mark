@@ -75,7 +75,7 @@ characters, and stand between quotes. `MASONS_MARK_LABELS=0` stops all of this.
 
 `masons-mark status` lets the same process read the logs of the open sessions in the working tree, up to 512 MB each, to
 list the commands that have not ended with their descriptions. It finds those sessions by the folder and the process number that
-Claude Code wrote down for each, and by the process list. Finding them and reading the logs take six seconds each at most. It prints the commands and stores nothing.
+Claude Code wrote down for each, and by the process list. Asking where the sessions work and reading their logs take six seconds each at most. It prints the commands and stores nothing.
 
 For the notes about other sessions, `turns/` also holds one small file per session with the ids of the sessions it was told
 about. To check a message between sessions, the hook reads its text and its reader's name, and compares them with session ids, session
