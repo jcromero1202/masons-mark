@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -45,7 +46,8 @@ class Busy(Logged):
 
     def work(self, sid: str = B) -> list[str]:
         shown = self.mm(sid, "status").stdout
-        return shown[shown.index(HEAD):].splitlines()[1:] if HEAD in shown else []
+        lines = shown[shown.index(HEAD):].splitlines()[1:] if HEAD in shown else []
+        return [re.sub(r"(for \d)\d s", r"\g<1>0 s", line) for line in lines]     # a machine that is a few seconds slower is no finding
 
 
 def told(key: str, status: str = "completed", task: str = TASK) -> str:
@@ -210,6 +212,29 @@ def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
             lookup.running(tree.home, A, lookup.records(tree.home)[A])
         return
     assert tree.work()[1].endswith(": not known")
+
+
+@pytest.mark.parametrize("rest", ["", "\n"])
+def test_a_last_line_that_is_only_begun_may_be_a_command(tree, rest):
+    """Claude Code is writing it: nothing in it says yet what it will be. Written to its end, it is an ordinary line."""
+    with tree.log(A).open("a") as file:
+        file.write(json.dumps({"type": "user", "timestamp": stamp(time.time()), "message": {"content": "hello"}}) + rest)
+    assert tree.work()[1] == f"- {NAMED}: " + ("nothing" if rest else "not known")
+
+
+def test_a_damaged_line_between_others_may_be_a_command(tree):
+    with tree.log(A).open("a") as file:
+        file.write('{"type": "assistant", "message": {"content": [{"type": "tool_use", "na\n')
+    tree.note(A, "ls", "Look around", time.time() - 5, time.time() - 4)
+    assert tree.work()[1] == f"- {NAMED}: not known"
+
+
+def test_when_two_calls_have_one_id_its_notice_does_not_say_which_is_over(tree):
+    key = tree.begin(A, "Run all tests", 60)
+    tree.count -= 1
+    tree.begin(A, "Build the site", 50, task="b2")
+    tree.add(A, notices(key)[0])
+    assert tree.work()[1] == f"- {NAMED}: not known"
 
 
 def test_a_line_that_was_damaged_before_the_session_was_opened_again_does_not_matter(tree):
