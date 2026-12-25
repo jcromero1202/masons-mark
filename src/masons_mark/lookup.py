@@ -7,8 +7,8 @@ that changes costs a few words of a message and nothing else.
 
 Question, on stdin: {"sessions": [id], "changes": [[id, file]]}. Answer, one JSON line each as soon as it is
 known: {"session": id, "agent": "Claude Code", "name": "..."} and {"change": n, "said": "..."}.
-Or {"open": true}: every session of Claude Code that is open, with its name, whether that is "derived" (made up), its folder "cwd", its
-process "pid" and when that "started".
+Or {"open": true}: every session of Claude Code that is open, with its name and whether that is "derived" (made up).
+Or {"where": true}: every such session, with its folder "cwd", its process "pid" and when that "started".
 Or {"running": [id]}: {"session": id, "running": [{"why", "from", "behind", "sub"}]}, the shell commands that have not ended, or null
 if that is not known. "behind": Claude Code confirmed that it runs in the background.
 """
@@ -95,9 +95,10 @@ def calls(log: Path, damaged: list[float] | None = None) -> list[dict]:
     """The tool calls in this log: from when to when each ran, and for a shell command what it was for. One whose end
     is not in the log counts as running ever since.
     A call that starts a subagent is left out; what that does is in a log of its own.
-    `damaged` gets the time of every line that cannot be read, also of a last one that is still being written.
+    `damaged` gets, for lines that cannot be read, the latest time they can be from: that of the next line, or of the whole
+    log. A last line that is still being written is one of them.
     OSError if the log is longer than LOG_BYTES, also when it grows past that while it is read."""
-    most, at = LOG_BYTES, 0.0
+    most, gap = LOG_BYTES, False
     found: dict[str, dict] = {}
     tasks: dict[str, dict] = {}     # the calls in the background, by the id Claude Code gave them
 
@@ -110,18 +111,19 @@ def calls(log: Path, damaged: list[float] | None = None) -> list[dict]:
             most -= len(line)
             if most < 0:
                 raise OSError("the log is too long")
-            if damaged is not None and not line.endswith(b"\n"):
-                damaged.append(os.fstat(file.fileno()).st_mtime)
+            gap = gap or not line.endswith(b"\n")
             if b'"tool_use"' not in line and b'"tool_result"' not in line and b"<task-notification>" not in line:
                 continue
             try:
                 entry = json.loads(line)
             except (ValueError, RecursionError):
-                if damaged is not None:
-                    damaged.append(at)
+                gap = True
                 continue
             try:
                 at = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
+                if gap and damaged is not None:
+                    damaged.append(at)
+                gap = False
                 over(found.get(notice(entry)), at)
                 if entry.get("type") not in ("assistant", "user"):
                     continue
@@ -150,7 +152,9 @@ def calls(log: Path, damaged: list[float] | None = None) -> list[dict]:
                         if not call["behind"] or part.get("is_error"):  # one in the background goes on after its answer, unless it never began
                             over(call, at)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-                continue
+                gap = gap or isinstance(entry, dict) and entry.get("type") == "assistant"    # it may have asked for a command
+        if gap and damaged is not None:
+            damaged.append(os.fstat(file.fileno()).st_mtime)
     return list(found.values())
 
 
@@ -194,11 +198,11 @@ def main() -> None:
         print(json.dumps(answer), flush=True)
 
     known = records(home)
-    if asked.get("open"):
+    if asked.get("open") or asked.get("where"):
         for sid, data in known.items():
             if is_running(data.get("pid")):
-                tell({"session": sid, "name": data["name"], "derived": data.get("nameSource") == "derived",
-                      "cwd": data.get("cwd"), "pid": data.get("pid"), "started": data.get("startedAt")})
+                tell({"session": sid, "name": data["name"], "derived": data.get("nameSource") == "derived"} if asked.get("open") else
+                     {"session": sid, "cwd": data.get("cwd"), "pid": data.get("pid"), "started": data.get("startedAt")})
         return
     if "running" in asked:
         for sid in asked["running"]:

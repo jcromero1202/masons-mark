@@ -22,7 +22,7 @@ from . import ledger as L
 LOOKUP = Path(__file__).with_name("lookup.py")
 ANSWER_BYTES = 256 * 1024       # more than that is no answer
 SECS = 2.0                      # for all questions of one process together
-RUN_SECS = 6.0                  # for the list of running commands, which only `status` asks for
+RUN_SECS = 6.0                  # each of the two questions that only `status` asks
 NAME_CHARS, SAID_CHARS = 60, 120
 _spent = 0.0
 _agents: dict[str, str] = {}    # session -> its label
@@ -105,6 +105,14 @@ def open_sessions(secs: float = SECS) -> list[dict]:
         return []
     finally:
         _spent += time.monotonic() - began
+
+
+def places(secs: float = RUN_SECS) -> list[dict]:
+    """Where each open session of Claude Code works and which process it is; none if that is not known in time. Not for a hook."""
+    try:
+        return [s for s in _ask({"where": True}, secs) if isinstance(s["session"], str) and {"cwd", "pid", "started"} <= s.keys()]
+    except Exception:  # noqa: BLE001 - see the text above
+        return []
 
 
 def running(sids: list[str], secs: float = RUN_SECS) -> dict[str, list[dict] | None]:

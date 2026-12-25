@@ -175,7 +175,7 @@ def test_a_closed_session_is_not_listed(tree):
     assert tree.work() == ["- you: nothing in the background"]
 
 
-@pytest.mark.parametrize("damage", ["no record", "no start", "another process", "no log", "only a subagent's log", "half a line", "a damaged line", "one id twice", "long log"])
+@pytest.mark.parametrize("damage", ["no record", "no start", "another process", "no log", "only a subagent's log", "half a line", "a damaged line", "a damaged first line", "a call without an id", "one id twice", "long log"])
 def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
     tree.begin(A, "Run all tests", 60)
     if damage == "no record":
@@ -194,6 +194,12 @@ def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
     elif damage in ("half a line", "a damaged line"):
         with tree.log(A).open("a") as file:
             file.write('{"type": "assistant", "message": {"content": [{"type": "tool_use", "na' + "\n" * (damage == "a damaged line"))
+    elif damage in ("a damaged first line", "a call without an id"):    # there is no time before it, or one of an earlier process
+        whole = damage == "a call without an id"
+        first = {"type": "assistant", "timestamp": stamp(time.time() - 5), "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {}}]}}
+        for old in ("", json.dumps({"type": "assistant", "timestamp": stamp(1000), "message": {"content": [{"type": "tool_use", "name": "Read", "id": "o", "input": {}}]}}) + "\n"):
+            tree.log(A).write_text(old + json.dumps(first)[:None if whole else -9] + "\n")
+            assert tree.work()[1].endswith(": not known")
     elif damage == "one id twice":
         tree.count -= 1
         tree.note(A, "make", "Compile it", time.time() - 50, None)
@@ -208,7 +214,7 @@ def test_what_cannot_be_known_is_said_to_be_unknown(tree, monkeypatch, damage):
 
 def test_a_line_that_was_damaged_before_the_session_was_opened_again_does_not_matter(tree):
     with tree.log(A).open("a") as file:
-        file.write(json.dumps({"timestamp": stamp(1000), "type": "tool_use"}).replace('"tool_use"', '"tool_use" ') + '\n{"tool_use" \n')
+        file.write('{"tool_use" \n' + json.dumps({"timestamp": stamp(1000), "type": "tool_use"}) + "\n")
     tree.begin(A, "Run all tests", 60)
     assert "Run all tests" in tree.work()[1]
 
@@ -231,12 +237,28 @@ def test_a_session_in_another_working_tree_of_the_repository_is_not_listed(tree)
     tree.begin(c, "Deploy it", 60)
     (L.state_root(tree.path) / "live" / "c").write_text(c)
     assert "Deploy it" not in "".join(tree.work()) and "cccccccc" not in "".join(tree.work())
-    (tree.home / ".claude/sessions/3.json").unlink()        # and when nothing says where it works, that is said
+    tree.name(c, "Elsewhere", 3, pid=os.getpid(), startedAt=time.time() * 1000)
+    assert '- Claude Code session cccccccc ("Elsewhere"): not known' in tree.work()      # when nothing says where it works, that is said
+    (tree.home / ".claude/sessions/3.json").unlink()
     assert "- Claude Code session cccccccc: not known" in tree.work()
 
 
+def test_a_working_tree_inside_this_one_is_another_one(tree):
+    inner = tree.path / "inner"
+    subprocess.run(["git", "-C", str(tree.path), "worktree", "add", "-q", "-b", "inner", str(inner)], check=True)
+    assert [others._works_in(tree.path, f) for f in (str(tree.path), str(tree.path / "src"), str(inner), "/", None)] == [True, True, False, False, None]
+
+
+def test_the_check_of_messages_gets_the_answer_it_always_got(tree, monkeypatch, capsys):
+    """An answer has a limit. What only the list needs must not push a session out of it."""
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b'{"open": true}')))
+    lookup.main()
+    assert [set(json.loads(line)) for line in capsys.readouterr().out.splitlines()] == [{"session", "name", "derived"}] * 2
+
+
 @pytest.mark.parametrize("started", [0, -10800])
-def test_a_session_nobody_heard_of_for_days_is_found_by_its_process(tree, started):
+def test_a_session_nobody_heard_of_for_days_is_found_by_its_process(tree, monkeypatch, started):
+    monkeypatch.setattr(words, "_spent", 1000.0)    # also when the names took all their time
     tree.name(A, "Fix the login", 1, pid=os.getpid(), cwd=str(tree.path / "src"), startedAt=(time.time() + started) * 1000)
     tree.begin(A, "Serve the site", 0)
     (tree.path / "src").mkdir(exist_ok=True)

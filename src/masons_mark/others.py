@@ -90,9 +90,14 @@ def _for(secs: float) -> str:
     return f"{max(0, int(secs))} s" if not mins else f"{mins} min" if mins < 120 else f"{mins // 60} h {mins % 60} min"
 
 
-def _works_in(repo: Path, folder: object) -> bool:
-    """Whether this folder is in this working tree, and not in another one that lies inside it."""
-    return isinstance(folder, str) and Path(folder).is_relative_to(repo) and L.repo_of(Path(folder)) == repo
+def _works_in(repo: Path, folder: object) -> bool | None:
+    """Whether this folder is in this working tree, and not in another one that lies inside it. None if that is not known."""
+    if not isinstance(folder, str) or not folder:
+        return None
+    if not Path(folder).is_relative_to(repo):
+        return False
+    tree = L.repo_of(Path(folder))
+    return None if tree is None else tree == repo
 
 
 def _is_its_process(procs: T.Processes, s: dict) -> bool:
@@ -119,12 +124,13 @@ def running(repo: Path, me: str) -> str:
         for sid, s in state["sessions"].items():    # one that is quiet for a night still has its work, if its agent is there
             if procs.known and s.get("agent") and s.get("host") == T._host() and procs.alive(s["agent"]):
                 seen.setdefault(sid, s.get("seen", 0))
-    for s in words.open_sessions():     # quiet for longer than that, or in another working tree of this repository
-        if _works_in(repo, s["cwd"]):
+    for s in words.places():    # quiet for longer than that, or in another working tree of this repository
+        inside = _works_in(repo, s["cwd"])
+        if inside:
             if _is_its_process(procs, s):
                 here.add(s["session"])
                 seen.setdefault(s["session"], 0)
-        elif s["session"] not in here:
+        elif inside is False and s["session"] not in here:
             seen.pop(s["session"], None)
     seen = {sid: at for sid, at in seen.items() if sid not in closed}
     sids = [me] * bool(me) + sorted(set(seen) - {me}, key=lambda sid: -seen[sid])
