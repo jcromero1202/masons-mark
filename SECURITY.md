@@ -81,7 +81,8 @@ Claude Code wrote down for each, and by the process list. Asking where the sessi
 files (mode 0700), or in `~/.cache/masons-mark` when only that one is on the disk of the repository. The copy is a place to test, not a sandbox: the command can
 reach everything that you can. A Python environment, or what `--with` names (a `.env` too), is in the copy as well. An environment and `node_modules` are made of hard links, so a
 command that writes into an existing file of one, and does not replace it, changes yours. The hook that watches shell commands takes `masons-mark check` for a command that only reads, so it does not see
-what the command writes by full path in the shared folder; the next observation finds such a change and records its writer as unknown. The copy is deleted at the end, also after
+what the command writes by full path in the shared folder; the next observation finds such a change and records its writer as unknown. To know which lines are
+yours it copies the records described above to a folder of its own there (mode 0700) and deletes that before the command starts. The copy is deleted at the end, also after
 a stop; it stays when the process is killed with `SIGKILL`. While the command runs, a list of the files of the shared folder that Python
 opened is kept beside the copy, and is deleted with it.
 
