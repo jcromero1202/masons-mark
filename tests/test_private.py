@@ -118,9 +118,10 @@ def test_an_install_during_the_check_changes_nothing_here(shop):
     assert files(shop / ".venv") == before
 
 
-def test_an_install_in_the_real_environment_is_undone_and_told(shop):
+def test_an_install_in_the_real_environment_is_undone_and_told(shop, tmp_path):
     before = files(shop / ".venv")
-    done = run(shop, f'echo "$PWD/src" > {site(shop / ".venv")}/demo.pth')
+    (tmp_path / "install").write_text(f'echo "$PWD/src" > {site(shop / ".venv")}/demo.pth\n')
+    done = run(shop, f"sh {tmp_path}/install")
     assert "is put back" in done.stderr and "demo.pth" in done.stderr
     assert files(shop / ".venv") == before
     assert "put back" not in run(shop, "true", "--with", ".venv").stderr
@@ -172,12 +173,73 @@ def test_the_script_of_another_python_stays(tmp_path):
         assert P._started_by(script, str(tmp_path / "env"), str(tmp_path / "new")) == script
 
 
+@pytest.mark.parametrize("command", ["env -i {0}/.venv/bin/tool", "cd {0} && env -i .venv/bin/python use.py", "env -i '{0}/.venv/bin/python' use.py;true&&{0}/.venv/bin/tool"])
+@pytest.mark.parametrize("spelled", ["as git does", "with another name", "from home"])
+def test_the_full_path_of_the_shared_folder_stands_for_the_copy(shop, tmp_path, command, spelled):
+    (tmp_path / "other-name").symlink_to(shop)
+    name = {"as git does": str(shop), "with another name": str(tmp_path / "other-name"), "from home": f"$HOME/{shop.name}"}[spelled]
+    given = {"env": {"HOME": str(shop.parent), **({"PWD": name} if spelled == "with another name" else {})}}
+    if spelled == "from home":
+        command = command.replace("'", "")
+    done = run(shop, command.format(name), "--with", ".venv", **given)
+    assert done.returncode == OK and "stands for the copy" in done.stderr, done.stderr
+    if ".venv/bin/tool" not in command:
+        edit(shop, A, "== 1", "== 2", "use.py")
+        assert run(shop, command.format(name), "--with", ".venv", **given).returncode == FAILED
+    done = run(shop, command.format(name), **given)
+    assert done.returncode == NOT and "--with .venv" in done.stderr
+
+
+def test_an_environment_elsewhere_by_its_full_path_is_the_one_of_the_check(shop, tmp_path):
+    elsewhere = tmp_path / "env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(elsewhere)], check=True)
+    install(elsewhere, f"{shop}/src\n")
+    given = {**active(elsewhere), "UV_PROJECT_ENVIRONMENT": str(elsewhere)}
+    done = run(shop, f'env -i {elsewhere}/bin/python use.py && test "$VIRTUAL_ENV" != "$REAL" && test "$UV_PROJECT_ENVIRONMENT" = "$VIRTUAL_ENV" '
+                     '&& test "$(command -v python)" = "$VIRTUAL_ENV/bin/python"', env={**given, "REAL": f"{tmp_path}/x/../env"})
+    assert done.returncode == OK, done.stderr
+
+
+def test_variables_name_the_copy(shop, tmp_path):
+    (shop / "build").mkdir()
+    script = tmp_path / "script"                    # where the full path keeps its meaning
+    script.write_text(f'test "$FOLDER" = "$PWD" && test "$MORE" = "--root=$PWD/src:{shop}/build/x:{shop}-old" && test "$HOME" = "{shop}"\n')
+    env = {"FOLDER": str(shop), "MORE": f"--root={shop}/src:{shop}/build/x:{shop}-old", "HOME": str(shop)}
+    done = run(shop, f"sh {script}", env=env)
+    assert done.returncode == OK, done.stderr
+
+
+def test_without_the_variables_of_the_check_a_shared_file_is_still_reported(shop, tmp_path):
+    script = tmp_path / "script.py"
+    script.write_text(f"open({str(shop / 'src/demo/__init__.py')!r})\n")
+    done = run(shop, f"env -i .venv/bin/python {script}", "--with", ".venv")
+    assert done.returncode == NOT and "src/demo/__init__.py" in done.stderr
+
+
+def test_the_watch_in_an_environment_never_makes_a_command_fail(shop):
+    command = "for s in .venv/lib/python*/site-packages/_masons_mark_watch.json; do echo '{' > $s; done; env -i .venv/bin/python -c 'print(1)' 2>&1 | grep -c . | grep -qx 1"
+    assert run(shop, "MASONS_MARK_CHECK= && " + command, "--with", ".venv").returncode == OK
+
+
+@pytest.mark.parametrize("name, who", [("pyproject.toml", A), ("pyproject.toml", B), ("sub/requirements-dev.txt", B), ("notes.txt", B)])
+def test_a_changed_list_of_packages_is_mentioned(shop, name, who):
+    (shop / "sub").mkdir()
+    (shop / name).write_text("one\n")
+    git(shop, "add", name)
+    git(shop, "commit", "-qm", "list")
+    assert "installed now" not in run(shop, "true", "--with", ".venv").stderr
+    edit(shop, who, "one\n", "two\n", name)
+    done = mm(shop, "check", "--with", ".venv", "--run", "true", "--", "use.py", *([name] if who == A else []), env=as_session(A))
+    assert done.returncode == OK and (f"{name} has uncommitted changes" in done.stderr) == (name != "notes.txt"), done.stderr
+    assert "installed now" not in run(shop, "true").stderr
+
+
 def test_paths_are_replaced_whole():
     moves = P.Moves("/a/shop", "/copy", lambda rel: False)
     moves.add("/copy", "/a/shop")
-    moves.add("/copy/.venv", "/a/shop/.venv")
+    moves.add("/made/.venv", "/a/shop/.venv")
     given = b'"/a/shop/src" /a/shop-old /a/shop.bak /a/shop2 /a/shop/.venv/bin:/a/shop'
-    assert moves.text(given) == b'"/copy/src" /a/shop-old /a/shop.bak /a/shop2 /copy/.venv/bin:/copy'
+    assert moves.text(given) == b'"/copy/src" /a/shop-old /a/shop.bak /a/shop2 /made/.venv/bin:/copy'
 
 
 # ── node_modules, files and other folders ────────────────────────────────────
@@ -212,6 +274,20 @@ def test_a_file_and_a_folder_come_along_only_when_named(shop):
     assert run(shop, command + " && echo z > .env && rm -f data/x", "--with", "data", "--with=.env").returncode == OK
     assert (shop / ".env").read_text() == "y\n" and (shop / "data/x").read_text() == "x\n"
     assert (shop / "data").stat().st_mode & 0o777 == 0o500
+
+
+def test_what_a_command_writes_into_a_folder_that_came_along_stays_in_the_copy(shop):
+    (shop / "data/deep").mkdir(parents=True)
+    (shop / "data/deep/x").write_text("real\n")
+    assert run(shop, "echo test > data/deep/x && test -z \"$(git status --porcelain | grep -v '^M  use.py')\"", "--with", "data").returncode == OK
+    assert (shop / "data/deep/x").read_text() == "real\n"
+
+
+def test_what_came_along_is_no_new_file_in_the_copy(shop):
+    (shop / ".git/info/exclude").write_text("lo cal*\n")
+    (shop / "lo cal[1]").mkdir()
+    (shop / "lo cal[1]/x").write_text("x\n")
+    assert run(shop, 'test -e "lo cal[1]/x" && test -z "$(git status --porcelain | grep -v "^M  use.py")"', "--with", "lo cal[1]").returncode == OK
 
 
 def test_what_the_commit_has_or_nobody_has_cannot_be_named(shop):

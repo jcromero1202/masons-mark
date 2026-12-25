@@ -2,8 +2,9 @@
 
 A link to the shared one is not enough. A package that is installed "editable" points back to the shared folder, so the check would
 test everybody's lines, and an install during the check would change the environment for everybody. So each folder is made again
-from hard links, which takes about a second for a large environment. What a command may write in place is copied. The
-scripts and the editable packages of an environment then point to the copy.
+from hard links, which takes about a second for a large environment. What a command may write in place is copied, and so is every folder that
+is no environment and no `node_modules`: a database or a build is written in place. The scripts and the editable packages of an
+environment then point to the copy.
 """
 
 from __future__ import annotations
@@ -36,11 +37,16 @@ class Moves:
     def add(self, now: str, *before: str) -> None:
         self.pairs += [(b, now) for b in dict.fromkeys(before)]
 
-    def text(self, data: bytes) -> bytes:
-        """`data` with every old path as the new one, the longest first."""
+    def text(self, data: bytes, lacking: bool = True) -> bytes:
+        """`data` with every old path as the new one, the longest first. Without `lacking`, what git ignores and the copy lacks keeps its old one."""
         known = {os.fsencode(b): os.fsencode(n) for b, n in self.pairs}
         pattern = b"|".join(re.escape(b) for b in sorted(known, key=len, reverse=True))
-        return re.sub(b"(?:" + pattern + rb")(?=[/\"'\s:;,)\]}]|$)", lambda m: known[m[0]], data)
+
+        def now(found: re.Match[bytes]) -> bytes:
+            new = os.fsdecode(known[found[1]] + found[2])
+            kept = not lacking and inside(new, self.copy) and not os.path.lexists(new) and self.ignored(os.path.relpath(new, self.copy))
+            return found[0] if kept else os.fsencode(new)
+        return re.sub(b"(" + pattern + rb")(?=[/\"'\s:;,)\]}&|<>`]|$)([^\"'\s:;,)\]}&|<>`]*)", now, data)
 
     def path(self, line: str, base: str) -> str:
         """Where a folder named in a `.pth` file is now. One that git ignores is not in the copy: it stays, and is reported when it is used."""
@@ -68,7 +74,7 @@ def take(source: str, target: str, moves: Moves) -> None:
         return
     environment = is_environment(real)
     moves.add(target, source, real)
-    _tree(real, target, "", _env_copies if environment else _node_copies if os.path.basename(real) == "node_modules" else lambda rel: False, moves)
+    _tree(real, target, "", _env_copies if environment else _node_copies if os.path.basename(real) == "node_modules" else lambda rel: True, moves)
     if environment:
         _point(real, target, moves)
 

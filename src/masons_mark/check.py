@@ -11,6 +11,7 @@ puts it in a clean copy outside the repository, runs the command there, and dele
   something in it, and an "editable" package in it is the one of the copy.
 * Another Python can still lead back to the shared folder. `watch/` lets it point to the copy too where it can, and reports every shared file
   that Python opens all the same. Then the result says nothing about the commit, and the answer is "not checked", whatever the command said.
+* The full path of the shared folder, in the command or in a variable, stands for the copy.
 
 Exit codes:
 
@@ -47,6 +48,10 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_NOT_CHECKED, EXIT_REFUSED = 0, 1, 2, 3, 5
 COPIED_CONFIG = r"^(core\.(autocrlf|eol|safecrlf|symlinks|filemode|ignorecase)|filter\..*|user\.(name|email)|extensions\.objectformat)$"
 CUT_OFF = 128 + signal.SIGPIPE
 SHOWN = 5                       # files that are named in a message
+# A pipe into one of these can end before the program in front of it is done, which then may fail for that reason alone.
+STOPS_EARLY = re.compile(r"(?<!\|)\|&?\s*(?:\S*/)?(?:head\b|(?:[ef]?grep|rg)\s[^|;&]*?(?<=\s)(?:-\w*[qm]|--quiet|--silent|--max-count)|sed\s[^|;&]*\d\s*q\b)")
+# What says which packages a project needs.
+NEEDS = re.compile(r"(?:.*/)?(?:pyproject\.toml|setup\.(?:py|cfg)|requirements[^/]*\.txt|package\.json|(?:uv|poetry|yarn)\.lock|package-lock\.json|pnpm-lock\.yaml)")
 
 USAGE = """\
 usage: masons-mark check [--with <path>]... [--claim <path>]... [--timeout <seconds>] --run '<command>' -- <path>...
@@ -253,10 +258,20 @@ def _active(env: dict[str, str]) -> list[str]:
     return list(dict.fromkeys(os.path.normpath(e) for e in [*on_path, *named]))
 
 
-def _take(repo: Path, folder: str, copy: Path, extras: list[str], env: dict[str, str]) -> dict[str, str]:
-    """Give the copy its own version of what git ignores. Returns environment -> the one of this check, and lets `env` name those."""
+def _names(repo: Path) -> list[str]:
+    """How a command may write the full path of this folder: as git does, without links, as the shell of the caller has it, from the home folder."""
+    real, here = os.path.realpath(repo), os.environ.get("PWD", "")
+    below = os.path.relpath(os.path.realpath(os.getcwd()), real)
+    top = here if below == "." else here.removesuffix(os.sep + below)
+    names = [str(repo), real, *([top] if os.path.isabs(top) and os.path.realpath(top) == real else [])]
+    home = os.path.expanduser("~")
+    return list(dict.fromkeys(names + [h + n[len(home):] for n in names if n != home and P.inside(n, home) for h in ("~", "$HOME", "${HOME}")]))
+
+
+def _take(repo: Path, folder: str, copy: Path, extras: list[str], env: dict[str, str]) -> tuple[dict[str, str], P.Moves]:
+    """Give the copy its own version of what git ignores, and let `env` name it. Returns environment -> the one of this check, and what moved."""
     shared, moves, mine = os.path.realpath(repo), P.Moves(os.path.realpath(repo), str(copy), lambda rel: _ignored(repo, rel)), {}
-    moves.add(str(copy), str(repo), shared)
+    moves.add(str(copy), *_names(repo))
     wanted = []
     for rel in extras:
         if not os.path.exists(repo / rel):
@@ -280,7 +295,30 @@ def _take(repo: Path, folder: str, copy: Path, extras: list[str], env: dict[str,
     with open(copy / ".git/info/exclude", "a", encoding="utf-8", errors="surrogateescape") as file:
         file.writelines("/" + re.sub(r"([\\*?\[\] ])", r"\\\1", os.path.relpath(t, copy)) + "\n" for _, t in wanted if P.inside(str(t), str(copy)))
     _activate(env, mine, [mine[s] for s, t in wanted[:len(extras)] if s in mine])
-    return mine
+    for name, value in env.items():
+        if name != "HOME":
+            env[name] = os.fsdecode(moves.text(os.fsencode(value), lacking=False))
+    if mine or any(t.name == "node_modules" for _, t in wanted):
+        _say_needs(repo, copy)
+    return mine, moves
+
+
+def _say_needs(repo: Path, copy: Path) -> None:
+    """The packages are those that are installed now. Say so when the lists of what is needed are being changed, by this commit or by others."""
+    git = ["git", "-C", str(copy)]
+    listed = subprocess.run([*git, "ls-files", "-z"], capture_output=True, timeout=60).stdout
+    staged = set(L._nul(L._dec(subprocess.run([*git, "diff", "--cached", "--name-only", "-z", "--no-renames"], capture_output=True, timeout=60).stdout)))
+    changed = [rel for rel in L._nul(L._dec(listed)) if NEEDS.fullmatch(rel) and (rel in staged or _bytes(repo / rel) != _bytes(copy / rel))]
+    if changed:
+        _say(f"NOTE {_some(changed)} has uncommitted changes. The check uses the packages that are installed now, whoever installed them. To test with "
+             "what this commit asks for, let the command install it first")
+
+
+def _bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
 
 
 def _activate(env: dict[str, str], mine: dict[str, str], named: list[str]) -> None:
@@ -300,23 +338,27 @@ def _activate(env: dict[str, str], mine: dict[str, str], named: list[str]) -> No
     env["PATH"] = os.pathsep.join(dict.fromkeys(path))
 
 
-def _missing(repo: Path, copy: Path) -> list[str]:
-    """What git ignores at the top of the shared folder and the copy does not have, without the caches."""
+def _missing(repo: Path, copy: Path, command: str) -> list[str]:
+    """What git ignores and the copy does not have, without the caches: first what the command names, then what is at the top."""
     listed = C._git(repo, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory")
     names = [n.rstrip("/") for n in L._nul(listed.stdout)]
-    return [n for n in names if "/" not in n and not n.endswith((".egg-info", "_cache", ".log")) and n not in ("__pycache__", ".DS_Store")
-            and not os.path.lexists(copy / n)]
+    found = [n for n in names if not n.endswith((".egg-info", "_cache", ".log", ".pyc")) and os.path.basename(n) not in ("__pycache__", ".DS_Store")
+             and not os.path.lexists(copy / n)]
+    return sorted(found, key=lambda n: (n not in command, n.count("/")))
 
 
-def _unnamed(repo: Path, me: str, files: list[str]) -> list[str]:
-    """Files with uncommitted changes of this session that are not part of this commit."""
-    if not me or L.is_off():
-        return []
+def _not_in_it(repo: Path, me: str, files: list[str]) -> tuple[list[str], list[str]]:
+    """Files with uncommitted changes that this commit does not have: those of this session that it did not name, and those of others."""
+    if L.is_off():
+        return [], []
     dirty = L.dirty_paths(repo, cap=None)[0]
-    mine = set(L.open_files(repo, dirty).get(me, []))
+    found = {sid: set(rels) for sid, rels in L.open_files(repo, dirty).items()}
     if T.active(repo) and not T.is_off():
-        mine |= {rel for rel, turn in T._load(T._state_path(repo))["turns"].items() if me in turn["shell"] and rel in dirty}
-    return sorted(mine - set(files))
+        for rel, turn in T._load(T._state_path(repo))["turns"].items():
+            for sid in turn["shell"] if rel in dirty else ():
+                found.setdefault(sid, set()).add(rel)
+    mine = found.pop(me, set()) if me else set()
+    return sorted(mine - set(files)), sorted(set().union(*found.values()))
 
 
 # ── the command ──────────────────────────────────────────────────────────────
@@ -384,12 +426,15 @@ def _some(names: list[str]) -> str:
     return ", ".join(names[:SHOWN]) + (f" and {len(names) - SHOWN} more" if len(names) > SHOWN else "")
 
 
-def _help(repo: Path, copy: Path, me: str, files: list[str]) -> None:
+def _help(repo: Path, copy: Path, me: str, files: list[str], command: str) -> None:
     """What may explain that a command fails here and not in the shared folder."""
     with contextlib.suppress(Exception):
-        if forgotten := _unnamed(repo, me, files):
+        forgotten, theirs = _not_in_it(repo, me, files)
+        if forgotten:
             _say(f"NOTE you also changed, and did not name: {_some(forgotten)}")
-        if missing := _missing(repo, copy):
+        if theirs:
+            _say(f"NOTE other sessions have lines that are not committed, so not in the copy, in: {_some(theirs)}")
+        if missing := _missing(repo, copy, command):
             _say(f"NOTE not in the copy, because git ignores it: {_some(missing)}. If the command needs one: --with {shlex.quote(missing[0])}")
 
 
@@ -402,24 +447,27 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
         _copy(repo, copy, head, tree, env)
         known = _real_environments(repo, env)
         before = P.remember(known)
-        mine = _take(repo, folder, copy, opts.extras, env)
+        mine, moves = _take(repo, folder, copy, opts.extras, env)
+        command = os.fsdecode(moves.text(os.fsencode(opts.command)))
         settings = P.settings(shared, str(copy), str(report))
         for environment in mine.values():
             P.watch(environment, settings)
         env.update(PWD=str(copy), PYTHONPATH=os.pathsep.join(filter(None, [str(P.WATCH), env.get("PYTHONPATH")])), MASONS_MARK_CHECK=settings)
         _say(f"{len(files)} file(s) on top of {head[:8] or 'no commit'}, in a clean copy: {opts.command}")
+        if command != opts.command:
+            _say("NOTE the full path in the command stands for the copy here")
         try:
-            code = _execute(opts.command, copy, env, opts.limit)
+            code = _execute(command, copy, env, opts.limit)
         finally:
             if astray := P.led_astray(known, before, folder):
                 where = _some([os.path.relpath(a, shared) if P.inside(a, shared) else a for a in astray])
                 _say(f"NOTE the command installed this copy in an environment that is not the check's own: {where}. What stood there before "
                      "is put back. Give the check its own with --with, or activate it")
         if code in (126, 127):
-            _help(repo, copy, me, files)
+            _help(repo, copy, me, files, opts.command)
             raise NotChecked(f"a command could not be started (exit {code})")
-        if code == CUT_OFF and "|" in opts.command:
-            raise NotChecked(f"a part of the pipe stopped before the one in front of it was done (exit {code}), so its result is not known. "
+        if code and (STOPS_EARLY.search(command) or code == CUT_OFF and "|" in command):
+            raise NotChecked(f"a part of the pipe can stop before the one in front of it is done (exit {code}), so its result is not known. "
                              "Leave out `| head` or what else stops early")
         if opened := _opened(report, Path(shared)):
             raise NotChecked(f"the command (exit {code}) used files of the shared folder, with everybody's lines in them: {_some(opened)}")
@@ -428,7 +476,7 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
         if changed:
             _say(f"NOTE the command changed {_some(changed)} in the copy. Your commit will not have that change")
         if code:
-            _help(repo, copy, me, files)
+            _help(repo, copy, me, files, opts.command)
             _say(f"FAILED (exit {code}) on what this commit would contain. Nothing was committed.")
             return EXIT_FAILED
         _say(f"PASSED on what this commit would contain, tree {tree[:12]}. After you commit, `git rev-parse HEAD^{{tree}}` "

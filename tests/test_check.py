@@ -88,7 +88,7 @@ def test_the_copy_is_a_repository_with_the_change_staged_on_the_same_commit(repo
     edit(repo, A, "line 2\n", "line 2 of A\n")
     head = git(repo, "rev-parse", "HEAD").stdout.strip()
     done = run(repo, f'test "$(git rev-parse HEAD)" = {head} && test "$(git diff --cached --name-only)" = f.txt && git diff --quiet '
-                     f'&& test "$(basename "$PWD")" = repo && case "$(git rev-parse --absolute-git-dir)" in {repo}/*) exit 1;; esac')
+                     '&& test "$(basename "$PWD")" = repo && test "$(git rev-parse --absolute-git-dir)" = "$(pwd -P)/.git"')
     assert done.returncode == OK, done.stderr
 
 
@@ -196,7 +196,8 @@ def test_a_failure_names_the_files_that_were_changed_and_not_named(repo):
         (repo / name).write_text("x\n")
         L.observe(repo, name, who)
     said = run(repo, "false").stderr
-    assert "you also changed, and did not name: mine.txt\n" in said and "theirs" not in said
+    assert "you also changed, and did not name: mine.txt\n" in said
+    assert "other sessions have lines that are not committed, so not in the copy, in: theirs.txt\n" in said
     assert "did not name" not in run(repo, "true").stderr
     assert "did not name" not in run(repo, "false", "f.txt", "mine.txt").stderr
 
@@ -212,6 +213,17 @@ def test_a_pipe_that_stops_early_gives_no_answer(repo):
     done = run(repo, "yes | head -1")
     assert done.returncode == NOT and "its result is not known" in done.stderr
     assert run(repo, "exit 141").returncode == FAILED
+
+
+@pytest.mark.parametrize("end, early", [("| head -1", True), ("|head", True), ("2>&1 | /usr/bin/head -n 3", True), ("| grep -q x", True), ("| grep -c -m1 x", True), ("| sed 5q", True),
+                                        ("|| head f.txt >&2; exit 1", False), ("| grep x-q", False), ("| tail -1", False), ("| cat; exit 1", False), ("| sed s/q/x/", False)])
+def test_a_program_may_fail_because_the_pipe_stopped(repo, end, early):
+    """Python ends with 1 when nobody reads on, so the number does not tell the two apart."""
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    done = run(repo, f"(echo x-q; exit 1) {end}")
+    assert done.returncode == (NOT if early else FAILED), done.stderr
+    if early:
+        assert run(repo, f"echo x-q x {end}").returncode == OK
 
 
 def test_without_bash_a_pipe_is_mentioned(repo, monkeypatch, capfd):
@@ -348,7 +360,7 @@ def test_a_package_that_points_to_the_shared_folder_points_to_the_copy(repo):
     assert done.returncode == OK, done.stderr
 
 
-def watched(tmp_path: Path, code: str, installed: dict | None = None) -> list[str]:
+def watched(tmp_path: Path, code: str, installed: dict | None = None, prefix: str = "") -> list[str]:
     """What the watch writes down when Python runs `code` in a copy of `shared`, with these files among its packages."""
     shared, copy, packages, report = (tmp_path / n for n in ("shared", "copy", "packages", "report"))
     for folder in (shared / "demo", copy / "demo", packages):
@@ -359,9 +371,9 @@ def watched(tmp_path: Path, code: str, installed: dict | None = None) -> list[st
     env = {**os.environ, "PYTHONPATH": str(Path(check.__file__).parent / "watch"), "PACKAGES": str(packages), "SHARED": str(shared),
            "MASONS_MARK_CHECK": json.dumps({"shared": str(shared), "copy": str(copy), "report": str(report)})}
     # `site` reads the start files of the packages before it looks for sitecustomize, so this does the same in that order.
-    begin = "import os, site, sys\nsite.addsitedir(os.environ['PACKAGES'])\nsys.modules.pop('sitecustomize', None)\n" \
+    begin = (f"import sys\nsys.prefix = {str(shared / prefix)!r}\n" if prefix else "") + "import os, site, sys\nsite.addsitedir(os.environ['PACKAGES'])\nsys.modules.pop('sitecustomize', None)\n" \
             "sys.path.insert(0, os.environ['PYTHONPATH'])\nimport sitecustomize\n"
-    done = subprocess.run([sys.executable, "-c", begin + code], cwd=copy.parent, env=env, capture_output=True, text=True)
+    done = subprocess.run([sys.executable, *(["-S"] if prefix else []), "-c", begin + code], cwd=copy.parent, env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     return check._opened(report, shared)
 
@@ -394,6 +406,13 @@ def test_a_folder_that_the_copy_lacks_is_used_and_reported(tmp_path):
     (tmp_path / "shared/built").mkdir(parents=True)
     (tmp_path / "shared/built/made.py").write_text("")
     assert "built/made.py" in watched(tmp_path, code, {"built.pth": "SHARED/built\n"})
+
+
+@pytest.mark.parametrize("prefix, reported", [("env", ["demo/__init__.py"]), (".", ["env/own.py", "demo/__init__.py"])])
+def test_the_files_of_the_python_that_runs_are_nobodys_work(tmp_path, prefix, reported):
+    (tmp_path / "shared/env").mkdir(parents=True)
+    (tmp_path / "shared/env/own.py").write_text("")
+    assert watched(tmp_path, "for f in ('/env/own.py', '/demo/__init__.py'): open(os.environ['SHARED'] + f)", prefix=prefix) == reported
 
 
 def test_a_compiled_module_of_the_shared_folder_is_reported(tmp_path):
@@ -435,8 +454,9 @@ def test_the_watch_never_makes_a_command_fail():
         env.pop("MASONS_MARK_CHECK", None)
         if given is not None:
             env["MASONS_MARK_CHECK"] = given
-        done = subprocess.run([sys.executable, "-c", "print('fine')"], env=env, capture_output=True, text=True)
-        assert (done.returncode, done.stdout, done.stderr) == (0, "fine\n", "")
+        for code in ("print('fine')", "import _masons_mark_watch; _masons_mark_watch.begin(); print('fine')"):
+            done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+            assert (done.returncode, done.stdout, done.stderr) == (0, "fine\n", "")
 
 
 # ── the end ──────────────────────────────────────────────────────────────────
@@ -484,6 +504,30 @@ def test_what_does_not_listen_is_killed(repo, tmp_path):
 def test_folders_that_the_command_made_read_only_are_deleted_too(repo):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     assert run(repo, "mkdir -p a/b && touch a/b/c && chmod -R a-w a").returncode == OK
+
+
+def test_a_folder_that_the_copy_links_to_keeps_its_rights(repo, tmp_path):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    (tmp_path / "far").mkdir()
+    (tmp_path / "far").chmod(0o500)
+    assert run(repo, f"ln -s {tmp_path}/far link").returncode == OK
+    assert (tmp_path / "far").stat().st_mode & 0o777 == 0o500
+
+
+def test_an_ignored_file_deep_in_a_package_is_mentioned(repo):
+    (repo / "src/pkg").mkdir(parents=True)
+    (repo / "src/pkg/__init__.py").write_text("")
+    (repo / ".gitignore").write_text("_version.py\n*.pyc\nzz\n__pycache__\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "package")
+    (repo / "src/pkg/_version.py").write_text("")
+    (repo / "src/pkg/x.pyc").write_text("")
+    (repo / "zz").write_text("")
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    assert "ignores it: zz, src/pkg/_version.py. If the command needs one: --with zz\n" in run(repo, "false").stderr
+    said = run(repo, "cat src/pkg/_version.py").stderr
+    assert "ignores it: src/pkg/_version.py, zz. If the command needs one: --with src/pkg/_version.py\n" in said
+    assert run(repo, "cat src/pkg/_version.py", more=("--with", "src/pkg/_version.py")).returncode == OK
 
 
 # ── no decision of its own ───────────────────────────────────────────────────

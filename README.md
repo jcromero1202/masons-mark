@@ -115,7 +115,8 @@ the file. If it says that no other session is live, step 3 is not in place yet. 
 `masons-mark: committed`.
 
 **You, at the keyboard.** Nobody reports what you type yourself. In a file that an agent also changes, your lines belong to nobody, and go along when
-that agent commits it. And a plain `git commit` of yours is never refused, whatever is in it: it is your repository. To be one of the
+that agent commits it. (With lines of two agents in the file, that commit is refused until somebody claims yours.) A plain `git commit` of yours is not
+refused for whose lines are in it: it is your repository. Only an amend of a pushed commit, and a commit that would undo the one before it, are. To be one of the
 sessions, with your lines kept apart like theirs, say who you are and claim what you typed:
 
 ```sh
@@ -190,7 +191,7 @@ They take turns instead: **first come, first served, one file at a time.**
   session has the file. If two could have, each is told at its commit at the latest, and the one whose
   command just ended often at once. While both are open, neither can commit the file until one of them has looked
   at the diff and claimed it.
-- A commit, through `masons-mark commit` or plain `git commit`, is refused while it holds a file
+- A session's commit, through `masons-mark commit` or plain `git commit`, is refused while it holds a file
   that another open session changed, or may have changed, through the shell.
 
 A session is "open" until it ends, its agent's process is gone, or it has made no tool call for
@@ -331,15 +332,31 @@ commit, so a command that looks at `git diff --cached` works too.
   ```
 
   An environment that is already active in your shell comes along by itself. It takes about a second for a large one, because its files are linked.
+  Any other folder that you name is copied in full.
 - **Your own package is the one of the copy.** One installed with `pip install -e .`, or a workspace package in `node_modules`, normally leads back to the shared
   folder, where the tests would meet everybody's lines. And when the command installs something, it does so in the copy's environment and not in yours.
-- **It says when it cannot answer.** If Python opens a file of the shared folder all the same, the result is `NOT CHECKED` with the names of the
-  files, never a pass.
+- **The full path of the shared folder means the copy,** in the command and in the variables it gets. So `/home/me/shop/.venv/bin/pytest` works too.
+- **It says when it cannot answer.** If Python opens a file of the shared folder all the same, the result is `NOT CHECKED` with the names of the files.
 - The command starts in the top folder of the copy, wherever you are. It runs through `bash`, and a pipe fails when any part of it does, so `pytest | tail -1`
-  cannot hide a failure. After `| head`, which stops early, there is no answer. (Where there is no `bash`, `sh` runs it and only the last part counts; it then says so.)
+  cannot hide a failure. When it fails in front of `| head` or `| grep -q`, which can stop early, there is no answer. (Where there is no `bash`, `sh` runs it and
+  only the last part counts; it then says so.)
 - `--timeout <seconds>` stops a command that hangs. What the command started ends with it, unless it left the process group on purpose (`setsid`).
 
-Exit codes: `0` the command succeeded, `1` it failed, `2` usage error, `3` not checked and the text says why, `5` this commit would be refused.
+Exit codes: `0` the command succeeded, `1` it failed, `2` usage error, `3` not checked and the text says why, `5` this commit would be refused. When you stop it, `130`
+(Ctrl-C), `143` or `129`.
+
+What it cannot see:
+
+- **Which packages are installed.** The environment comes along as it is now, also with a package that another session installed for work that is not committed.
+  When a list such as `pyproject.toml` or `package.json` has uncommitted changes, it says so. To test with what the commit asks for, let the command install first:
+  `--run "uv sync && uv run pytest -q"`.
+- **A script or program that goes to the shared folder by its full path.** `check` is a clean copy, not a sandbox. Python is watched for this, other programs are not, and
+  neither is a Python that starts with `-S`, or without the variables of the check (`-I`, `-E`, `env -i`) outside an environment of the copy.
+- **A tool in an environment of its own** that you did not name and that is not active, such as Conda's or one of `uv tool install`. It is used as it is.
+- **A change inside an installed file.** Files of an environment and of `node_modules` are the same files on disk as yours. Installers replace them, which is safe; a
+  command that writes *into* an existing one changes yours too. (Scripts, settings and package records are real copies.)
+- **Commit hooks, submodules and Git LFS.** The commit hooks do not run, so a hook that changes the commit is not part of the check. Submodules are empty in the copy.
+  Files that Git LFS or another filter fetches need that filter's own settings.
 
 ### Who else is here
 
@@ -414,12 +431,7 @@ where it can.
   session and is known. They cannot when turns are off or not wired up for one of the
   sessions, when the change was made by a program no hook sees, when its session has ended, or in
   the cases below.
-- **`check` is a clean copy, not a sandbox.** The command can still reach the shared folder by its full path. Only Python is watched for that, and not when it starts
-  with `-S`, or with `-I` or `-E` outside an environment of the copy. Files of an environment or of `node_modules` are the same files on disk as yours: installers replace
-  them, which is safe, but a command that writes *into* an existing one changes yours too. (Scripts, settings and package records are real copies.) An
-  environment that you did not name and that is not active, such as Conda's or one you call by its full path, is used as it is. The commit hooks do not run, so a
-  hook that changes the commit is not part of the check. Submodules are empty in the copy. Files that Git LFS or another filter fetches need
-  that filter's own settings.
+- **`check` is a clean copy, not a sandbox.** What it cannot see is listed [with the command](#check-what-you-are-about-to-commit).
 - **Turns read a command's text to stop it, and that is a heuristic.** A command that hides which
   file it writes is not stopped; the change is found afterwards. And a name counts for more than
   a possibility: if your command names a file while another session's command writes the
