@@ -206,6 +206,24 @@ def test_an_install_during_the_check_changes_nothing_here(shop):
     assert files(shop / ".venv") == before
 
 
+@pytest.mark.parametrize("name", ["single.py", "other-2.dist-info/RECORD", "other-2.egg-info/PKG-INFO"])
+def test_what_an_installer_writes_in_place_is_not_shared(shop, name):
+    """Files that the check itself has no reason to write, so only the way they were copied keeps the real one as it was."""
+    real = site(shop / ".venv") / name
+    real.parent.mkdir(exist_ok=True)
+    real.write_text("old\n")
+    assert run(shop, f"echo new >> .venv/{real.relative_to(shop / '.venv')}", "--with", ".venv").returncode == OK
+    assert real.read_text() == "old\n"
+
+
+def test_a_python_that_is_not_active_finds_the_package_of_the_copy(shop, tmp_path):
+    elsewhere = tmp_path / "env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(elsewhere)], check=True)
+    install(elsewhere, f"{shop}/src\n")
+    done = run(shop, f"{elsewhere}/bin/python use.py", env={"VIRTUAL_ENV": "", "UV_PROJECT_ENVIRONMENT": ""})
+    assert done.returncode == OK, done.stderr
+
+
 def test_an_install_in_the_real_environment_is_undone_and_told(shop, tmp_path):
     before = files(shop / ".venv")
     (tmp_path / "install").write_text(f'echo "$PWD/src" > {site(shop / ".venv")}/demo.pth\n')
