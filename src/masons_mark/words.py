@@ -22,6 +22,7 @@ from . import ledger as L
 LOOKUP = Path(__file__).with_name("lookup.py")
 ANSWER_BYTES = 256 * 1024       # more than that is no answer
 SECS = 2.0                      # for all questions of one process together
+RUN_SECS = 6.0                  # for the list of running commands, which only `status` asks for
 NAME_CHARS, SAID_CHARS = 60, 120
 _spent = 0.0
 _agents: dict[str, str] = {}    # session -> its label
@@ -104,6 +105,19 @@ def open_sessions(secs: float = SECS) -> list[dict]:
         return []
     finally:
         _spent += time.monotonic() - began
+
+
+def running(sids: list[str], secs: float = RUN_SECS) -> dict[str, list[dict] | None]:
+    """session -> the commands it is running; None if that is not known in time. Not for a hook: this may read long logs."""
+    found: dict[str, list[dict] | None] = dict.fromkeys(sids)
+    try:
+        for answer in _ask({"running": sids}, secs):
+            if answer["session"] in found and isinstance(answer["running"], list):
+                found[answer["session"]] = [{"why": one_line(c["why"], SAID_CHARS), "from": float(c["from"]), "behind": c["behind"] is True,
+                                             "sub": c["sub"] is True} for c in answer["running"]]
+    except Exception:  # noqa: BLE001 - see the text above
+        pass
+    return found
 
 
 class Dressed:

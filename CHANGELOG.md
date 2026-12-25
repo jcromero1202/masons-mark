@@ -4,6 +4,24 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-25
+
+What is running: `masons-mark status` answers "is that still running?" for every session. Which change is refused, what a commit takes, the hooks and
+the records are as in 0.3.0, and the files that decide it are unchanged. There is nothing to install again.
+
+### Added
+
+- `masons-mark status` lists the shell commands that have not ended, of the session that asks and of every other open Claude Code session in
+  the working tree: what each is for, for how long it has run, and whether it runs in the background or in a subagent. A session
+  about which this cannot be known is said to be `not known`. It is read from Claude Code's own logs when you ask, and nothing is stored.
+  `MASONS_MARK_LABELS=0` leaves it out.
+
+### Fixed
+
+- A command that Claude Code moved to the background after it had begun counted as over, so a refusal could quote another command for a
+  change that this one made.
+- A log that grew past the size limit while it was read could be judged by its first part. Now nothing is quoted from it.
+
 ## [0.3.0] - 2026-12-25
 
 Session awareness: messages say who the other session is and what it was doing, and sessions learn who else is here. Which change to a file is

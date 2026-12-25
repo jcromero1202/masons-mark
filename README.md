@@ -19,8 +19,9 @@ Agents change files in two ways, and Mason's Mark covers both:
   lines, so agents take turns: the first one has the file until it commits, and the next is told when it can go.
 
 On top of that comes **session awareness** (new in 0.3.0): agents know who else works here. A refusal says which session has the file and
-what it was doing, a session hears when another one opens or closes and which files it left unfinished, and a message that is clearly meant
-for another session is stopped.
+what it was doing, a session hears when another one opens or closes and which files it left unfinished, and a message between sessions is
+stopped when its text or the name on it shows that it would reach the wrong one. `masons-mark status` lists what every session is still running, since when and
+what for (new in 0.4.0).
 
 A commit that would carry someone else's work is refused, with whose it is and what to do next. It is all
 Python's standard library and git hooks: no server, no network, no worktree per agent.
@@ -225,7 +226,7 @@ establish whose lines are whose, it commits nothing and tells you why.
 ## Daily use
 
 ```sh
-masons-mark status                          # who else is working here, and in which files
+masons-mark status                          # who else is working here, in which files, and what is still running
 masons-mark commit -m "Fix the parser" -- src/parser.py tests/test_parser.py
 masons-mark commit -F msg.txt -- src/       # a directory covers the files under it
 masons-mark claim src/parser.py             # "the unattributed lines here are mine"
@@ -267,17 +268,26 @@ the shell), `3` when waiting would not end and you have to act yourself, and `4`
 session still has the file after an hour (`--timeout <seconds>` changes that) or has stopped
 working without committing. `--alone` waits until the shell can be used.
 
-`masons-mark status` prints one line per other session, for people to read:
+`masons-mark status` prints one line per other session, and what is running, for people to read:
 
 ```
 Other sessions in this working tree (working = tool call in the last 15 min; live until 6 h quiet):
 - Claude Code session 3f2a9c1b ("Checkout redesign"): working, last tool call 2 min ago; open lines in 2 file(s): src/app.py, tests/test_app.py
 File turns (one session at a time changes a file through the shell):
 - src/app.py: changed through the shell by Claude Code session 3f2a9c1b ("Checkout redesign"). It said: "Add the VAT column to the totals"
+Commands that have not ended (this does not say whether they get anywhere):
+- you: "Run the browser tests", for 12 min, in the background
+- Claude Code session 3f2a9c1b ("Checkout redesign"): "Rebuild the search index", for 2 h 5 min, in the background
 ```
 
 or `No other session is live or owns uncommitted lines in this working tree.` The turns are listed only when there are any. The format
 may change between releases; do not parse it.
+
+The last part answers "is that still running, and is it still needed?" It lists the shell commands that Claude Code's own log shows as begun and not ended, with the
+description the agent gave them, for every open session in the working tree and its subagents. Of the session that asks, it lists the commands in the
+background. It decides nothing and stores nothing. `not known` means that the log or the record of the session could not be read, or that it is
+no Claude Code session. It is not in the list when a command was left running by one that ended (`nohup`, `&`), and a subagent that was
+broken off in the middle of a command can stay in it until the session closes. `MASONS_MARK_LABELS=0` leaves this part out.
 
 ### Who else is here
 

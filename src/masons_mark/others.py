@@ -1,6 +1,6 @@
-"""Who else is here: a note when a session opens or closes, and a check that a message reaches its reader.
+"""Who else is here: a note when a session opens or closes, a check that a message reaches its reader, and what is running.
 
-Neither decides about a file. The note comes after a call that ran, and the check looks only at calls that send
+None of them decides about a file. The note comes after a call that ran, and the check looks only at calls that send
 a message to another agent session. Both read the turn record without its lock. All that is kept is what this session
 was told last, in a file of its own. Any doubt or error means no note, and lets the message go.
 """
@@ -20,6 +20,7 @@ from . import words
 
 LOOK_SECS = 60                  # a session that died without a word is noticed this often
 NEWS_SECS = 8                   # a hook with less time left than this says nothing about others
+ROWS = 10                       # commands of one session that are listed
 MESSAGE_TOOLS = frozenset({"SendMessage"})
 _ID = re.compile(r"(?<![0-9A-Za-z-])[0-9a-f]{7,40}(?![0-9A-Za-z])")
 _TO = re.compile(r"(?P<name>.*?)(?:\s+\[(?P<ref>[0-9a-f]+)\])?", re.S)
@@ -79,6 +80,46 @@ def news(repo: Path, me: str) -> str:
     for sid, left in _left(repo, state, sorted(known & closed)).items():
         lines.append(f"{L.session_label(sid)} closed." + (f" It left uncommitted lines in {left}." if left else ""))
     return "\n".join(lines)
+
+
+# ── what is running ──────────────────────────────────────────────────────────
+
+
+def _for(secs: float) -> str:
+    mins = max(0, int(secs)) // 60
+    return f"{max(0, int(secs))} s" if not mins else f"{mins} min" if mins < 120 else f"{mins // 60} h {mins % 60} min"
+
+
+def running(repo: Path, me: str) -> str:
+    """The commands that this session and the other open ones in this working tree are running, for `masons-mark status`.
+
+    Of `me` only those in the background and those of its subagents: what it does itself it knows, and one of them is this
+    question. A session whose log cannot be read is said to be "not known", never left out as if it did nothing."""
+    if words.is_off():
+        return ""
+    now, ttl = time.time(), L.live_ttl()
+    seen = {sid: at for sid, at in L._live_sessions(repo).items() if now - at <= ttl}
+    if T.active(repo) and not T.is_off():
+        state = T._load(T._state_path(repo))
+        opened = T._open(state, T.Processes())
+        seen = {sid: at for sid, at in seen.items() if sid in opened or sid not in state["sessions"]}
+    sids = [me] * bool(me) + sorted(set(seen) - {me}, key=lambda sid: -seen[sid])
+    if not sids:
+        return ""
+    rows = []
+    for sid, found in words.running(sids).items():
+        who = "you" if sid == me else L.session_label(sid)
+        if found is None:
+            rows.append(f"- {who}: not known")
+            continue
+        found = sorted((c for c in found if sid != me or c["behind"] or c["sub"]), key=lambda c: c["from"])
+        rows += [f"- {who}: " + (f'"{c["why"]}"' if c["why"] else "a command without a description") + f", for {_for(now - c['from'])}"
+                 + (", in the background" if c["behind"] else "") + (", by a subagent" if c["sub"] else "") for c in found[:ROWS]]
+        if len(found) > ROWS:
+            rows.append(f"- {who}: and {len(found) - ROWS} more")
+        if not found:
+            rows.append(f"- {who}: nothing" + (" in the background" if sid == me else ""))
+    return "Commands that have not ended (this does not say whether they get anywhere):\n" + "\n".join(rows)
 
 
 # ── messages ─────────────────────────────────────────────────────────────────

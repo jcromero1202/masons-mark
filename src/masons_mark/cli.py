@@ -22,7 +22,7 @@ usage: masons-mark [-C <dir>] <command> [args]
 
 commands:
   commit -m <msg> -- <paths>   commit only your own lines of the named paths
-  status                       list other sessions and the files they have open lines in
+  status                       list other sessions, their open files, and the commands that are running
   claim <path>...              take ownership of unattributed lines (your own shell edits)
   wait <path>...               return when it is this session's turn to change the files
   repair                       finish a commit whose shared-index update was interrupted
@@ -47,7 +47,7 @@ REWRITE_KINDS = ("amend", "rebase")
 # it reads the repository, stdin or any state (final review, finding 5: `settle --help`
 # recorded the caller as the owner of HEAD, `repair --help` ran recovery).
 COMMAND_HELP = {
-    "status": ("status", "List the other sessions and the files they have open lines in."),
+    "status": ("status", "List the other sessions, the files they have open lines in, and the commands that every\nsession is running, this one included."),
     "claim": ("claim [--from <id-prefix>] [--] <path>...",
               "Take ownership of the unattributed lines (edits no hook saw, such as your own\n"
               "shell edits) in the named files. Every path is checked before any is claimed:\n"
@@ -314,6 +314,12 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
                 print(dress(turns))
         except Exception as exc:  # noqa: BLE001 - the ledger's own report stands
             print(f"masons-mark status: turn-taking skipped after internal error "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        try:
+            if work := others.running(repo, me):
+                print(dress(work))
+        except Exception as exc:  # noqa: BLE001 - what stands above stays
+            print(f"masons-mark status: running commands not known after internal error "
                   f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 0
     if cmd in ("claim", "wait"):

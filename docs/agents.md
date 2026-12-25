@@ -163,7 +163,7 @@ so it is only accurate when no other session ran a script on the same file.
 ## What every agent should do at commit time
 
 ```sh
-masons-mark status                            # optional: who else is here
+masons-mark status                            # optional: who else is here, and what is still running
 masons-mark commit -m "<message>" -- <paths>  # never git add -A, never --amend
 git push                                      # a separate step
 ```
