@@ -179,6 +179,13 @@ def test_an_ignored_link_to_a_file_that_git_does_not_ignore_cannot_come_along(sh
     assert run(shop, "test -d build", "--with", "build").returncode == OK
 
 
+def test_a_file_that_is_called_node_modules_cannot_come_along(shop):
+    (shop / ".gitignore").write_text("node_modules/\n.venv/\n")         # with the slash: only a folder is ignored
+    (shop / "node_modules").write_text("a file\n")
+    done = run(shop, "true", "--with", "node_modules")
+    assert done.returncode == NOT and "git does not ignore" in done.stderr
+
+
 def test_an_environment_that_git_does_not_ignore_can_come_along(shop):
     (shop / ".gitignore").write_text("node_modules\n")
     git(shop, "commit", "-qm", "fewer", "--", ".gitignore")

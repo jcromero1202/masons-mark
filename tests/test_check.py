@@ -635,7 +635,7 @@ def test_a_name_that_the_look_takes_out_of_the_records_is_no_change(repo, more):
     both(repo)
     (repo / "f.txt").write_text((repo / "f.txt").read_text().replace("line 15 of B", "line 15"))      # undone in a shell that nobody watches
     for mark in (L.state_root(repo) / "live").iterdir():
-        if more:                                    # a claim makes who claims live, in the copy only
+        if more:                                    # also when nobody counts as live any more
             os.utime(mark, (1, 1))
     done = run(repo, "grep 'of A' f.txt", more=more)
     assert done.returncode == OK, done.stderr
