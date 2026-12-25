@@ -121,8 +121,8 @@ def running(repo: Path, me: str) -> str:
         state = T._load(T._state_path(repo))
         closed = _closed(state, procs)
         here |= set(state["sessions"])
-        for sid, s in state["sessions"].items():    # one that is quiet for a night still has its work, if its agent is there
-            if procs.known and s.get("agent") and s.get("host") == T._host() and procs.alive(s["agent"]):
+        for sid, s in state["sessions"].items():    # one that is quiet for a night still has its work; those whose agent is gone are in `closed`
+            if procs.known and s.get("agent") and s.get("host") == T._host():
                 seen.setdefault(sid, s.get("seen", 0))
     for s in words.places():    # quiet for longer than that, or in another working tree of this repository
         inside = _works_in(repo, s["cwd"])
