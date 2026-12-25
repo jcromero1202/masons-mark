@@ -156,6 +156,9 @@ relative to `cwd`. Instead of `file_path`, `tool_input.command` may hold an
 other than `Edit`, `Write`, `MultiEdit`, `apply_patch` and `Bash` only mark the session
 as live; they never attribute lines.
 
+Start `masons-mark hook` from the agent's own process, or from one that lives as long as the session. A session keeps its turn while that process
+exists; when a script that has already ended made the call, the session counts as closed and turns quietly do nothing for it.
+
 If the agent cannot run hooks at all, have it run `masons-mark claim <path>` for the
 files it changed before it commits. A claim hands over every unknown or uncertain line in the file,
 so it is only accurate when no other session ran a script on the same file.

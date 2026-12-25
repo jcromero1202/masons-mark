@@ -122,7 +122,7 @@ def _leads(link: str, moves: Moves) -> str:
 
 
 def _sites(environment: str) -> list[Path]:
-    return [p for p in Path(environment).glob("lib/python*/site-packages") if p.is_dir()]
+    return [p for p in Path(environment).glob("lib/*/site-packages") if p.is_dir()]
 
 
 def _pointers(environment: str) -> Iterable[Path]:

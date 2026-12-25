@@ -78,7 +78,10 @@ list the commands that have not ended with their descriptions. It finds those se
 Claude Code wrote down for each, and by the process list. Asking where the sessions work and reading their logs take six seconds each at most. It prints the commands and stores nothing.
 
 `masons-mark check` runs the command you give it, with your rights and your environment, in a copy of the committable files in the folder for temporary
-files (mode 0700). The copy is a place to test, not a sandbox: the command can reach everything that you can. The copy is deleted at the end, also after
+files (mode 0700), or in `~/.cache/masons-mark` when only that one is on the disk of the repository. The copy is a place to test, not a sandbox: the command can
+reach everything that you can. A Python environment, or what `--with` names (a `.env` too), is in the copy as well. Large folders are made of hard links, so a
+command that writes into an existing file of one, and does not replace it, changes yours. The hook that watches shell commands takes `masons-mark check` for a command that only reads, so it does not see
+what the command writes by full path in the shared folder; the next observation finds such a change and records its writer as unknown. The copy is deleted at the end, also after
 a stop; it stays when the process is killed with `SIGKILL`. While the command runs, a list of the files of the shared folder that Python
 opened is kept beside the copy, and is deleted with it.
 

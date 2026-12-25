@@ -45,6 +45,7 @@ from . import turns as T
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_NOT_CHECKED, EXIT_REFUSED = 0, 1, 2, 3, 5
 COPIED_CONFIG = r"^(core\.(autocrlf|eol|safecrlf|symlinks|filemode|ignorecase)|filter\..*|user\.(name|email)|extensions\.objectformat)$"
+CUT_OFF = 128 + signal.SIGPIPE
 SHOWN = 5                       # files that are named in a message
 
 USAGE = """\
@@ -246,7 +247,7 @@ def _ignored(repo: Path, rel: str) -> bool:
 
 
 def _active(env: dict[str, str]) -> list[str]:
-    """The Python environments that are active in this shell: the first one on the PATH, and the ones that are named."""
+    """The Python environments that are active in this shell: those on the PATH, and those that are named."""
     on_path = [os.path.dirname(p) for p in env.get("PATH", "").split(os.pathsep) if os.path.basename(p.rstrip(os.sep)) == "bin" and P.is_environment(os.path.dirname(p))]
     named = [env[k] for k in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT") if os.path.isabs(env.get(k, "")) and P.is_environment(env[k])]
     return list(dict.fromkeys(os.path.normpath(e) for e in [*on_path, *named]))
@@ -411,11 +412,15 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
             code = _execute(opts.command, copy, env, opts.limit)
         finally:
             if astray := P.led_astray(known, before, folder):
-                _say(f"NOTE the command installed this copy in an environment that is not the check's own: {_some([os.path.relpath(a, shared) if P.inside(a, shared) else a for a in astray])}. What stood there before "
+                where = _some([os.path.relpath(a, shared) if P.inside(a, shared) else a for a in astray])
+                _say(f"NOTE the command installed this copy in an environment that is not the check's own: {where}. What stood there before "
                      "is put back. Give the check its own with --with, or activate it")
         if code in (126, 127):
             _help(repo, copy, me, files)
             raise NotChecked(f"a command could not be started (exit {code})")
+        if code == CUT_OFF and "|" in opts.command:
+            raise NotChecked(f"a part of the pipe stopped before the one in front of it was done (exit {code}), so its result is not known. "
+                             "Leave out `| head` or what else stops early")
         if opened := _opened(report, Path(shared)):
             raise NotChecked(f"the command (exit {code}) used files of the shared folder, with everybody's lines in them: {_some(opened)}")
         changed = L._nul(L._dec(subprocess.run(["git", "-C", str(copy), "diff", "--name-only", "-z", "--no-ext-diff"], capture_output=True,

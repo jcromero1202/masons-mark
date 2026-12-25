@@ -207,6 +207,13 @@ def test_a_pipe_does_not_hide_a_failure(repo):
     assert run(repo, "true | cat").returncode == OK
 
 
+def test_a_pipe_that_stops_early_gives_no_answer(repo):
+    edit(repo, A, "line 2\n", "line 2 of A\n")
+    done = run(repo, "yes | head -1")
+    assert done.returncode == NOT and "its result is not known" in done.stderr
+    assert run(repo, "exit 141").returncode == FAILED
+
+
 def test_without_bash_a_pipe_is_mentioned(repo, monkeypatch, capfd):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     monkeypatch.chdir(repo)

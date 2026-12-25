@@ -60,7 +60,7 @@ fi
 sed 's/^/  /' err.txt && rm err.txt
 git reset -q -- app.py
 
-say "Alpha commits through the lane: only alpha's line goes in"
+say "Alpha commits with 'masons-mark commit': only alpha's line goes in"
 MASONS_MARK_SESSION=alpha-session-1111 "${MM[@]}" commit -m "Greet the whole world" -- app.py 2>&1 | sed 's/^/  /'
 git --no-pager show --format='commit %h  %s' HEAD -- app.py | sed -n '1p;/^[-+][^-+]/p'
 echo "still uncommitted in the working tree:"
