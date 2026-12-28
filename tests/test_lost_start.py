@@ -286,6 +286,36 @@ def test_equal_lines_are_counted_one_by_one(repo):
         assert L.evaluate(repo, "f.txt", A).unstarted == n
 
 
+def test_a_second_end_without_a_start_counts_a_line_once(repo):
+    """One copy is A's for certain, one is possibly A's. Two such ends make one doubt, so the certain copy can be committed."""
+    edit(repo, B, "line 10", "by B")
+    edit(repo, A, "line 3", "line 3\nsame")
+    git(repo, "add", "f.txt")
+    tell(repo, A, "PreToolUse", "failed")
+    swap(repo, "line 20", "line 20\nsame")
+    tell(repo, B, "PreToolUse", "b2")
+    tell(repo, A, "PostToolUse", "c2")
+    assert L.evaluate(repo, "f.txt", A).unstarted == 1
+    tell(repo, A, "PostToolUse", "c3")
+    v = L.evaluate(repo, "f.txt", A)
+    assert (v.unstarted, v.allowed[L.line_key("+", "same")]) == (1, 1)
+    tell(repo, B, "PostToolUse", "b2")
+    swap(repo, "line 25", "by A")
+    tell(repo, A, "PostToolUse", "c4")
+    v = L.evaluate(repo, "f.txt", A)
+    assert (v.unstarted, v.allowed[L.line_key("+", "same")]) == (3, 1)
+
+
+def test_a_new_line_of_two_possible_writers_casts_no_doubt_on_another(repo):
+    edit(repo, B, "line 10", "by B")
+    edit(repo, A, "line 3", "line 3\nsame")
+    tell(repo, B, "PreToolUse", "b2")
+    swap(repo, "line 20", "line 20\nsame")
+    tell(repo, A, "PostToolUse", "c2")
+    v = L.evaluate(repo, "f.txt", A)
+    assert (v.unstarted, v.contested, v.allowed[L.line_key("+", "same")]) == (0, 1, 1)
+
+
 def test_of_two_equal_lines_one_can_be_certain(repo):
     edit(repo, B, "line 10", "by B")
     text = (repo / "f.txt").read_text()
