@@ -232,6 +232,37 @@ def test_a_staged_change_that_left_the_folder_is_not_the_shells(make, what):
     same_as_commit(s, a)
 
 
+def test_a_file_that_only_git_let_go_of(make):
+    """Found in review: after `git rm --cached` the commit deletes the file, which is still in the folder, and its last shell writer got the credit."""
+    s = make()
+    s.shell(A, "printf 'by Anna\\n' >> notes.txt")
+    s.git("rm", "-q", "--cached", "notes.txt")
+    a = look(s)
+    assert a["state"] == "ready" and a["verdict"] == "uncertain" and set(kinds(a)) == {"unknown"}, a
+    same_as_commit(s, a)
+    s.shell(A, "rm greet.py")       # this one is gone, through the shell
+    a = look(s)
+    assert a["verdict"] == "recorded" and set(kinds(a)) == {"shell_this"}
+    same_as_commit(s, a)
+
+
+def test_the_mode_of_a_file_is_a_change_too(make):
+    """An edit tool reports lines. That the file also became a program is somebody else's doing until a shell call shows it."""
+    s = make(S.one_author)
+    (s.repo / "greet.py").chmod(0o755)
+    a = look(s)
+    first = a["files"][0]["edits"][0]
+    assert a["verdict"] == "uncertain" and first["mode"] == "100755" and first["author"]["kind"] == "unknown", a
+    assert "its mode, now 100755: nobody reported it" in s.run([*MM, "preview", "--session", A]).stdout
+    same_as_commit(s, a)
+    s.shell(A, "true")
+    s.edit(A, "notes.txt", "two", "two, by Anna")
+    s.shell(A, "chmod +x notes.txt")
+    a = look(s)
+    assert a["verdict"] == "recorded" and [e.get("mode") for e in a["files"][0]["edits"]] == ["100755", None], a
+    same_as_commit(s, a)
+
+
 def test_a_lost_start_is_not_the_shells_either(make):
     """The line may be somebody else's. That the file is as this session's shell command left it does not settle it."""
     s = make()
@@ -509,8 +540,9 @@ def test_when_the_turns_cannot_be_read_there_is_no_answer(make, monkeypatch):
     assert a["state"] == a["verdict"] == "not_checked" and not a["tree"] and "made up" in a["engine_text"]
 
 
+@pytest.mark.parametrize("given", ["entries", "git -c"])
 @pytest.mark.parametrize("command", ["preview", "check"])
-def test_a_look_runs_no_hook_of_the_repository(make, command):
+def test_a_look_runs_no_hook_of_the_repository(make, command, given):
     """Found in review: git runs `post-index-change` also for a temporary index, in the shared folder."""
     s = make(S.one_author)
     hook = s.repo / ".git/hooks/post-index-change"
@@ -521,6 +553,8 @@ def test_a_look_runs_no_hook_of_the_repository(make, command):
     s.git("reset", "-q")
     (s.repo / "ran").unlink()
     more = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.abbrev", "GIT_CONFIG_VALUE_0": "12"}
+    if given == "git -c":       # as an alias gets it from `git -c core.hooksPath=…`, which is stronger than those
+        more["GIT_CONFIG_PARAMETERS"] = f"'core.hooksPath={s.repo}/.git/hooks'"
     if command == "preview":
         a = look(s, env=more)
         assert a["verdict"] == "recorded" and set(a["hooks"].values()) == {"ok"}     # and it still sees which hooks there are
@@ -571,6 +605,21 @@ def test_a_large_deleted_file_counts(make, monkeypatch):
     monkeypatch.setattr(preview, "MAX_BYTES", size - 1)
     assert "too large" in preview.answer(s.repo, A, [])["why"]
     monkeypatch.setattr(preview, "MAX_BYTES", size)
+    assert preview.answer(s.repo, A, [])["state"] == "ready"
+
+
+def test_a_large_staged_file_counts(make, monkeypatch):
+    """Found in review: neither in HEAD nor in the folder, and still read."""
+    from masons_mark import preview
+    monkeypatch.delenv("MASONS_MARK_STATE_DIR")
+    s = make(S.one_author)
+    rest = len(S.GREET) + (s.repo / "greet.py").stat().st_size
+    s.write("large.txt", "x" * 5000)
+    s.git("add", "large.txt")
+    (s.repo / "large.txt").unlink()
+    monkeypatch.setattr(preview, "MAX_BYTES", rest + 4999)
+    assert "too large" in preview.answer(s.repo, A, [])["why"]
+    monkeypatch.setattr(preview, "MAX_BYTES", rest + 5000)
     assert preview.answer(s.repo, A, [])["state"] == "ready"
 
 
@@ -642,6 +691,14 @@ def test_the_short_name_of_a_session_is_enough(make):
     s.edit("0123abcd-bbbb", "new.txt", "", "x\n")
     a = ask(s, "0123abcd")
     assert a["verdict"] == "not_checked" and "0123abcd-aaaa" in a["why"] and "0123abcd-bbbb" in a["why"]
+
+
+def test_the_short_name_is_only_for_who_types_it(make):
+    """Found in review: a session whose own name begins like that of another saw the work of that one as its own."""
+    s = make(S.one_author)
+    s.edit("project1-next", "notes.txt", "one", "one, by another session")
+    a = json.loads(s.run([*MM, "preview", "--json"], session="project1", check=False).stdout)
+    assert a["state"] == "choose" and a["session"] == "project1" and not a["tree"]
 
 
 def test_the_environment_comes_back(make, monkeypatch):

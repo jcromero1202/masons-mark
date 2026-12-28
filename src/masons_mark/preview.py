@@ -79,10 +79,18 @@ def _folder(repo: Path) -> tuple[str, str, str, list[str]]:
     dirty = sorted(L.dirty_paths(repo, cap=None)[0])
     if len(dirty) > MAX_FILES:
         raise NoAnswer(f"{len(dirty)} files have changes; the preview reads at most {MAX_FILES}")
-    head, seen, left = L.head_sha(repo), {}, MAX_BYTES
+    head, seen, left, there = L.head_sha(repo), {}, MAX_BYTES, set()
     if head and dirty:       # a deleted file is read too
-        listed = L._ok(L._git(repo, "ls-tree", "-r", "-l", "-z", head, "--", *dirty), "ls-tree").stdout
-        left -= sum(int(size) for entry in L._nul(listed) if (size := entry.split("\t", 1)[0].split()[-1]).isdecimal())
+        listed = [entry.split("\t", 1)[0].split() for entry in L._nul(L._ok(L._git(repo, "ls-tree", "-r", "-l", "-z", head, "--", *dirty), "ls-tree").stdout)]
+        left -= sum(int(size) for *_, size in listed if size.isdecimal())
+        there = {blob for _, _, blob, _ in listed}
+    if dirty:                # and what is staged, which may be in neither
+        staged = L._ok(L._git(repo, "ls-files", "-s", "-z", "--", *dirty, env=L.shared_index_env(repo)), "ls-files").stdout
+        blobs = [blob for entry in L._nul(staged) if (blob := entry.split()[1]) not in there]
+        sizes = L._ok(L._git(repo, "cat-file", "--batch-check=%(objectsize)", input_bytes="\n".join([*blobs, ""]).encode()), "cat-file").stdout if blobs else ""
+        left -= sum(int(size) for size in sizes.split("\n") if size.isdecimal())
+        if left < 0:
+            raise NoAnswer("the changed files are too large for a preview")
     for rel in dirty:
         seen[rel], size = _content(repo / rel)
         left -= size
@@ -176,6 +184,14 @@ def _edits(who: Callable[[str], dict], me: str, lines: dict, turn: dict, going: 
     return sorted(out, key=lambda e: (e["old_line"], e["place"] != "in"))
 
 
+def _in_folder(repo: Path, rel: str, before: tuple[str, str] | None, after: tuple[str, str] | None) -> bool:
+    """Is the file in the folder of the kind that the commit makes of it? Not after `git rm --cached`, for one."""
+    kind = L._kind(repo / rel)
+    if after is None:
+        return kind == "missing" or kind == "dir" and before is not None and before[0] != "160000"      # a folder may have come in its place
+    return after[0] in {"file": ("100644", "100755"), "link": ("120000",), "dir": ("160000",)}.get(kind, ())
+
+
 def _text(repo: Path, rev: str, rel: str) -> str | None:
     """The file in this tree; "" when it is not there; None when it is no text or too long to show."""
     entry = L._tree_entry(repo, rel, rev)
@@ -264,10 +280,11 @@ def _sessions(repo: Path, state: dict, dirty: list[str]) -> list[dict]:
 # ── the answer ───────────────────────────────────────────────────────────────
 
 
-def _look(repo: Path, me: str, leave_out: set[str], dirty: list[str], folder: str) -> dict:
-    """One look at a copy of the records. The caller holds the commit lock."""
+def _look(repo: Path, me: str, short: bool, leave_out: set[str], dirty: list[str], folder: str) -> dict:
+    """One look at a copy of the records. The caller holds the commit lock. `short`: `me` may be the short form of a name."""
     known = {*L._live_sessions(repo), *L.open_files(repo, dirty)}
-    me = _full(me, known)
+    if short:
+        me = _full(me, known)
     new = set(L._nul(L._ok(L._git(repo, "ls-files", "-z", "--others", "--exclude-standard", env=L.shared_index_env(repo)), "ls-files").stdout))
     plain = {rel for rel in dirty if rel in new and not L.has_state(repo, rel)}      # new, and no edit of it was reported: nothing to look up
     verdicts = {rel: L.evaluate(repo, rel, me) for rel in dirty if rel not in plain}     # first: it retires what is recorded and no longer there
@@ -316,6 +333,9 @@ def _look(repo: Path, me: str, leave_out: set[str], dirty: list[str], folder: st
         going, solid = [], False
         if rel in files:
             going, solid = L._parse_hunks(L._ok(L._git(repo, "diff", *L.DIFF_FLAGS, base, tree, "--", rel), "diff").stdout)
+            was, becomes = L._tree_entry(repo, rel, base), L._tree_entry(repo, rel, tree)
+            if not _in_folder(repo, rel, was, becomes):
+                turn = {}       # staged by somebody, and the folder has something else: the shell calls are about that
         edits = _edits(who, me, lines, turn, going, here)
         whole = rel in files and (solid or not going)      # no lines to show: binary, a link, or only its mode changed
         if whole or not edits:
@@ -323,6 +343,10 @@ def _look(repo: Path, me: str, leave_out: set[str], dirty: list[str], folder: st
                 turn = {}       # the commit takes another version than the one in the folder
             edits = [{"place": "in" if rel in files else "out", "line": 0, "lines": 0, "old_line": 0, "removed": [], "added": [], "minus": 0, "plus": 0,
                       "author": _author(who, me, [k for k in lines if k.startswith("~")] or [""], lines, turn)}]
+        elif rel in files and was and becomes and was[0] != becomes[0]:       # besides its lines. No edit tool reports this
+            known_by = turn if os.access(repo / rel, os.X_OK) == (becomes[0] == "100755") else {}
+            edits.insert(0, {"place": "in", "line": 0, "lines": 0, "old_line": 0, "removed": [], "added": [], "minus": 0, "plus": 0, "mode": becomes[0],
+                             "author": _author(who, me, [""], lines, known_by)})
         answer["files"].append({
             "path": rel, "in_commit": rel in files, "of_session": rel in mine["files"], "left_out": rel in leave_out, "no_lines": whole or binary,
             "reported": any(o != L.UNKNOWN for owners in lines.values() for o in owners) or bool(turn.get("shell")),
@@ -380,7 +404,7 @@ def preview(request: dict) -> dict:
                 seen = K._own_records(repo, folder)
                 with (K._variable("MASONS_MARK_STATE_DIR", folder), K._variable("GIT_OBJECT_DIRECTORY", os.path.join(folder, "objects")), _own_index(repo, folder),
                       K._variable("GIT_ALTERNATE_OBJECT_DIRECTORIES", quoted)):
-                    answer = _look(repo, me, leave_out, before[3], folder)
+                    answer = _look(repo, me, bool(request.get("short")), leave_out, before[3], folder)
                     live = K._live(repo)
                 records = (T._state_path(repo), *(L._record_path(repo, rel) for rel in before[3]))
                 with _own_index(repo, folder):
@@ -402,15 +426,15 @@ def preview(request: dict) -> dict:
     return answer
 
 
-def answer(repo: Path, session: str, leave_out: list[str]) -> dict:
-    """The whole answer; an error is an answer too, and never a good one."""
+def answer(repo: Path, session: str, leave_out: list[str], *, short: bool = False) -> dict:
+    """The whole answer; an error is an answer too, and never a good one. `short`: somebody typed the name, so its short form will do."""
     base = {"schema": SCHEMA, "engine": __version__, "asked": time.time(), "sessions": [], "files": [], "reasons": [], "doubts": [], "hooks": {},
             "agents": {}, "paths": [], "tree": "", "engine_text": "", "why": "", "binding": None}
     kept = {name: os.environ.pop(name) for name in STEERS if name in os.environ}
     waits = {name: os.environ.get(name) for name in ("GIT_OPTIONAL_LOCKS", "MASONS_MARK_LOCK_WAIT")}
     os.environ.update(GIT_OPTIONAL_LOCKS="0", MASONS_MARK_LOCK_WAIT=LOCK_SECS)
     try:
-        return {**base, **preview({"repo": repo, "session": session, "leave_out": leave_out})}
+        return {**base, **preview({"repo": repo, "session": session, "short": short, "leave_out": leave_out})}
     except NoAnswer as exc:
         return {**base, "state": exc.state, "verdict": exc.state, "why": str(exc)}
     except Exception as exc:  # noqa: BLE001
@@ -442,7 +466,7 @@ def report(a: dict) -> str:
         if rows:
             out.append(title)
         for f, e in rows[:200]:
-            count = "whole file" if f["no_lines"] else f"line {e['line'] or e['old_line']}, +{e['plus']} -{e['minus']}"
+            count = "whole file" if f["no_lines"] else f"its mode, now {e['mode']}" if "mode" in e else f"line {e['line'] or e['old_line']}, +{e['plus']} -{e['minus']}"
             out.append(f"  {f['path']}: {count}: {_who(e['author'])}")
         if len(rows) > 200:
             out.append(f"  … and {len(rows) - 200} more")

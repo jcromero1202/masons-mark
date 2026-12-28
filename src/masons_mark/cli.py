@@ -349,7 +349,7 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
         return int(found["state"] == doctor.FAULT)
     if cmd == "preview":
         from . import preview
-        found = preview.answer(repo, opts["session"] or me or "", [_inside(repo, p) for p in opts["leave_out"]])
+        found = preview.answer(repo, opts["session"] or me or "", [_inside(repo, p) for p in opts["leave_out"]], short=bool(opts["session"]))
         print(json.dumps(found) if opts["json"] else dress(preview.report(found)))
         return preview.CODES.get(found["state"], 4)
     if cmd == "status":

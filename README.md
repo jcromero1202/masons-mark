@@ -371,13 +371,13 @@ masons-mark preview --json                # for an editor or a script
 
 It shows each uncommitted change, who wrote it as far as that was reported, and whether `commit` would take it if you named all your files; when
 the commit would be refused, why. It commits nothing and leaves the records, the index and your files as they are. Outside an agent,
-name the session with `--session <id>` (`masons-mark status` lists them; the short form that it shows is enough); `--leave-out <path>` looks at the commit without that file. Exit codes: `0` it would go through, `3` nothing to
-commit, `5` it would be refused, `4` no answer, for instance during a merge, or with more than 300 changed files or 200 MiB of them.
+name the session with `--session <id>` (`masons-mark status` lists them; the short form that it shows is enough while only one begins with it); `--leave-out <path>` looks at the commit without that file. Exit codes: `0` it would go through, `3` nothing to
+commit, `5` it would be refused, `4` no answer, for instance during a merge, or with more than 300 changed files, or 200 MiB in their versions of the last commit, the index and the folder together.
 
 In the JSON, `verdict` is `recorded` only when every change in the commit was reported as this session's own, the git hooks are in place and no agent's settings are seen to
-report half of its edits; otherwise it is `uncertain`, and `doubts` says why. An agent without a Mason's Mark hook that it can see is no doubt, since it may not be in use here: `agents` names it.
+report half of its edits. Otherwise a commit that would go through is `uncertain`, and `doubts` says why; without such a commit `verdict` repeats `state`. A changed file mode is an edit of its own, with `mode` and no lines; no edit tool reports one. An agent without a Mason's Mark hook that it can see is no doubt, since it may not be in use here: `agents` names it.
 It is about who wrote the lines, not about whether they work: that is what `check` is for. Two things it leaves out: other commit hooks of the repository, which
-can still refuse or change the real commit, and filters such as Git LFS, which git runs as usual when it reads your files. With git older than 2.31, a hook for `post-index-change` runs too.
+can still refuse or change the real commit, and filters such as Git LFS, which git runs as usual when it reads your files.
 
 ### Is it set up right?
 

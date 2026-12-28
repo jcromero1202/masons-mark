@@ -23,7 +23,9 @@ MAX_SETTINGS = 4 * 1024 * 1024
 EVENTS = {"PreToolUse": "the start of an edit", "PostToolUse": "the end of an edit"}
 #: The tools that edit files, by agent. ALSO: may be left out, but not in one of the two events alone.
 EDITS = {"Claude Code": {"Edit", "Write"}, "Codex": {"apply_patch"}}
-ALSO = {"MultiEdit", "Bash"}
+ALSO = {"Claude Code": {"MultiEdit", "Bash"}, "Codex": {"Bash"}}
+#: All that a plain hook has. With anything else, such as a condition, it may not run for every call.
+PLAIN = {"type", "command", "timeout", "statusMessage"}
 
 
 def _shim_runs(text: str) -> bool:
@@ -76,17 +78,26 @@ def _covers(matcher: object, tool: str) -> bool | None:
     return None
 
 
-def _calls(command: object) -> bool | None:
-    """True: this command is `masons-mark hook`, in a form that we know, and nothing else. False: that, with a program that is not there.
-    None: anything else. It may call Mason's Mark, print its name, or have nothing to do with it."""
+def _words(command: str) -> list[str] | None:
+    """The words of one plain command; None when the shell would do more with it than run it."""
+    reader = shlex.shlex(command.strip(), posix=True, punctuation_chars=True)
+    reader.whitespace_split, reader.commenters = True, ""
     try:
-        words = shlex.split(str(command))
+        words = list(reader)
     except ValueError:
         return None
+    # A line break ends a command. Of an operator without quotes the reader makes a word of its own, which no form below has.
+    return None if "\n" in command.strip() or any(set(word) & set("$`*?[") for word in words) else words
+
+
+def _calls(hook: dict) -> bool | None:
+    """True: its command is `masons-mark hook`, in a form that we know, and nothing else. False: that, with a program that is not there.
+    None: anything else. It may call Mason's Mark, print its name, or have nothing to do with it."""
+    words = _words(hook["command"]) if set(hook) <= PLAIN and hook.get("type") == "command" and isinstance(hook.get("command"), str) else None
     if not words or words.pop() != "hook":
         return None
     name = os.path.basename(words[0]) if words else ""
-    python = name.startswith("python") and (words[1:] == ["-m", "masons_mark"] or words[1:3] == ["-I", "-c"] and len(words) == 4 and re.fullmatch(
+    python = re.fullmatch(r"python[\d.]*(\.exe)?", name) and (words[1:] == ["-m", "masons_mark"] or words[1:3] == ["-I", "-c"] and len(words) == 4 and re.fullmatch(
         r"import sys; sys\.path\.insert\(0, '[^']*'\); from masons_mark\.cli import main; sys\.exit\(main\(\)\)", words[3]))
     if not (python or words[-1:] == ["masons-mark"] and words[:-1] in (["uvx"], ["uv", "run"], ["pipx", "run"]) or len(words) == 1 and name == "masons-mark"):
         return None
@@ -100,13 +111,13 @@ def agents(repo: Path) -> dict[str, str]:
     """agent -> "ok", "ends_only", "starts_only", "partial" (an edit tool is left out), "broken" (the program it names is not there), "off" (all
     hooks are switched off), "unreadable" (a settings file that is no valid JSON: an agent may then run no hook at all), "unverified" (one half
     may be reported by a script of your own) or "not_seen" (not used here, or told only through such a script)."""
-    return {agent: _reports(paths, EDITS[agent]) for agent, paths in _settings(repo).items()}
+    return {agent: _reports(paths, EDITS[agent], ALSO[agent]) for agent, paths in _settings(repo).items()}
 
 
-def _reports(paths: tuple[Path, ...], edits: set[str]) -> str:
+def _reports(paths: tuple[Path, ...], edits: set[str], also: set[str]) -> str:
     sure: dict[str, set[str]] = {event: set() for event in EVENTS}
     maybe: dict[str, set[str]] = {event: set() for event in EVENTS}
-    tools, broken, off = {*edits, *ALSO}, False, False
+    tools, broken, off = {*edits, *also}, False, False
     try:
         for path in paths:
             if not path.is_file():
@@ -120,7 +131,7 @@ def _reports(paths: tuple[Path, ...], edits: set[str]) -> str:
                     for hook in group.get("hooks", ()):
                         if event not in EVENTS:
                             continue
-                        calls = _calls(hook.get("command", ""))
+                        calls = _calls(hook)
                         for tool in tools:
                             covers = _covers(group.get("matcher"), tool)
                             if covers and calls:

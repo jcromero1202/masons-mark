@@ -124,10 +124,27 @@ def test_each_tool_needs_both_halves(s, starts, ends, state):
 
 @pytest.mark.parametrize("command", [
     "echo masons-mark hook", "true # masons-mark hook", "masons-mark hook --help", "masons-mark hook || true", "false && masons-mark hook",
-    "./masons-mark hook", "$TOOLS/masons-mark hook", "my-masons-mark hook", "python -c 'print(\"masons-mark\")' hook", "masons-mark 'hook"])
+    "./masons-mark hook", "$TOOLS/masons-mark hook", "my-masons-mark hook", "python -c 'print(\"masons-mark\")' hook", "masons-mark 'hook",
+    "masons-mark\nhook", "python3-config -m masons_mark hook", "/bin/true;/opt/masons-mark hook", "masons-mark hook;", "/opt/$X/masons-mark hook"])
 def test_a_command_that_only_looks_like_the_hook_is_not_called_fine(s, command):
     assert told(s, [(ALL, command)], [(ALL, command)]) == "not_seen"
     assert told(s, [(ALL, command)], [(ALL, HOOK)]) == "unverified"
+
+
+def test_a_hook_with_a_condition_may_not_run(s):
+    plain = {"type": "command", "command": HOOK}
+    for more, state in (({"timeout": 5}, "ok"), ({"if": "Bash(git *)"}, "unverified"), ({"type": "prompt"}, "unverified")):
+        s.write(".claude/settings.json", json.dumps({"hooks": {"PreToolUse": [{"hooks": [{**plain, **more}]}], "PostToolUse": [{"hooks": [plain]}]}}))
+        assert D.agents(s.repo)["Claude Code"] == state, more
+
+
+def test_codex_has_tools_of_its_own(s):
+    """Found in review: a hook for every tool at the start and the shipped one at the end, a fault for want of a tool that Codex does not have."""
+    hooks = json.loads(CODEX)["hooks"]
+    for group in hooks["PreToolUse"]:
+        group.pop("matcher", None)
+    s.write(".codex/hooks.json", json.dumps({"hooks": hooks}))
+    assert D.agents(s.repo)["Codex"] == "ok"
 
 
 def test_the_commands_that_it_knows(s, tmp_path):

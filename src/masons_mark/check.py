@@ -196,10 +196,11 @@ def _variable(name: str, value: str) -> Iterator[None]:
 @contextlib.contextmanager
 def _no_hooks(folder: str) -> Iterator[None]:
     """Let git run no hook of this repository: one for `post-index-change` also runs for a temporary index, in the shared folder."""
-    empty, n = os.path.join(folder, "no-hooks"), os.environ.get("GIT_CONFIG_COUNT", "")
+    empty = os.path.join(folder, "no-hooks")
     os.mkdir(empty)
-    n = int(n) if n.isdecimal() else 0
-    with _variable("GIT_CONFIG_COUNT", str(n + 1)), _variable(f"GIT_CONFIG_KEY_{n}", "core.hooksPath"), _variable(f"GIT_CONFIG_VALUE_{n}", empty):
+    # Where `git -c` leaves its settings for the git calls below it. The last one there wins over every other place.
+    ours = "'core.hooksPath=" + empty.replace("'", "'\\''") + "'"
+    with _variable("GIT_CONFIG_PARAMETERS", f"{os.environ.get('GIT_CONFIG_PARAMETERS', '')} {ours}".strip()):
         yield
 
 
