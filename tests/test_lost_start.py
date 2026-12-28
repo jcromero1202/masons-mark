@@ -171,6 +171,36 @@ def test_nor_when_somebody_looked_in_between(repo):
     assert commit(repo, A).returncode == 5
 
 
+def test_nor_when_another_edit_was_open_at_the_end(repo):
+    """Then the lines stay "possibly A" for good, and those A's commit takes as well."""
+    edit(repo, B, "line 10", "by B")
+    tell(repo, A, "PreToolUse", "failed")
+    swap(repo, "line 3", "by nobody known")
+    swap(repo, "line 20", "by A")
+    tell(repo, B, "PreToolUse", "b2")
+    tell(repo, A, "PostToolUse", "c2")
+    swap(repo, "line 12", "by B too")
+    tell(repo, B, "PostToolUse", "b2")
+    assert L._record(repo, "f.txt")["lines"][L.line_key("+", "by A")] == [L._contested(A)]
+    assert L.evaluate(repo, "f.txt", A).unstarted == 4 and L.evaluate(repo, "f.txt", B).unstarted == 0
+    assert commit(repo, A).returncode == 5
+    assert L.claim(repo, "f.txt", A) == (2, 2)
+    assert commit(repo, A).returncode == 0
+    assert "by B" not in git(repo, "show", "HEAD:f.txt")
+
+
+def test_an_equal_line_that_goes_does_not_settle_it(repo):
+    """One copy A's with a doubt, one unknown: when one goes, the other is recorded as possibly A's, as ever."""
+    (repo / "f.txt").write_text(BASE + "same\n")
+    tell(repo, A, "PostToolUse")
+    (repo / "f.txt").write_text(BASE + "same\nsame\n")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    (repo / "f.txt").write_text(BASE + "same\n")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    assert L._record(repo, "f.txt")["lines"] == {L.line_key("+", "same"): [L._contested(A)]}
+    assert L.evaluate(repo, "f.txt", A).unstarted == 1
+
+
 def test_a_look_during_an_ordinary_edit_raises_no_doubt(repo):
     tell(repo, A, "PreToolUse")
     swap(repo, "line 20", "by A")
@@ -190,11 +220,16 @@ def test_any_id_of_a_call_will_do(repo, call):
     assert L.guard_staged(repo, A, {}) == L.EXIT_REFUSED
 
 
+def test_two_odd_ids_are_two(repo):
+    assert L._call_key("\ud800") != L._call_key("\\ud800") and L._call_key("") == ""
+
+
 def test_many_doubtful_lines_take_no_longer(repo):
     (repo / "f.txt").write_text(BASE + "same\n" * 60_000)
     tell(repo, A, "PostToolUse")
     start = L.time.monotonic()
     assert L.evaluate(repo, "f.txt", A).unstarted == 60_000
+    assert L.claim(repo, "f.txt", A) == (60_000, 0)
     assert L.time.monotonic() - start < 5          # one search per line took 24 s
 
 
@@ -249,6 +284,16 @@ def test_equal_lines_are_counted_one_by_one(repo):
         (repo / "f.txt").write_text(BASE + "same\n" * n)
         tell(repo, A, "PostToolUse", f"c{n}")
         assert L.evaluate(repo, "f.txt", A).unstarted == n
+
+
+def test_of_two_equal_lines_one_can_be_certain(repo):
+    edit(repo, B, "line 10", "by B")
+    text = (repo / "f.txt").read_text()
+    edit(repo, A, "line 30", "line 30\nsame")
+    (repo / "f.txt").write_text(text + "same\nsame\n")
+    tell(repo, A, "PostToolUse", "c2")
+    v = L.evaluate(repo, "f.txt", A)
+    assert (v.unknown, v.unstarted, v.allowed[L.line_key("+", "same")]) == (1, 1, 1)
 
 
 def test_a_file_that_comes_back_brings_its_doubt(repo):

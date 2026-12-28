@@ -700,7 +700,7 @@ def _is_session(owner: str) -> bool:
 
 def _call_key(call: str) -> str:
     """What is kept of a call's id. It comes from the agent, so any string must do: an error here would cost the whole observation."""
-    return hashlib.sha1(call.encode("utf-8", "backslashreplace")).hexdigest() if call else ""
+    return hashlib.sha1(call.encode("utf-8", "surrogatepass")).hexdigest() if call else ""
 
 
 def _starts(data: dict) -> list[list[str]]:
@@ -716,15 +716,21 @@ def _starts(data: dict) -> list[list[str]]:
     return starts + [[session, ""] for session in (open_edits if isinstance(open_edits, dict) else ()) if session not in known]
 
 
+def _own(owners: Iterable[str], session: str) -> list[int]:
+    """Where the lines are that a commit of `session` takes without a word: its own, and those that are possibly its own and
+    nobody else's (seen while only its edit was open)."""
+    return [i for i, owner in enumerate(owners) if owner in (session, CONTESTED + session)]
+
+
 def _doubts(data: dict, *places: Mapping[str, list[str]]) -> dict[str, dict[str, int]]:
-    """session -> line key -> how many of the lines credited to that session came at the end of an edit whose start nobody
-    reported, so that somebody unseen may have written them. Only the session itself has to deal with it: `lines` names it
-    as the owner, for every other session and for every other release. Never more than it owns in `places`."""
+    """session -> line key -> how many of its lines (`_own`) were there at the end of an edit whose start nobody reported, so
+    that somebody unseen may have written them. Only the session itself has to deal with it: `lines` names the owners as ever,
+    for every other session and for every other release. Never more than are its own in `places`."""
     found: dict[str, dict[str, int]] = {}
     recorded = data.get("doubts")
     for session, keys in (recorded.items() if isinstance(recorded, dict) else ()):
         for key, n in (keys.items() if isinstance(keys, dict) else ()):
-            owned = sum(list(place.get(key) or ()).count(session) for place in places)
+            owned = sum(len(_own(place.get(key) or (), session)) for place in places)
             if isinstance(n, int) and min(n, owned) > 0:
                 found.setdefault(session, {})[key] = min(n, owned)
     return found
@@ -769,15 +775,15 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         if phase == "post" and session:
             call = _call_key(call)
             mine = [s for s in starts if s == [session, call]] or [s for s in starts if s[0] == session and not (s[1] and call)]
-            unstarted = not mine       # then every line that becomes the session's own here, below or as new, gets a doubt
+            unstarted = not mine
             if mine:
                 starts.remove(mine[0])
             pending.pop(session, None)
+            for key, owners in [*lines.items(), *vanished.items()] if unstarted else ():     # and the new ones, below
+                doubt = doubts.setdefault(session, {})
+                doubt[key] = doubt.get(key, 0) + owners.count(_contested(session))
             if not others_pending:
                 solo = _contested(session)
-                for key, owners in [*lines.items(), *vanished.items()] if unstarted else ():
-                    doubt = doubts.setdefault(session, {})
-                    doubt[key] = doubt.get(key, 0) + owners.count(solo)
                 lines = {k: [session if o == solo else o for o in v] for k, v in lines.items()}
                 vanished = {k: [session if o == solo else o for o in v] for k, v in vanished.items()}
         missing = _kind(repo / rel) == "missing"
@@ -837,21 +843,19 @@ def claim(repo: Path, rel: str, me: str) -> tuple[int, int]:
     added = removed = 0
     with _FileState(repo, rel) as state:
         lines: dict[str, list[str]] = state.data.get("lines") or {}
+        doubtful = _doubts(state.data, lines).get(me, {})
+        doubts = _doubts(state.data, lines, state.data.get("vanished") or {})
         for key, owners in lines.items():
+            mine = set(_own(owners, me)[:doubtful.get(key, 0)])
+            if mine:
+                doubts[me][key] -= len(mine)
             for i, owner in enumerate(owners):
-                if owner == UNKNOWN or owner.startswith(CONTESTED):
+                if owner == UNKNOWN or owner.startswith(CONTESTED) or i in mine:
                     owners[i] = me
                     if key.startswith("-"):
                         removed += 1
                     else:
                         added += 1
-        doubts = _doubts(state.data, lines, state.data.get("vanished") or {})
-        for key, n in _doubts(state.data, lines).get(me, {}).items():      # no more doubt; the owner stays
-            doubts[me][key] -= n
-            if key.startswith("-"):
-                removed += n
-            else:
-                added += n
         state.data["doubts"] = doubts
         state.data["lines"] = lines
         state.save()
@@ -950,9 +954,8 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     gone = record.get("vanished") or {}
     doubts = _doubts(record, lines).get(me, {})
     for key, n in doubts.items():   # to the session itself, nobody knows who wrote these
-        mine = [i for i, owner in enumerate(lines[key]) if owner == me][:n]
         lines[key] = list(lines[key])
-        for i in mine:
+        for i in _own(lines[key], me)[:n]:
             lines[key][i] = UNKNOWN
     owners_all = {o for owners in lines.values() for o in owners}
     live_foreign = {o for o in owners_all if _is_session(o) and o != me
