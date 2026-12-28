@@ -23,9 +23,11 @@ usage: masons-mark [-C <dir>] <command> [args]
 commands:
   commit -m <msg> -- <paths>   commit only your own lines of the named paths
   check --run <cmd> -- <paths> run a command on exactly what that commit would contain
+  preview [--json]             show what that commit would contain, and who wrote it
   status                       list other sessions, their open files, and the commands that are running
   claim <path>...              take ownership of unattributed lines (your own shell edits)
   wait <path>...               return when it is this session's turn to change the files
+  doctor [--json]              check that the hooks are in place
   repair                       finish a commit whose shared-index update was interrupted
   install [--force]            write the git hook shims; print the Claude Code settings
   uninstall [--force]          remove the git hook shims (restoring any hook they replaced)
@@ -62,6 +64,13 @@ COMMAND_HELP = {
              "your turn. 3: waiting would not end, and the text says what to do instead. 4: the\n"
              "other session still has the file, after an hour or --timeout. --alone waits until\n"
              "the files can be changed through the shell, not only with the edit tool."),
+    "preview": ("preview [--json] [--session <id>] [--leave-out <path>]...",
+                "Show what `commit` would record for this session (or the one named) if it named all its files: every change,\n"
+                "who wrote it, and what would stop it. Commits nothing and changes no record. Exit 0: it would go through.\n"
+                "3: nothing to commit. 5: it would be refused. 4: no answer. It ignores MASONS_MARK_ADOPT and its kind."),
+    "doctor": ("doctor [--json]",
+               "Check that the git hooks run and that the settings of Claude Code and Codex report the start and the end of\n"
+               "edits. Changes nothing. Exit 0: no problem found; it says so when something cannot be seen from here. 1: a problem."),
     "repair": ("repair", "Finish a commit whose shared-index update was interrupted."),
     "install": ("install [--force]",
                 "Write the git hook shims and print the Claude Code settings. A hook masons-mark\n"
@@ -106,6 +115,28 @@ def parse(cmd: str, args: list[str]) -> dict:
         if args:
             raise Usage(f"{cmd} takes no arguments (got {args[0]!r})")
         return {}
+    if cmd == "doctor":
+        if args not in ([], ["--json"]):
+            raise Usage(f"takes only --json (got {' '.join(args)!r})")
+        return {"json": bool(args)}
+    if cmd == "preview":
+        found: dict = {"json": False, "session": "", "leave_out": []}
+        rest = list(args)
+        while rest:
+            arg = rest.pop(0)
+            if arg == "--json":
+                found["json"] = True
+            elif arg in ("--session", "--leave-out"):
+                if not rest or not rest[0]:
+                    raise Usage(f"{arg} needs a value")
+                value = rest.pop(0)
+                if arg == "--session":
+                    found["session"] = value
+                else:
+                    found["leave_out"].append(value)
+            else:
+                raise Usage(f"unknown argument {arg!r}")
+        return found
     if cmd in ("install", "uninstall"):
         unknown = [a for a in args if a != "--force"]
         if unknown:
@@ -311,6 +342,16 @@ def _run(cmd: str, args: list[str], opts: dict) -> int:
             return 1
         print("masons-mark repair: nothing is left unfinished.")
         return 0
+    if cmd == "doctor":
+        from . import doctor
+        found = doctor.look(repo)
+        print(json.dumps(found) if opts["json"] else doctor.report(found))
+        return int(found["state"] == doctor.FAULT)
+    if cmd == "preview":
+        from . import preview
+        found = preview.answer(repo, opts["session"] or me or "", [_inside(repo, p) for p in opts["leave_out"]])
+        print(json.dumps(found) if opts["json"] else dress(preview.report(found)))
+        return preview.CODES.get(found["state"], 4)
     if cmd == "status":
         print(dress(L.status(repo, me)))
         try:

@@ -4,6 +4,22 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-28
+
+Two commands that only look. Which change is refused, what a commit takes, the hooks and the records are as in 0.5.1, and the files that
+decide it are unchanged. Install the new version; nothing else has to be done.
+
+### Added
+
+- `masons-mark preview` shows what `masons-mark commit` would take right now, who wrote each change, and what would stop it, without committing
+  anything. With `--json` it gives the same to an editor or a script, with a fingerprint of what it saw, so that they can tell when the answer is old.
+- `masons-mark doctor` checks the setup: git hooks that are missing or do nothing, agent settings that report only half of an edit or cannot be
+  read, and files with lines of an edit whose start was lost. What cannot be seen from the repository is called "not known".
+
+### Changed
+
+- `masons-mark check` names the tree it tested when the command fails too, as it did when it passed.
+
 ## [0.5.1] - 2026-12-28
 
 A fix. Install the new version; the git hooks and the agent settings stay as they are.

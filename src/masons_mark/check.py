@@ -553,7 +553,7 @@ def _check(repo: Path, opts: Options, paths: list[str], me: str) -> int:
             _say(f"NOTE the command changed {_some(changed)} in the copy. Your commit will not have that change")
         if code:
             _help(repo, copy, me, files, opts.command)
-            _say(f"FAILED (exit {code}) on what this commit would contain. Nothing was committed.")
+            _say(f"FAILED (exit {code}) on what this commit would contain, tree {tree[:12]}. Nothing was committed.")
             return EXIT_FAILED
         _say(f"PASSED on what this commit would contain, tree {tree[:12]}. After you commit, `git rev-parse HEAD^{{tree}}` "
              "starts with the same when nothing changed since.")

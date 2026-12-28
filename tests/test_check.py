@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -172,6 +173,8 @@ def test_a_command_that_fails(repo):
     edit(repo, A, "line 2\n", "line 2 of A\n")
     done = run(repo, "echo said; echo complained >&2; exit 7")
     assert done.returncode == FAILED and "FAILED (exit 7)" in done.stderr
+    passed = run(repo, "true").stderr
+    assert re.search(r"tree (\w{12})", done.stderr)[1] == re.search(r"tree (\w{12})", passed)[1]
     assert done.stdout == "said\n" and "complained" in done.stderr
 
 

@@ -67,7 +67,7 @@ still uncommitted in the working tree:
 
 == Alpha checks what its commit would contain: there it fails, so alpha waits for beta
   NameError: name 'shout' is not defined
-  masons-mark check: FAILED (exit 1) on what this commit would contain. Nothing was committed.
+  masons-mark check: FAILED (exit 1) on what this commit would contain, tree 8d1f0a6c3b2e. Nothing was committed.
   masons-mark: committed 91c0f5e on main.
   PASSED on what this commit would contain
   masons-mark: committed c2d7a18 on main.
@@ -82,8 +82,8 @@ You need Python 3.10 or later, git, and `pipx` or `uv`. Three steps, about five 
 **1. The tool**
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.5.1
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.5.1
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.6.0
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.6.0
 ```
 
 **2. The git hooks**, once per repository
@@ -244,10 +244,12 @@ establish whose lines are whose, it commits nothing and tells you why.
 ```sh
 masons-mark status                          # who else is working here, in which files, and what is still running
 masons-mark check --run "pytest -q" -- src/parser.py tests/test_parser.py    # test what the next line would commit
+masons-mark preview                         # what a commit would take now, and who wrote each change
 masons-mark commit -m "Fix the parser" -- src/parser.py tests/test_parser.py
 masons-mark commit -F msg.txt -- src/       # a directory covers the files under it
 masons-mark claim src/parser.py             # "the unattributed lines here are mine"
 masons-mark wait src/parser.py              # returns when it is your turn (run it in the background)
+masons-mark doctor                          # are the hooks in place?
 masons-mark repair                          # finish a commit that was interrupted
 masons-mark <command> --help               # each command's own usage; changes nothing
 ```
@@ -317,7 +319,7 @@ happen when you forget to name a file. So ask about the commit itself:
 $ masons-mark check --run "python -m pytest -q" -- src/parser.py
 masons-mark check: 1 file(s) on top of 4be1c02a, in a clean copy: python -m pytest -q
 E   ImportError: cannot import name 'tokens' from 'lexer'
-masons-mark check: FAILED (exit 1) on what this commit would contain. Nothing was committed.
+masons-mark check: FAILED (exit 1) on what this commit would contain, tree 8d1f0a6c3b2e. Nothing was committed.
 ```
 
 It builds the tree that `masons-mark commit` would record for these paths, with your lines only, puts it in a clean copy outside the
@@ -359,6 +361,27 @@ What it cannot see:
   command that writes *into* an existing one changes yours too. (Scripts, settings and package records are real copies.)
 - **Commit hooks, submodules and Git LFS.** The commit hooks do not run, so a hook that changes the commit is not part of the check. Submodules are empty in the copy.
   Files that Git LFS or another filter fetches need that filter's own settings.
+
+### See what a commit would take
+
+```sh
+masons-mark preview                       # for people
+masons-mark preview --json                # for an editor or a script
+```
+
+It shows each uncommitted change, who wrote it as far as that was reported, and whether `commit` would take it if you named all your files; when
+the commit would be refused, why. It commits nothing and leaves the records, the index and your files as they are. Outside an agent,
+name the session with `--session <id>` (`masons-mark status` lists them); `--leave-out <path>` looks at the commit without that file. Exit codes: `0` it would go through, `3` nothing to
+commit, `5` it would be refused, `4` no answer, for instance during a merge or with more than 300 changed files.
+
+In the JSON, `verdict` is `recorded` only when every change in the commit has a reported author and the hooks could be checked; otherwise it is `uncertain`, and `doubts` says why.
+It is about who wrote the lines, not about whether they work: that is what `check` is for.
+
+### Is it set up right?
+
+`masons-mark doctor` looks whether the git hooks are there and can run, whether the settings of Claude Code and Codex report the start and the end
+of edits, and whether a file holds lines of an edit whose start was lost. It exits `1` when it finds a problem. What it cannot see, such as a hook script of
+your own that calls Mason's Mark, it calls "not known", never fine. It reads the settings files; it does not run the hooks, and an agent may ignore a settings file for a reason of its own.
 
 ### Who else is here
 

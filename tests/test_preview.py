@@ -1,0 +1,491 @@
+"""`masons-mark preview` against the real commit, in made-up repositories."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+
+import pytest
+
+import story as S
+from story import A, B, Story
+
+from conftest import MM
+
+CODES = {"ready": 0, "nothing": 3, "refused": 5}
+
+
+@pytest.fixture(params=["edits only", "shell too"])
+def make(request, tmp_path, monkeypatch):
+    """A repository with a story in it. With "shell too", turns are active, as for agents that report shell calls."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    def build(play=None, *, hooks: bool = True) -> Story:
+        s = Story(tmp_path / f"r{len(list(tmp_path.iterdir()))}", hooks=hooks)
+        if request.param == "shell too":
+            s.shell(A, "true")
+            s.shell(B, "true")
+        if play:
+            play(s)
+        return s
+    return build
+
+
+def ask(s: Story, me: str = A, leave_out=(), env=None) -> dict:
+    named = [x for rel in leave_out for x in ("--leave-out", rel)]
+    out = s.run([*MM, "preview", "--json", *(["--session", me] if me else []), *named], check=False, more=env)
+    assert not out.stderr, out.stderr
+    answer = json.loads(out.stdout)
+    assert out.returncode == CODES.get(answer["state"], 4)
+    return answer
+
+
+def disk(s: Story) -> dict[str, str]:
+    """Every file of the repository with its content, .git included, but for the lock file."""
+    return {str(p.relative_to(s.repo)): hashlib.sha256(p.read_bytes()).hexdigest() for p in s.repo.rglob("*")
+            if p.is_file() and not p.name.endswith(".lock")}
+
+
+def look(s: Story, me: str = A, **more) -> dict:
+    before = disk(s)
+    answer = ask(s, me, **more)
+    assert disk(s) == before, "the preview changed the repository"
+    if answer["state"] == "refused":
+        assert answer["reasons"] and answer["engine_text"]
+    return answer
+
+
+def commit(s: Story, me: str, paths: list[str]) -> subprocess.CompletedProcess:
+    return s.run([*MM, "commit", "-m", "Next", "--", *paths], session=me, check=False)
+
+
+def same_as_commit(s: Story, answer: dict, me: str = A) -> None:
+    """The real commit of the same files records exactly the previewed tree, or stops too."""
+    head = s.git("rev-parse", "HEAD")
+    done = commit(s, me, answer["paths"])
+    if answer["state"] == "ready":
+        assert done.returncode == 0, done.stderr
+        assert s.git("rev-parse", "HEAD^{tree}").strip() == answer["tree"]
+    else:
+        assert done.returncode != 0 and s.git("rev-parse", "HEAD") == head
+
+
+def kinds(answer: dict, place: str = "in") -> list[str]:
+    return [e["author"]["kind"] for f in answer["files"] for e in f["edits"] if e["place"] == place]
+
+
+def doubts(answer: dict) -> set[str]:
+    return {d["what"] for d in answer["doubts"]}
+
+
+# ── same final text, another history ─────────────────────────────────────────
+
+
+def test_same_final_diff_other_history(make):
+    one, two = make(S.one_author), make(S.two_authors)
+    assert one.git("diff") == two.git("diff")           # all that git, or a viewer of diffs, can know
+    a, b = look(one), look(two)
+    assert (a["verdict"], kinds(a), kinds(a, "out")) == ("recorded", ["this", "this"], [])
+    assert (b["verdict"], kinds(b), kinds(b, "out")) == ("recorded", ["this"], ["other"])
+    assert a["tree"] != b["tree"]
+    same_as_commit(one, a)
+    same_as_commit(two, b)
+
+
+def test_the_other_session_sees_its_own_part(make):
+    s = make(S.two_authors)
+    b = look(s, B)
+    assert kinds(b) == ["this"] and "goodbye, " in b["files"][0]["after"] and "hello, " not in b["files"][0]["after"]
+    same_as_commit(s, b, B)
+
+
+# ── refusals, each beside a valid case ───────────────────────────────────────
+
+
+def test_neighbouring_lines_stop_it_and_separate_lines_do_not(make):
+    s = make(S.adjacent)
+    a = look(s)
+    assert a["verdict"] == "refused" and a["reasons"] == [{"file": "notes.txt", "why": "adjacent", "sessions": [B]}]
+    same_as_commit(s, a)
+    s = make()
+    s.edit(A, "notes.txt", "one", "one, by Anna")
+    s.edit(B, "notes.txt", "three", "three, by Bram")
+    a = look(s)
+    assert a["verdict"] == "recorded" and kinds(a) == ["this"]
+    same_as_commit(s, a)
+
+
+def test_a_new_file_of_two_sessions_stops_it_and_of_one_does_not(make):
+    s = make()
+    s.edit(A, "new.txt", "", "anna\n")
+    a = look(s)
+    assert a["verdict"] == "recorded" and a["files"][0]["before"] == "" and a["files"][0]["after"] == "anna\n"
+    s.edit(B, "new.txt", "", "bram\n")
+    a = look(s)
+    assert a["verdict"] == "refused" and a["reasons"][0]["why"] == "whole_file"
+    same_as_commit(s, a)
+
+
+def test_leaving_the_file_out_makes_the_rest_possible(make):
+    s = make(S.adjacent)
+    s.edit(A, "greet.py", '"hello " + name', '"hello, " + name')
+    assert look(s)["verdict"] == "refused"
+    a = look(s, leave_out=["notes.txt"])
+    assert a["verdict"] == "recorded" and a["paths"] == ["greet.py"]
+    same_as_commit(s, a)
+
+
+def test_overlapping_edits_are_contested(make):
+    s = make()
+    s.edit(A, "notes.txt", "three", "three, by Anna")
+    s.calls += 1
+    given = {"file_path": str(s.repo / "notes.txt")}
+    for who in (A, B):
+        s._tell("PreToolUse", who, "Edit", given)
+    s.by_hand("notes.txt", "one", "one, by one of them")
+    s._tell("PostToolUse", A, "Edit", given)
+    a = look(s)
+    assert a["verdict"] == "refused" and a["reasons"][0]["why"] == "contested"
+    same_as_commit(s, a)
+
+
+# ── shell ────────────────────────────────────────────────────────────────────
+
+
+def test_shell_work_of_another_session_stays_out(make):
+    s = make(S.shell)
+    a = look(s)
+    assert a["verdict"] == "recorded" and a["paths"] == ["greet.py"] and kinds(a, "out") == ["shell_other"]
+    same_as_commit(s, a)
+    b = look(s, B)
+    assert b["verdict"] == "recorded" and kinds(b) == ["shell_this"]
+    same_as_commit(s, b, B)
+
+
+def test_a_new_file_made_by_a_shell_command(make):
+    s = make()
+    s.shell(A, "true")
+    s.shell(B, "printf 'x\\n' > made.txt; printf '\\0\\1' > made.bin")
+    s.edit(A, "greet.py", '"hello " + name', '"hello, " + name')
+    a, b = look(s), look(s, B)
+    assert a["verdict"] == b["verdict"] == "recorded"
+    assert kinds(a) == ["this"] and kinds(a, "out") == ["shell_other"] * 2 and kinds(b) == ["shell_this"] * 2
+    same_as_commit(s, b, B)
+    same_as_commit(s, look(s))
+
+
+def test_shell_contention_stops_the_file(make):
+    s = make()
+    s.shell(A, "true")
+    s.edit(A, "notes.txt", "three", "three, by Anna")
+    s.calls += 1
+    s._tell("PreToolUse", B, "Bash", {"command": "python gen.py"})       # it may write anything
+    s.by_hand("notes.txt", "one", "one, by a program")
+    s._tell("PostToolUse", B, "Bash", {"command": "python gen.py"})
+    a = look(s)
+    assert a["verdict"] == "refused" and a["reasons"][0]["why"].startswith("shell"), a
+    assert "masons-mark check" not in a["engine_text"]
+    same_as_commit(s, a)
+
+
+def test_after_a_shell_command_an_unreported_change_is_not_ours(make):
+    """Found in review: the whole file counted as Anna's, as she was its only shell writer."""
+    s = make()
+    s.shell(A, "true")
+    s.shell(A, "printf 'one, by Anna\\ntwo\\nthree\\n' > notes.txt")
+    assert look(s)["verdict"] == "recorded"
+    s.by_hand("notes.txt", "three", "three, by nobody known")
+    a = look(s)
+    assert a["verdict"] == "uncertain" and "unknown" in doubts(a)
+    same_as_commit(s, a)
+
+
+# ── what nobody reported ─────────────────────────────────────────────────────
+
+
+def test_an_unreported_line_is_named(make):
+    s = make(S.unreported)
+    a = look(s)
+    assert a["verdict"] == "uncertain" and doubts(a) == {"unknown"} and sorted(kinds(a)) == ["this", "unknown"]
+    same_as_commit(s, a)
+
+
+def test_its_own_silence_is_said(make):
+    """After some hours others may take over its lines."""
+    s = make(S.one_author)
+    s.quiet(A)
+    a = look(s)
+    assert a["verdict"] == "uncertain" and doubts(a) == {"session_quiet"}
+    same_as_commit(s, a)
+
+
+def test_one_edit_of_two_writers_has_no_single_author(make):
+    s = make()
+    s.edit(A, "notes.txt", "one", "one, by Anna")
+    s.edit(B, "notes.txt", "two", "two, by Bram")
+    s.quiet(B)
+    a = look(s)
+    assert kinds(a) == ["mixed"] and a["files"][0]["edits"][0]["author"]["sessions"] == sorted([A, B])
+    assert a["verdict"] == "uncertain" and doubts(a) == {"mixed"}
+    same_as_commit(s, a)
+
+
+def test_an_equal_line_of_two_writers_has_no_certain_author(make):
+    s = make()
+    s.edit(A, "notes.txt", "one", "one\nthe same")
+    s.edit(B, "notes.txt", "three", "the same\nthree")
+    s.quiet(B)
+    a = look(s)
+    assert kinds(a) == ["unclear", "unclear"] and a["verdict"] == "uncertain" and doubts(a) == {"unclear"}
+    same_as_commit(s, a)
+
+
+def test_a_quiet_session_is_named(make):
+    s = make(S.two_authors)
+    s.quiet(B)
+    a = look(s)
+    assert a["verdict"] == "uncertain" and doubts(a) == {"quiet"} and len(kinds(a)) == 2
+    same_as_commit(s, a)
+
+
+def test_agent_that_reports_only_the_end_of_edits(make):
+    """Mason's Mark credits such an agent with everything new in the file. Only its settings tell."""
+    s = make()
+    s.by_hand("notes.txt", "three", "three, by nobody known")
+    s.by_hand("notes.txt", "one", "one, by Anna")
+    s.calls += 1
+    s._tell("PostToolUse", A, "Edit", {"file_path": str(s.repo / "notes.txt")})
+    entry = [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "masons-mark hook"}]}]
+    s.write(".claude/settings.json", json.dumps({"hooks": {"PostToolUse": entry}}))
+    a = look(s)
+    assert a["verdict"] == "uncertain" and "ends_only" in doubts(a)
+    s.write(".claude/settings.json", json.dumps({"hooks": {"PostToolUse": entry, "PreToolUse": entry}}))
+    assert look(s)["agents"]["Claude Code"] == "ok"
+
+
+def test_a_lost_start_report_is_noticed_without_settings(make):
+    s = make()
+    s.by_hand("notes.txt", "three", "three, by nobody known")
+    s.by_hand("notes.txt", "one", "one, by Anna")
+    s.calls += 1
+    s._tell("PostToolUse", A, "Edit", {"file_path": str(s.repo / "notes.txt")})
+    a = look(s)
+    assert a["verdict"] in ("uncertain", "refused", "nothing") and "this" not in kinds(a), a
+    same_as_commit(s, a)
+
+
+def test_a_lost_start_while_another_edit_is_open(make):
+    """Then the lines stay recorded as possibly this session's, which a commit takes as well."""
+    s = make(S.one_author)
+    given = {"file_path": str(s.repo / "notes.txt")}
+    s.calls += 1
+    s._tell("PreToolUse", A, "Edit", given)           # fails, so it never ends
+    s.by_hand("notes.txt", "one", "one, by nobody known")
+    s.calls += 1
+    s._tell("PreToolUse", B, "Edit", given)
+    s.calls += 1
+    s._tell("PostToolUse", A, "Edit", given)
+    a = look(s)
+    assert "unknown" in doubts(a) and "unknown" in kinds(a)
+
+
+# ── hooks ────────────────────────────────────────────────────────────────────
+
+
+def test_missing_broken_and_foreign_hooks(make):
+    assert doubts(look(make(S.one_author, hooks=False))) == {"hook_missing"}
+    s = make(S.one_author)
+    assert look(s)["verdict"] == "recorded"
+    hook = s.repo / ".git/hooks/pre-commit"
+    hook.chmod(0o644)
+    assert doubts(look(s)) == {"hook_broken"}
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    assert doubts(look(s)) == {"hook_unverified"}
+
+
+def test_a_repository_without_records(make, tmp_path):
+    s = Story(tmp_path / "plain", hooks=False)
+    s.by_hand("notes.txt", "one", "ONE")
+    assert look(s)["verdict"] == "no_records" and not (s.repo / ".git/masons-mark").exists()
+
+
+# ── what makes an answer old ─────────────────────────────────────────────────
+
+
+def test_the_answer_is_bound_to_what_it_saw(make):
+    s = make(S.two_authors)
+    first = look(s)["binding"]
+    assert look(s)["binding"] == first                      # nothing happened: the same answer
+    s.write("unrelated.txt", "x\n")
+    assert look(s)["binding"]["folder"] != first["folder"]
+    (s.repo / "unrelated.txt").unlink()
+    assert look(s)["binding"]["id"] == first["id"]
+    s.git("add", "greet.py")
+    assert look(s)["binding"]["index"] != first["index"]
+    s.git("reset", "-q")
+    s.git("commit", "-q", "--allow-empty", "-m", "Elsewhere", session=B)
+    assert look(s)["binding"]["head"] != first["head"]
+    s.quiet(B)
+    assert look(s)["binding"]["ownership"] != first["ownership"]
+
+
+def test_what_was_staged_by_hand(make):
+    s = make(S.two_authors)
+    s.git("add", "greet.py")
+    a = look(s)
+    same_as_commit(s, a)
+
+
+# ── odd files ────────────────────────────────────────────────────────────────
+
+
+def test_odd_files(make):
+    s = make()
+    s.edit(A, "a file with spaces é.txt", "", "x\n")
+    s.edit(A, "last line open.txt", "", "no newline")
+    for name, data in {"blob.bin": b"\0\1\2", "latin.txt": b"caf\xe9\n"}.items():
+        s.calls += 1
+        given = {"file_path": str(s.repo / name)}
+        s._tell("PreToolUse", A, "Write", given)
+        (s.repo / name).write_bytes(data)
+        s._tell("PostToolUse", A, "Write", given)
+    a = look(s)
+    assert a["verdict"] == "recorded" and len(a["files"]) == 4, a
+    assert {f["path"] for f in a["files"] if f["after"] is None} == {"blob.bin", "latin.txt"}
+    same_as_commit(s, a)
+
+
+def test_a_deleted_file(make):
+    s = make()
+    s.calls += 1
+    given = {"file_path": str(s.repo / "notes.txt")}
+    s._tell("PreToolUse", A, "Edit", given)
+    (s.repo / "notes.txt").unlink()
+    s._tell("PostToolUse", A, "Edit", given)
+    a = look(s)
+    assert a["verdict"] == "recorded" and a["files"][0]["after"] == ""
+    same_as_commit(s, a)
+
+
+# ── no answer is better than a wrong one ─────────────────────────────────────
+
+
+def test_steering_variables_are_ignored(make):
+    s = make(S.adjacent)
+    for steer in ({"MASONS_MARK_OFF": "1"}, {"MASONS_MARK_ADOPT": B}, {"MASONS_MARK_CLAIM": "notes.txt"}):
+        assert ask(s, env=steer)["verdict"] == "refused"
+    lost = s.run([*MM, "preview", "--json", "--session", A], check=False, more={"GIT_DIR": "/nowhere"})
+    assert lost.returncode == 2 and not lost.stdout
+
+
+def test_bad_questions(make, tmp_path):
+    s = make(S.one_author)
+    assert ask(s, "")["verdict"] == "choose"
+    assert ask(s, "nobody-here")["verdict"] == "nothing"
+    assert ask(s, "../../etc")["verdict"] == "not_checked"
+
+
+def test_during_a_merge(make):
+    s = make(S.one_author)
+    (s.repo / ".git/MERGE_HEAD").write_text(s.git("rev-parse", "HEAD"))
+    assert ask(s)["verdict"] == "not_checked"
+
+
+def test_a_linked_worktree(make, tmp_path):
+    s = make()
+    s.git("worktree", "add", "-q", str(tmp_path / "linked"))
+    s.repo = tmp_path / "linked"
+    s.edit(A, "notes.txt", "one", "one, by Anna")
+    a = ask(s)
+    assert a["verdict"] == "recorded" and a["paths"] == ["notes.txt"]
+    same_as_commit(s, a)
+
+
+def test_many_files_in_time(make):
+    s = make()
+    for n in range(290):
+        s.write(f"many/{n}.txt", "x\n" * 50)
+    s.edit(A, "notes.txt", "one", "one, by Anna")
+    start = time.monotonic()
+    a = ask(s)
+    took = time.monotonic() - start
+    print(f"290 changed files: {took:.1f} s")
+    assert a["verdict"] == "recorded" and took < 30
+    for n in range(290, 310):
+        s.write(f"many/{n}.txt", "x\n")
+    assert ask(s)["verdict"] == "not_checked"
+
+
+# ── for people ───────────────────────────────────────────────────────────────
+
+
+def test_the_words_say_what_the_json_says(make):
+    s = make(S.two_authors)
+    out = s.run([*MM, "preview", "--session", A])
+    assert "Would be committed:\n  greet.py: line 2, +1 -1: this session\n" in out.stdout
+    assert "Would stay in the working tree:\n  greet.py: line 10, +1 -1: session " in out.stdout
+    assert out.stdout.endswith("this commit would go through; nothing was committed.\n") and not out.stderr
+    s = make(S.adjacent)
+    out = s.run([*MM, "preview", "--session", A], check=False)
+    assert out.returncode == 5 and "adjacent" in out.stdout and out.stdout.endswith("this commit would be refused.\n")
+    s = make()
+    s.edit(A, "long.txt", "", "x\n" * 100)
+    assert "  long.txt: line 1, +100 -0: this session\n" in s.run([*MM, "preview", "--session", A]).stdout
+    s = make(S.unreported)
+    assert "Not certain: 1 change(s) that would be committed: nobody reported it." in s.run([*MM, "preview", "--session", A]).stdout
+
+
+def test_without_a_name_it_is_the_calling_session(make):
+    s = make(S.two_authors)
+    assert json.loads(s.run([*MM, "preview", "--json"], session=B).stdout)["session"] == B
+    out = s.run([*MM, "preview"], check=False)
+    assert out.returncode == 4 and "no session was named" in out.stdout
+
+
+@pytest.mark.parametrize("args", [["--sesion", A], ["--session"], ["--session", ""], ["--leave-out"], ["--leave-out", "/etc/passwd"], ["greet.py"]])
+def test_a_wrong_command_line_is_no_answer(make, args):
+    s = make(S.one_author)
+    out = s.run([*MM, "preview", "--json", *args], check=False)
+    assert out.returncode == 2 and not out.stdout and out.stderr
+
+
+def test_the_environment_comes_back(make, monkeypatch):
+    from masons_mark import preview
+    s = make(S.one_author)
+    monkeypatch.setenv("MASONS_MARK_ADOPT", B)
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    monkeypatch.delenv("MASONS_MARK_STATE_DIR")
+    before = dict(preview.os.environ)
+    assert preview.answer(s.repo, A, [])["state"] == "ready"
+    assert dict(preview.os.environ) == before
+
+
+@pytest.mark.parametrize("what", ["a file", "the records"])
+def test_what_changes_during_the_look_is_looked_at_again(make, monkeypatch, what):
+    from masons_mark import preview
+    monkeypatch.delenv("MASONS_MARK_STATE_DIR")
+    s = make(S.one_author)
+    real, looks, times = preview._look, [], [1]
+
+    def look_and_change(*args):
+        found = real(*args)
+        looks.append(1)
+        if len(looks) <= times[0]:
+            if what == "a file":
+                s.write("greet.py", (s.repo / "greet.py").read_text() + "# more\n")
+            else:
+                record = next((s.repo / ".git/masons-mark/files").glob("*.json"))
+                record.write_text(record.read_text() + " " * len(looks))
+        return found
+
+    monkeypatch.setattr(preview, "_look", look_and_change)
+    a = preview.answer(s.repo, A, [])
+    assert a["state"] == "ready" and len(looks) == 2
+    assert what != "a file" or "# more\n" in a["files"][0]["after"]
+    looks.clear()
+    times[0] = 99
+    a = preview.answer(s.repo, A, [])
+    assert a["state"] == "not_checked" and "kept changing" in a["why"]
