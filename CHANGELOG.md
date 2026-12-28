@@ -4,6 +4,17 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-28
+
+A fix. There is nothing to install again.
+
+### Fixed
+
+- When the start of an edit was never reported (the hook before it failed, or the settings send only the end), everything new in the file was
+  credited to the session that made the edit, also what somebody else had written, and nothing said so. Now a commit of such lines says that they
+  may be somebody else's, and in a file shared with a live session it asks for a `claim` first. For every other session nothing changes: the lines are
+  still held back from their commits. An edit that waited long for an approval, or two edits of one session at once, are not mistaken for this.
+
 ## [0.5.0] - 2026-12-25
 
 Check what you are about to commit. Which change is refused, what a commit takes, the hooks and the records are as in 0.4.0, and the files that

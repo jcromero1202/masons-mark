@@ -82,8 +82,8 @@ You need Python 3.10 or later, git, and `pipx` or `uv`. Three steps, about five 
 **1. The tool**
 
 ```sh
-pipx install git+https://github.com/jcromero1202/masons-mark@v0.5.0
-# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.5.0
+pipx install git+https://github.com/jcromero1202/masons-mark@v0.5.1
+# or: uv tool install git+https://github.com/jcromero1202/masons-mark@v0.5.1
 ```
 
 **2. The git hooks**, once per repository
@@ -468,6 +468,10 @@ where it can.
   sees (a formatter in another terminal, a peer's script) writes the same file in that time,
   its lines are credited to you too. If another session's edit of the file was open at the same
   moment, the lines are marked uncertain instead (see below).
+- **An edit whose start was not reported has no certain author.** The hook before an edit tells your lines from what was
+  there already. When it did not run (it failed, or your settings send only the end of a call), your commit of a file that
+  you have to yourself still takes every new line in it, and says so. In a file you share with a live session it asks for a
+  `claim`. To other sessions these lines are yours, as always.
 - **A commit hook that stages files can add a peer's lines.** The commit command checks
   ownership and then runs your commit hooks. A hook that runs `git add` on a file
   (a formatter, say) stages the whole working file, including lines another live session

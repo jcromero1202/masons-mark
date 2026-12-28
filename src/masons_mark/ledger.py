@@ -54,6 +54,7 @@ UNKNOWN = "?"
 CONTESTED = "!"   # prefix: "!a,b" = written while sessions a and b had edits open; "!" alone = damaged record
 DEFAULT_LIVE_TTL_SECS = 6 * 3600
 PENDING_TTL_SECS = 120          # an edit hook pair (before/after) is open at most this long
+STARTS_KEPT = 100               # per file: starts of edits that did not end yet, or never will (refused, failed)
 STATE_TAG = ".masons-mark-state"
 STATE_ENTRIES = {STATE_TAG, "files", "live", "commits", "warned", "inflight.json", "inflight",
                  "turns"}
@@ -690,20 +691,40 @@ def _contested(*sessions: str) -> str:
 
 
 def _participants(owner: str) -> set[str]:
-    return {p for p in owner[1:].split(",") if p} if owner.startswith(CONTESTED) else set()
+    return {p for p in owner[1:].split(",") if p and p != UNKNOWN} if owner.startswith(CONTESTED) else set()
+
+
+def _unstarted(session: str) -> str:
+    """The owner of what is new at the end of an edit whose start was never reported: that session, or somebody unseen."""
+    return CONTESTED + ",".join(sorted({UNKNOWN, session}))
+
+
+def _credited(owner: str) -> str:
+    """The session such an owner stands for; any other owner as it is. Read like this, every record is what it was before
+    0.5.1, and so is every decision about another session's lines."""
+    return next(iter(_participants(owner))) if owner.startswith(CONTESTED) and UNKNOWN in owner else owner
+
+
+def _seen_by(owner: str, me: str) -> str:
+    """Such an owner as `me` has to take it: to the session itself nobody knows who wrote these lines."""
+    session = _credited(owner)
+    return UNKNOWN if session != owner and session == me else session
 
 
 def _is_session(owner: str) -> bool:
     return bool(owner) and owner != UNKNOWN and not owner.startswith(CONTESTED)
 
 
-def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str = ""
+def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str = "", call: str = ""
             ) -> dict[str, list[str]]:
     """Reconcile the recorded owners with the file's current diff; new lines go to `owner`.
 
     The diff is read while holding the record's lock, so a slower observer can never
     overwrite a newer record with an older snapshot. If a git read fails, nothing is
-    saved. `phase` is "pre" or "post" for an edit tool's hook pair.
+    saved. `phase` is "pre" or "post" for an edit tool's hook pair, `call` that call's id if known.
+
+    Only the look before an edit tells its lines from what somebody else had written until then. Without
+    it (the hook failed, or the settings do not send it) the new lines go to `_unstarted(session)`.
 
     A line that appears while ANOTHER session has an edit of this file open may be that
     session's, so it is recorded as contested (``!<sessions>``), never as unknown: an
@@ -728,7 +749,15 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
             fill = staged_fill = CONTESTED
         elif others_pending:
             fill = staged_fill = _contested(owner, *others_pending)
+        starts = [s for s in state.data.get("starts") or [] if isinstance(s, list) and len(s) == 2]
         if phase == "post" and session:
+            # Not from `pending`: that forgets an edit that waited two minutes for its approval, and it
+            # holds one entry for two edits of one session at once.
+            mine = [s for s in starts if s[0] == session and (s[1] == call or not (s[1] and call))]
+            if mine:
+                starts.remove(mine[0])
+            elif session not in (state.data.get("pending") or {}) and fill == session:
+                fill = _unstarted(session)
             pending.pop(session, None)
             if not others_pending:
                 solo = _contested(session)
@@ -751,7 +780,8 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
             # Re-review, finding 1: an unknown copy counts as a different owner too, so
             # [?, B] shrinking to one copy leaves a survivor that may be B's.
             if len(old) > count and len(set(old)) > 1:
-                owners = [_contested(*old)] * len(owners)
+                who = {_credited(o) for o in old}
+                owners = [_contested(*who) if len(who) > 1 else _unstarted(*who)] * len(owners)
             fresh = max(0, worktree[key] - len(owners))   # new in the working file: the editor's
             owners.extend([fill] * fresh)
             owners.extend([staged_fill] * (count - len(owners)))  # seen only staged
@@ -761,11 +791,13 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         elif missing:
             for key, old in lines.items():
                 gone = [o for o in old[len(merged.get(key, [])):]
-                        if key.startswith("+") and o != owner and o != UNKNOWN]
+                        if key.startswith("+") and _credited(o) != owner and o != UNKNOWN]
                 if gone:
                     vanished[key] = list(vanished.get(key, [])) + gone
         if phase == "pre" and session:
             pending[session] = now
+            starts = [*starts, [session, call]][-STARTS_KEPT:]
+        state.data["starts"] = starts
         state.data["lines"] = merged
         state.data["vanished"] = vanished
         state.data["pending"] = pending
@@ -787,7 +819,8 @@ def claim(repo: Path, rel: str, me: str) -> tuple[int, int]:
         lines: dict[str, list[str]] = state.data.get("lines") or {}
         for key, owners in lines.items():
             for i, owner in enumerate(owners):
-                if owner == UNKNOWN or owner.startswith(CONTESTED):
+                seen = _seen_by(owner, me)
+                if seen == UNKNOWN or seen.startswith(CONTESTED):
                     owners[i] = me
                     if key.startswith("-"):
                         removed += 1
@@ -874,6 +907,7 @@ class Verdict:
     removed: dict[str, int] = field(default_factory=dict)  # owner -> how many of its lines are removals
     unknown_removed: int = 0              # how many unattributed lines are removals
     discarded: int = 0                    # lines (not authors) a deletion would discard
+    unstarted: int = 0                    # lines new at the end of an edit of mine that no start was reported of
 
     @property
     def shared(self) -> bool:
@@ -884,8 +918,10 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
              env: Mapping[str, str] | None = None, now: float | None = None) -> Verdict:
     env = os.environ if env is None else env
     adopt = adopt_list(env)
-    lines = observe(repo, rel, UNKNOWN)  # refresh: anything unrecorded becomes unknown
-    gone = _record(repo, rel).get("vanished") or {}
+    recorded = observe(repo, rel, UNKNOWN)  # refresh: anything unrecorded becomes unknown
+    lines = {k: [_seen_by(o, me) for o in v] for k, v in recorded.items()}
+    unstarted = sum(o != UNKNOWN and _seen_by(o, me) == UNKNOWN for v in recorded.values() for o in v)
+    gone = {k: [_seen_by(o, me) for o in v] for k, v in (_record(repo, rel).get("vanished") or {}).items()}
     owners_all = {o for owners in lines.values() for o in owners}
     live_foreign = {o for o in owners_all if _is_session(o) and o != me
                     and not _adopted(o, adopt) and is_live(repo, o, now)}
@@ -965,7 +1001,12 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
             ambiguous_keys.add(key)
     return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
                    contested_by, contested_keys, ambiguous_keys, dict(lost), dict(removed),
-                   unknown_removed, discarded)
+                   unknown_removed, discarded, unstarted)
+
+
+def _unstarted_note(rel: str, v: Verdict) -> str:
+    return (f"{rel}: the start of an edit was not reported, so {v.unstarted} line(s) credited to this session may be somebody "
+            "else's. Compare them with what you changed. If this comes back, look at the PreToolUse hook in your agent's settings.")
 
 
 def count_lines(total: int, removed: int) -> str:
@@ -1094,6 +1135,8 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
                 f"{count_lines(n, v.removed.get(s, 0))} from {session_label(s)} ({_age(repo, s)})"
                 for s, n in v.auto_adopted.items()))
         if not v.shared:
+            if v.unstarted:
+                notes.append(_unstarted_note(rel, v))
             continue
         who = _describe_foreign(repo, v)
         if not _in_head(repo, rel, base_rev(repo)) or _kind(repo / rel) != "file":
@@ -1112,8 +1155,8 @@ def stage(repo: Path, index_file: str, me: str, paths: list[str], claims: list[s
             continue
         if v.unknown:
             refusals.append(f"  {rel}: shared with {who}; {count_lines(v.unknown, v.unknown_removed)} have no recorded "
-                            "author (a shell edit, another process, or two edits at the same "
-                            f"moment). If they are yours, run `{COMMAND} claim {as_arguments([rel])}` or "
+                            "author (a shell edit, another process, two edits at the same moment, "
+                            f"or an edit whose start was not reported). If they are yours, run `{COMMAND} claim {as_arguments([rel])}` or "
                             f"re-run with --claim {rel}.")
             continue
         try:
@@ -1603,6 +1646,8 @@ def guard_staged(repo: Path, me: str, env: Mapping[str, str] | None = None) -> i
             continue
         v = evaluate(repo, rel, me, claims=claims_from_env(env), env=env)
         if not v.shared:
+            if v.unstarted and not from_split:     # the commit command has said so
+                print("masons-mark: " + _unstarted_note(rel, v), file=sys.stderr)
             continue
         hunks, binary = staged_hunks(repo, rel, env=env)
         if binary:
@@ -1668,6 +1713,7 @@ def _debit(repo: Path, owners: list[str], n: int, me: str, now: float | None = N
     """Remove `n` credits a commit consumed: the committer's first, then unknown, then quiet
     sessions, and a live peer's last (only a commit that adopted its lines takes them)."""
     def rank(owner: str) -> int:
+        owner = _credited(owner)
         if me and owner == me:
             return 0
         if owner == UNKNOWN or owner.startswith(CONTESTED):
@@ -1944,7 +1990,7 @@ def hook(payload: dict, env: Mapping[str, str] | None = None) -> str | None:
         if repo is not None:
             touch_live(repo, me)  # any other tool call still counts as being alive
         return None
-    notes = [n for raw in targets if (n := _hook_one(raw, cwd, me, tool, event))]
+    notes = [n for raw in targets if (n := _hook_one(raw, cwd, me, tool, event, str(payload.get("tool_use_id") or "")))]
     if event == "PostToolUse":
         repo = repo_of(Path(cwd))
         mismatch = _identity_mismatch(env, me, repo) if repo is not None else None
@@ -1992,7 +2038,7 @@ def edited_paths(tool_input: dict) -> list[str]:
     return []
 
 
-def _hook_one(raw: str, cwd: str, me: str, tool: str, event: str) -> str | None:
+def _hook_one(raw: str, cwd: str, me: str, tool: str, event: str, call: str) -> str | None:
     full = Path(raw if os.path.isabs(raw) else os.path.join(cwd, raw))
     repo = repo_of(full)
     if repo is None:
@@ -2009,11 +2055,11 @@ def _hook_one(raw: str, cwd: str, me: str, tool: str, event: str) -> str | None:
         return None
     if event == "PreToolUse":
         # Whatever changed since the last observation is not ours; and this edit is open.
-        observe(repo, rel, UNKNOWN, phase="pre", session=me)
+        observe(repo, rel, UNKNOWN, phase="pre", session=me, call=call)
         return None
     if event != "PostToolUse":
         return None
-    observe(repo, rel, me, phase="post", session=me)
+    observe(repo, rel, me, phase="post", session=me, call=call)
     return _warn_shared(repo, rel, me)
 
 
