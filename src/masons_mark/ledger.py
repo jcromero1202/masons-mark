@@ -691,28 +691,38 @@ def _contested(*sessions: str) -> str:
 
 
 def _participants(owner: str) -> set[str]:
-    return {p for p in owner[1:].split(",") if p and p != UNKNOWN} if owner.startswith(CONTESTED) else set()
-
-
-def _unstarted(session: str) -> str:
-    """The owner of what is new at the end of an edit whose start was never reported: that session, or somebody unseen."""
-    return CONTESTED + ",".join(sorted({UNKNOWN, session}))
-
-
-def _credited(owner: str) -> str:
-    """The session such an owner stands for; any other owner as it is. Read like this, every record is what it was before
-    0.5.1, and so is every decision about another session's lines."""
-    return next(iter(_participants(owner))) if owner.startswith(CONTESTED) and UNKNOWN in owner else owner
-
-
-def _seen_by(owner: str, me: str) -> str:
-    """Such an owner as `me` has to take it: to the session itself nobody knows who wrote these lines."""
-    session = _credited(owner)
-    return UNKNOWN if session != owner and session == me else session
+    return {p for p in owner[1:].split(",") if p} if owner.startswith(CONTESTED) else set()
 
 
 def _is_session(owner: str) -> bool:
     return bool(owner) and owner != UNKNOWN and not owner.startswith(CONTESTED)
+
+
+def _starts(data: dict) -> list[list[str]]:
+    """The reported starts of edits without their end: [session, digest of the call's id or ""], oldest first.
+
+    `pending` cannot answer this: it forgets an edit that waited two minutes for its approval, and holds one entry for two
+    edits of one session at once. But an edit that began under a release before 0.5.1 is only in there: it counts as one
+    start without an id. These are extra facts beside the record, so whatever is damaged here is left out."""
+    kept, open_edits = data.get("starts"), data.get("pending")
+    starts = [s for s in (kept if isinstance(kept, list) else ())
+              if isinstance(s, list) and len(s) == 2 and all(isinstance(x, str) for x in s)]
+    known = {s[0] for s in starts}
+    return starts + [[session, ""] for session in (open_edits if isinstance(open_edits, dict) else ()) if session not in known]
+
+
+def _doubts(data: dict, *places: Mapping[str, list[str]]) -> dict[str, dict[str, int]]:
+    """session -> line key -> how many of the lines credited to that session came at the end of an edit whose start nobody
+    reported, so that somebody unseen may have written them. Only the session itself has to deal with it: `lines` names it
+    as the owner, for every other session and for every other release. Never more than it owns in `places`."""
+    found: dict[str, dict[str, int]] = {}
+    recorded = data.get("doubts")
+    for session, keys in (recorded.items() if isinstance(recorded, dict) else ()):
+        for key, n in (keys.items() if isinstance(keys, dict) else ()):
+            owned = sum(list(place.get(key) or ()).count(session) for place in places)
+            if isinstance(n, int) and min(n, owned) > 0:
+                found.setdefault(session, {})[key] = min(n, owned)
+    return found
 
 
 def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str = "", call: str = ""
@@ -724,7 +734,7 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
     saved. `phase` is "pre" or "post" for an edit tool's hook pair, `call` that call's id if known.
 
     Only the look before an edit tells its lines from what somebody else had written until then. Without
-    it (the hook failed, or the settings do not send it) the new lines go to `_unstarted(session)`.
+    it (the hook failed, or the settings do not send it) the new lines are the session's, with a doubt.
 
     A line that appears while ANOTHER session has an edit of this file open may be that
     session's, so it is recorded as contested (``!<sessions>``), never as unknown: an
@@ -744,20 +754,19 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         pending = {s: t for s, t in (state.data.get("pending") or {}).items()
                    if isinstance(t, (int, float)) and now - t < PENDING_TTL_SECS}
         others_pending = {s for s in pending if s != session}
+        starts, doubts = _starts(state.data), _doubts(state.data, lines, vanished)
+        unstarted = False
         fill, staged_fill = owner, UNKNOWN
         if state.corrupt:
             fill = staged_fill = CONTESTED
         elif others_pending:
             fill = staged_fill = _contested(owner, *others_pending)
-        starts = [s for s in state.data.get("starts") or [] if isinstance(s, list) and len(s) == 2]
         if phase == "post" and session:
-            # Not from `pending`: that forgets an edit that waited two minutes for its approval, and it
-            # holds one entry for two edits of one session at once.
-            mine = [s for s in starts if s[0] == session and (s[1] == call or not (s[1] and call))]
+            call = _digest(call) if call else ""
+            mine = [s for s in starts if s == [session, call]] or [s for s in starts if s[0] == session and not (s[1] and call)]
+            unstarted = not mine       # `_doubts` keeps this to lines that become the session's own
             if mine:
                 starts.remove(mine[0])
-            elif session not in (state.data.get("pending") or {}) and fill == session:
-                fill = _unstarted(session)
             pending.pop(session, None)
             if not others_pending:
                 solo = _contested(session)
@@ -780,10 +789,12 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
             # Re-review, finding 1: an unknown copy counts as a different owner too, so
             # [?, B] shrinking to one copy leaves a survivor that may be B's.
             if len(old) > count and len(set(old)) > 1:
-                who = {_credited(o) for o in old}
-                owners = [_contested(*who) if len(who) > 1 else _unstarted(*who)] * len(owners)
+                owners = [_contested(*old)] * len(owners)
             fresh = max(0, worktree[key] - len(owners))   # new in the working file: the editor's
             owners.extend([fill] * fresh)
+            if unstarted and fresh:
+                doubt = doubts.setdefault(session, {})
+                doubt[key] = doubt.get(key, 0) + fresh
             owners.extend([staged_fill] * (count - len(owners)))  # seen only staged
             merged[key] = owners
         if missing and not _in_head(repo, rel, base_rev(repo)):
@@ -791,13 +802,14 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         elif missing:
             for key, old in lines.items():
                 gone = [o for o in old[len(merged.get(key, [])):]
-                        if key.startswith("+") and _credited(o) != owner and o != UNKNOWN]
+                        if key.startswith("+") and o != owner and o != UNKNOWN]
                 if gone:
                     vanished[key] = list(vanished.get(key, [])) + gone
         if phase == "pre" and session:
             pending[session] = now
-            starts = [*starts, [session, call]][-STARTS_KEPT:]
-        state.data["starts"] = starts
+            starts.append([session, _digest(call) if call else ""])
+        state.data["starts"] = starts[-STARTS_KEPT:]
+        state.data["doubts"] = _doubts({"doubts": doubts}, merged, vanished)
         state.data["lines"] = merged
         state.data["vanished"] = vanished
         state.data["pending"] = pending
@@ -819,13 +831,19 @@ def claim(repo: Path, rel: str, me: str) -> tuple[int, int]:
         lines: dict[str, list[str]] = state.data.get("lines") or {}
         for key, owners in lines.items():
             for i, owner in enumerate(owners):
-                seen = _seen_by(owner, me)
-                if seen == UNKNOWN or seen.startswith(CONTESTED):
+                if owner == UNKNOWN or owner.startswith(CONTESTED):
                     owners[i] = me
                     if key.startswith("-"):
                         removed += 1
                     else:
                         added += 1
+        doubts = _doubts(state.data, lines)
+        for key, n in doubts.pop(me, {}).items():      # no more doubt; the owner stays
+            if key.startswith("-"):
+                removed += n
+            else:
+                added += n
+        state.data["doubts"] = doubts
         state.data["lines"] = lines
         state.save()
     touch_live(repo, me)
@@ -907,7 +925,7 @@ class Verdict:
     removed: dict[str, int] = field(default_factory=dict)  # owner -> how many of its lines are removals
     unknown_removed: int = 0              # how many unattributed lines are removals
     discarded: int = 0                    # lines (not authors) a deletion would discard
-    unstarted: int = 0                    # lines new at the end of an edit of mine that no start was reported of
+    unstarted: int = 0                    # lines new at the end of an edit of mine whose start was not reported
 
     @property
     def shared(self) -> bool:
@@ -918,10 +936,15 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
              env: Mapping[str, str] | None = None, now: float | None = None) -> Verdict:
     env = os.environ if env is None else env
     adopt = adopt_list(env)
-    recorded = observe(repo, rel, UNKNOWN)  # refresh: anything unrecorded becomes unknown
-    lines = {k: [_seen_by(o, me) for o in v] for k, v in recorded.items()}
-    unstarted = sum(o != UNKNOWN and _seen_by(o, me) == UNKNOWN for v in recorded.values() for o in v)
-    gone = {k: [_seen_by(o, me) for o in v] for k, v in (_record(repo, rel).get("vanished") or {}).items()}
+    lines = observe(repo, rel, UNKNOWN)  # refresh: anything unrecorded becomes unknown
+    record = _record(repo, rel)
+    gone = record.get("vanished") or {}
+    doubts = _doubts(record, lines).get(me, {})
+    for key, n in doubts.items():   # to the session itself, nobody knows who wrote these
+        owners = list(lines[key])
+        for _ in range(n):
+            owners[owners.index(me)] = UNKNOWN
+        lines[key] = owners
     owners_all = {o for owners in lines.values() for o in owners}
     live_foreign = {o for o in owners_all if _is_session(o) and o != me
                     and not _adopted(o, adopt) and is_live(repo, o, now)}
@@ -1001,7 +1024,7 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
             ambiguous_keys.add(key)
     return Verdict(rel, allowed, dict(foreign), unknown, dict(auto), ambiguous, contested,
                    contested_by, contested_keys, ambiguous_keys, dict(lost), dict(removed),
-                   unknown_removed, discarded, unstarted)
+                   unknown_removed, discarded, sum(doubts.values()))
 
 
 def _unstarted_note(rel: str, v: Verdict) -> str:
@@ -1713,7 +1736,6 @@ def _debit(repo: Path, owners: list[str], n: int, me: str, now: float | None = N
     """Remove `n` credits a commit consumed: the committer's first, then unknown, then quiet
     sessions, and a live peer's last (only a commit that adopted its lines takes them)."""
     def rank(owner: str) -> int:
-        owner = _credited(owner)
         if me and owner == me:
             return 0
         if owner == UNKNOWN or owner.startswith(CONTESTED):
@@ -1948,7 +1970,9 @@ def _warn_shared(repo: Path, rel: str, me: str) -> str | None:
     v = evaluate(repo, rel, me)
     if not v.shared:
         return None
-    stamp = state_dir(repo) / "warned" / _digest(me, str(repo), rel, ",".join(sorted(v.foreign)))
+    claim_first = (f" But first: {v.unstarted} line(s) of yours came with an edit whose start was not reported, so they may be somebody else's. "
+                   f"Compare them with what you changed, then run `{COMMAND} claim {as_arguments([rel])}`.") if v.unstarted else ""
+    stamp = state_dir(repo) / "warned" / _digest(me, str(repo), rel, ",".join(sorted(v.foreign)), *(["claim"] if claim_first else []))
     if stamp.exists():
         return None
     stamp.touch()
@@ -1956,7 +1980,7 @@ def _warn_shared(repo: Path, rel: str, me: str) -> str | None:
             f"That is fine. Commit with `{COMMIT_HINT}` and only YOUR lines are committed; "
             "theirs stay in the working tree. Keep using the edit tools on this file (shell "
             "edits cannot be attributed), and re-read it before a large rewrite. If your change "
-            "and theirs touch adjacent lines, the commit will refuse rather than guess.")
+            "and theirs touch adjacent lines, the commit will refuse rather than guess." + claim_first)
 
 
 def hook(payload: dict, env: Mapping[str, str] | None = None) -> str | None:

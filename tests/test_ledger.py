@@ -372,7 +372,7 @@ def test_a_read_tool_marks_the_session_live_but_never_attributes(repo, state):
     assert not L.has_state(repo, "f.txt")
     L.hook({"hook_event_name": "PostToolUse", "tool_name": "Edit", "session_id": A,
             "cwd": str(repo), "tool_input": {"file_path": str(repo / "f.txt")}})
-    assert owners(repo) == {L._unstarted(A): 2}  # an Edit without a start: its lines, or somebody else's
+    assert owners(repo)[A] == 2  # the Edit claims what it sees, as the model says
 
 
 def test_the_hook_is_silent_without_identity_or_when_switched_off(repo):

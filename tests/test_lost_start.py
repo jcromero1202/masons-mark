@@ -150,24 +150,32 @@ def test_an_end_reported_twice(repo):
 
 
 def test_the_start_of_another_call_is_not_this_ones(repo):
+    """The other call was refused or failed, so its end never came. Its entry in `pending` is still there."""
     tell(repo, A, "PreToolUse", "refused")
-    L.observe(repo, "f.txt", L.UNKNOWN)
-    with L._FileState(repo, "f.txt") as state:
-        state.data["pending"] = {}
-        state.save()
+    assert A in L._record(repo, "f.txt")["pending"]
+    swap(repo, "line 3", "by nobody known")
     edit(repo, A, "line 20", "by A", call="c2", start=False)
-    assert L.evaluate(repo, "f.txt", A).unstarted == 2
+    assert L.evaluate(repo, "f.txt", A).unstarted == 4
 
 
-def test_an_edit_that_an_older_release_saw_start(repo):
-    """The upgrade happens between the two hooks."""
+@pytest.mark.parametrize("slow", [False, True])
+def test_an_edit_that_an_older_release_saw_start(repo, monkeypatch, slow):
+    """The upgrade happens between the two hooks, also when the approval then takes long and somebody looks in between."""
     tell(repo, A, "PreToolUse")
     with L._FileState(repo, "f.txt") as state:
-        del state.data["starts"]
+        del state.data["starts"], state.data["doubts"]
         state.save()
+    if slow:
+        L.observe(repo, "f.txt", L.UNKNOWN)
+        real = L.time.time
+        monkeypatch.setattr(L.time, "time", lambda: real() + 600)
+        L.observe(repo, "f.txt", L.UNKNOWN)
     swap(repo, "line 20", "by A")
     tell(repo, A, "PostToolUse")
     assert not L.evaluate(repo, "f.txt", A).unstarted
+    swap(repo, "line 25", "by A, or not")
+    tell(repo, A, "PostToolUse", "c2")          # that start counts once
+    assert L.evaluate(repo, "f.txt", A).unstarted == 2
 
 
 def test_a_new_file_in_a_new_folder(repo):
@@ -187,17 +195,105 @@ def test_identical_lines_keep_the_doubt(repo):
     assert L.evaluate(repo, "f.txt", A).unstarted == 1
 
 
-def test_a_commit_takes_the_sessions_own_credit_first(repo):
-    doubtful = L._unstarted(A)
-    L.touch_live(repo, A)
-    assert L._debit(repo, [L.UNKNOWN, doubtful], 1, A) == [L.UNKNOWN]
-    assert L._debit(repo, [doubtful, L.UNKNOWN], 1, B) == [doubtful]
+def test_equal_lines_are_counted_one_by_one(repo):
+    for n in (1, 2):
+        (repo / "f.txt").write_text(BASE + "same\n" * n)
+        tell(repo, A, "PostToolUse", f"c{n}")
+        assert L.evaluate(repo, "f.txt", A).unstarted == n
+
+
+def test_a_file_that_comes_back_brings_its_doubt(repo):
+    edit(repo, A, "line 20", "by A", start=False)
+    text = (repo / "f.txt").read_text()
+    (repo / "f.txt").unlink()
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    (repo / "f.txt").write_text(text)
+    assert L.evaluate(repo, "f.txt", A).unstarted == 2      # the new line and the one it replaced
+
+
+def test_a_doubt_ends_with_its_line(repo):
+    edit(repo, A, "line 20", "by A", start=False)
+    swap(repo, "by A", "line 20")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    assert L._record(repo, "f.txt")["doubts"] == {}
+
+
+def test_a_line_of_two_possible_writers_stays_contested(repo):
+    """B's edit is open: that already says more than a doubt."""
+    tell(repo, B, "PreToolUse", "b1")
+    edit(repo, A, "line 20", "by A", start=False)
+    v = L.evaluate(repo, "f.txt", A)
+    assert v.contested == 2 and not v.unstarted and L._record(repo, "f.txt")["doubts"] == {}
+
+
+def test_a_commit_ends_the_doubt(repo):
+    edit(repo, A, "line 20", "by A", start=False)
+    assert commit(repo, A).returncode == 0
+    L.settle_commit(repo, A)
+    swap(repo, "by A", "line 20")
+    git(repo, "commit", "-qam", "back")
+    edit(repo, A, "line 20", "by A", call="c2")      # the very same change, now with its start
+    v = L.evaluate(repo, "f.txt", A)
+    assert not v.unstarted and sum(v.allowed.values()) == 2
+
+
+def test_a_claim_ends_the_doubt_of_the_claimer_only(repo):
+    edit(repo, A, "line 20", "by A", start=False)
+    edit(repo, B, "line 10", "by B", start=False)
+    assert L.claim(repo, "f.txt", A) == (1, 1)
+    assert not L.evaluate(repo, "f.txt", A).unstarted
+    assert L.evaluate(repo, "f.txt", B).unstarted == 2
+    assert L._record(repo, "f.txt")["lines"] == {k: [s] for s, ks in {
+        A: ("-" + "line 20", "+by A"), B: ("-line 10", "+by B")}.items() for k in (L.line_key(x[0], x[1:]) for x in ks)}
+
+
+def test_the_record_of_who_owns_what_is_the_same_as_with_a_start(repo):
+    """Another release, or another session, reads the same owners: going back to 0.5.0 changes nothing for anybody."""
+    edit(repo, A, "line 20", "by A", start=False)
+    without = L._record(repo, "f.txt")
+    assert without["lines"] == {L.line_key("-", "line 20"): [A], L.line_key("+", "by A"): [A]}
+    assert without["doubts"] == {A: dict.fromkeys(without["lines"], 1)}
+
+
+def test_a_doubt_never_outgrows_what_the_session_owns(repo):
+    """Another release changed the owners in between and left the doubts as they were."""
+    edit(repo, A, "line 20", "by A", start=False)
+    with L._FileState(repo, "f.txt") as state:
+        state.data["lines"] = {k: [B] for k in state.data["lines"]}
+        state.save()
+    assert not L.evaluate(repo, "f.txt", A).unstarted
+    assert L._record(repo, "f.txt")["doubts"] == {}
+
+
+@pytest.mark.parametrize(("name", "value"), [(n, v) for n in ("starts", "doubts") for v in (
+    1, "x", None, True, [1], [[1, 2]], [["a"]], [[A, None]], {}, {A: 1}, {A: {"+x": "1"}}, {A: {"+x": -5}}, {A: {"+x": 1e400}}, {A: [1]}, {"": {"": 0}})])
+def test_damage_beside_the_record_changes_no_decision(repo, name, value):
+    """These lists are extra. A damaged one may cost the doubt, never the guard against another session's lines."""
+    edit(repo, B, "line 10", "by B")
+    git(repo, "add", "f.txt")
+    with L._FileState(repo, "f.txt") as state:
+        state.data[name] = value
+        state.save()
+    assert L.guard_staged(repo, A, {}) == L.EXIT_REFUSED
+    edit(repo, A, "line 20", "by A", call="c2")
+    v = L.evaluate(repo, "f.txt", A)
+    assert v.foreign == {B: 2} and sum(v.allowed.values()) == 2 and not v.unstarted
+
+
+def test_the_note_about_a_shared_file_says_to_claim_first(repo):
+    edit(repo, B, "line 10", "by B")
+    swap(repo, "line 20", "by A")
+    said = tell(repo, A, "PostToolUse")
+    assert "Shared file" in said and "claim f.txt" in said
+    edit(repo, B, "line 12", "by B too", call="c2")
+    assert "claim f.txt" not in tell(repo, B, "PostToolUse", "c2")
 
 
 def test_the_starts_are_bounded(repo):
     for i in range(L.STARTS_KEPT + 5):
-        L.observe(repo, "f.txt", L.UNKNOWN, phase="pre", session=A, call=f"c{i}")
+        L.observe(repo, "f.txt", L.UNKNOWN, phase="pre", session=A, call=f"c{i}" * 5000)
     assert len(L._record(repo, "f.txt")["starts"]) == L.STARTS_KEPT
+    assert L._record_path(repo, "f.txt").stat().st_size < 20_000
 
 
 def test_status_names_the_session_only(repo):

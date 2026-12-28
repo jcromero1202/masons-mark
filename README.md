@@ -470,8 +470,10 @@ where it can.
   moment, the lines are marked uncertain instead (see below).
 - **An edit whose start was not reported has no certain author.** The hook before an edit tells your lines from what was
   there already. When it did not run (it failed, or your settings send only the end of a call), your commit of a file that
-  you have to yourself still takes every new line in it, and says so. In a file you share with a live session it asks for a
-  `claim`. To other sessions these lines are yours, as always.
+  you have to yourself takes these lines as before, and says so. In a file you share with a live session it asks for a
+  `claim`. To other sessions these lines are yours, as always. An agent that sends no `tool_use_id` can hide a lost start: an earlier
+  edit that was refused or failed left a start behind, and that is then taken for this one. The other way round, a claim can be asked without need after
+  more than 100 edits of one file that began and never ended, or for an edit that waited for its approval while you upgraded from 0.5.0.
 - **A commit hook that stages files can add a peer's lines.** The commit command checks
   ownership and then runs your commit hooks. A hook that runs `git add` on a file
   (a formatter, say) stages the whole working file, including lines another live session
