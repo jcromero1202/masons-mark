@@ -438,6 +438,24 @@ def test_the_answer_is_bound_to_what_it_saw(make):
     assert look(s)["binding"]["ownership"] != first["ownership"]
 
 
+def test_another_author_alone_makes_an_answer_old(make):
+    s = make()
+    s.shell(A, "sed -i s/one/ONE/ notes.txt")
+    first = look(s)
+    s.run([*MM, "claim", "notes.txt"], session=A)
+    then = look(s)
+    assert first["files"][0]["edits"][0]["author"]["kind"] != then["files"][0]["edits"][0]["author"]["kind"] == "this"
+    assert first["tree"] == then["tree"] and first["binding"]["ownership"] != then["binding"]["ownership"]
+
+
+def test_settings_of_the_caller_count(make):
+    """`git -c core.autocrlf=input` for an alias: a commit would follow it, so the preview does."""
+    s = make()
+    s.edit(A, "notes.txt", "one\n", "one\r\n")
+    given = {"GIT_CONFIG_PARAMETERS": "'core.autocrlf=input'"}
+    assert look(s)["state"] == "ready" and look(s, env=given)["state"] == "nothing"
+
+
 def test_what_was_staged_by_hand(make):
     s = make(S.two_authors)
     s.git("add", "greet.py")

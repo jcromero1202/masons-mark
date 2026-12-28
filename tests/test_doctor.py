@@ -117,13 +117,14 @@ HOOK, ALL = "masons-mark hook", "Edit|Write|MultiEdit|Bash"
     ([("Edit.*", HOOK)], [("Edit.*", HOOK)], "partial"),
     ([("^(Edit|Write)$", HOOK)], [(ALL, HOOK)], "ends_only"),                 # the shell, at its end alone
     ([("[", HOOK)], [(ALL, HOOK)], "unverified"),
+    ([("(Edit|Write).*", HOOK)], [("Edit|Write|MultiEdit", HOOK)], "unverified"),   # a part of the name MultiEdit: that depends on the agent
 ])
 def test_each_tool_needs_both_halves(s, starts, ends, state):
     assert told(s, starts, ends) == state
 
 
 @pytest.mark.parametrize("command", [
-    "echo masons-mark hook", "true # masons-mark hook", "masons-mark hook --help", "masons-mark hook || true", "false && masons-mark hook",
+    "echo masons-mark hook", "true # masons-mark hook", "masons-mark hook --help", "masons-mark status hook", "masons-mark hook || true", "false && masons-mark hook",
     "./masons-mark hook", "$TOOLS/masons-mark hook", "my-masons-mark hook", "python -c 'print(\"masons-mark\")' hook", "masons-mark 'hook",
     "masons-mark\nhook", "python3-config -m masons_mark hook", "/bin/true;/opt/masons-mark hook", "masons-mark hook;", "/opt/$X/masons-mark hook"])
 def test_a_command_that_only_looks_like_the_hook_is_not_called_fine(s, command):

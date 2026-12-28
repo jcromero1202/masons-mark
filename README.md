@@ -463,10 +463,11 @@ where it can.
   file it writes is not stopped; the change is found afterwards. And a name counts for more than
   a possibility: if your command names a file while another session's command writes the
   same file without naming it, the change is taken for yours. A command left running in the
-  background (a server, a watcher) is a known writer only of files its command names.
+  background (a server, a watcher) is a known writer only of files its command names. It is found by its command line, so
+  another program of yours with the same one, started later, counts as that command.
 - **A commit ends the record of its lines, also when it is undone.** After `git reset --soft`, or when `git rm --cached` is committed and the file
-  stays in the folder, those lines are uncommitted again and nobody's. If a shell command of another session was running all that time and changed
-  the same file, `commit` takes them as that session's, and `preview` says so too.
+  stays in the folder, those lines are uncommitted again and nobody's. If a shell command of another session then changes the same file, or was
+  already running, `commit` can take them as that session's without a word, and `preview` says so too. Commit them again first.
 - **A file that exists only in the index has no turn.** If a session writes a file through the shell, stages it
   and then removes or restores the working copy, nothing on disk shows the change any more. Another session's
   plain `git commit` can take the staged copy along, as in 0.1.2.
