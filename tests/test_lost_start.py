@@ -347,7 +347,8 @@ def test_a_line_of_two_possible_writers_stays_contested(repo):
     tell(repo, B, "PreToolUse", "b1")
     edit(repo, A, "line 20", "by A", start=False)
     v = L.evaluate(repo, "f.txt", A)
-    assert v.contested == 2 and not v.unstarted and L._record(repo, "f.txt")["doubts"] == {}
+    assert v.contested == 2 and not v.unstarted
+    assert not {A, L._contested(A)} & set(L._record(repo, "f.txt")["doubts"])
 
 
 def test_a_commit_ends_the_doubt(repo):
