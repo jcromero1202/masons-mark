@@ -81,12 +81,14 @@ def _folder(repo: Path) -> tuple[str, str, str, list[str]]:
         raise NoAnswer(f"{len(dirty)} files have changes; the preview reads at most {MAX_FILES}")
     head, seen, left, there = L.head_sha(repo), {}, MAX_BYTES, set()
     if head and dirty:       # a deleted file is read too
-        listed = [entry.split("\t", 1)[0].split() for entry in L._nul(L._ok(L._git(repo, "ls-tree", "-r", "-l", "-z", head, "--", *dirty), "ls-tree").stdout)]
-        left -= sum(int(size) for *_, size in listed if size.isdecimal())
-        there = {blob for _, _, blob, _ in listed}
+        for entry in L._nul(L._ok(L._git(repo, "ls-tree", "-r", "-l", "-z", head, "--", *dirty), "ls-tree").stdout):
+            about, _, rel = entry.partition("\t")
+            _, _, blob, size = about.split()
+            left -= int(size) if size.isdecimal() else 0
+            there.add((rel, blob))
     if dirty:                # and what is staged, which may be in neither
         staged = L._ok(L._git(repo, "ls-files", "-s", "-z", "--", *dirty, env=L.shared_index_env(repo)), "ls-files").stdout
-        blobs = [blob for entry in L._nul(staged) if (blob := entry.split()[1]) not in there]
+        blobs = [blob for entry in L._nul(staged) if (entry.partition("\t")[2], blob := entry.split()[1]) not in there]
         sizes = L._ok(L._git(repo, "cat-file", "--batch-check=%(objectsize)", input_bytes="\n".join([*blobs, ""]).encode()), "cat-file").stdout if blobs else ""
         left -= sum(int(size) for size in sizes.split("\n") if size.isdecimal())
         if left < 0:
@@ -330,7 +332,7 @@ def _look(repo: Path, me: str, short: bool, leave_out: set[str], dirty: list[str
         record, turn = records.get(rel, {}), state["turns"].get(rel, {})
         lines = _as_seen_by(me, record)
         here, binary = L.worktree_hunks(repo, rel) if rel not in plain or rel in files else ([], False)
-        going, solid = [], False
+        going, solid, was, becomes = [], False, None, None
         if rel in files:
             going, solid = L._parse_hunks(L._ok(L._git(repo, "diff", *L.DIFF_FLAGS, base, tree, "--", rel), "diff").stdout)
             was, becomes = L._tree_entry(repo, rel, base), L._tree_entry(repo, rel, tree)
@@ -343,10 +345,11 @@ def _look(repo: Path, me: str, short: bool, leave_out: set[str], dirty: list[str
                 turn = {}       # the commit takes another version than the one in the folder
             edits = [{"place": "in" if rel in files else "out", "line": 0, "lines": 0, "old_line": 0, "removed": [], "added": [], "minus": 0, "plus": 0,
                       "author": _author(who, me, [k for k in lines if k.startswith("~")] or [""], lines, turn)}]
-        elif rel in files and was and becomes and was[0] != becomes[0]:       # besides its lines. No edit tool reports this
+        if becomes and becomes[0] != (was[0] if was else "120000" if becomes[0] == "120000" else "160000" if becomes[0] == "160000" else "100644"):
+            # An edit of its own, whatever the content is: no edit tool reports a mode, so only a shell call can answer for it.
             known_by = turn if os.access(repo / rel, os.X_OK) == (becomes[0] == "100755") else {}
-            edits.insert(0, {"place": "in", "line": 0, "lines": 0, "old_line": 0, "removed": [], "added": [], "minus": 0, "plus": 0, "mode": becomes[0],
-                             "author": _author(who, me, [""], lines, known_by)})
+            edits = [{"place": "in", "line": 0, "lines": 0, "old_line": 0, "removed": [], "added": [], "minus": 0, "plus": 0, "mode": becomes[0],
+                      "author": _author(who, me, [""], lines, known_by)}, *(edits if not was or was[1] != becomes[1] else ())]
         answer["files"].append({
             "path": rel, "in_commit": rel in files, "of_session": rel in mine["files"], "left_out": rel in leave_out, "no_lines": whole or binary,
             "reported": any(o != L.UNKNOWN for owners in lines.values() for o in owners) or bool(turn.get("shell")),
@@ -466,7 +469,7 @@ def report(a: dict) -> str:
         if rows:
             out.append(title)
         for f, e in rows[:200]:
-            count = "whole file" if f["no_lines"] else f"its mode, now {e['mode']}" if "mode" in e else f"line {e['line'] or e['old_line']}, +{e['plus']} -{e['minus']}"
+            count = f"its mode, now {e['mode']}" if "mode" in e else "whole file" if f["no_lines"] else f"line {e['line'] or e['old_line']}, +{e['plus']} -{e['minus']}"
             out.append(f"  {f['path']}: {count}: {_who(e['author'])}")
         if len(rows) > 200:
             out.append(f"  … and {len(rows) - 200} more")

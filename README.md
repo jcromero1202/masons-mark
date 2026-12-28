@@ -372,7 +372,7 @@ masons-mark preview --json                # for an editor or a script
 It shows each uncommitted change, who wrote it as far as that was reported, and whether `commit` would take it if you named all your files; when
 the commit would be refused, why. It commits nothing and leaves the records, the index and your files as they are. Outside an agent,
 name the session with `--session <id>` (`masons-mark status` lists them; the short form that it shows is enough while only one begins with it); `--leave-out <path>` looks at the commit without that file. Exit codes: `0` it would go through, `3` nothing to
-commit, `5` it would be refused, `4` no answer, for instance during a merge, or with more than 300 changed files, or 200 MiB in their versions of the last commit, the index and the folder together.
+commit, `5` it would be refused, `4` no answer, for instance during a merge, or with more than 300 changed files, or more than 200 MiB of them, counting the last commit's version, a staged one that differs from it, and the one in the folder.
 
 In the JSON, `verdict` is `recorded` only when every change in the commit was reported as this session's own, the git hooks are in place and no agent's settings are seen to
 report half of its edits. Otherwise a commit that would go through is `uncertain`, and `doubts` says why; without such a commit `verdict` repeats `state`. A changed file mode is an edit of its own, with `mode` and no lines; no edit tool reports one. An agent without a Mason's Mark hook that it can see is no doubt, since it may not be in use here: `agents` names it.
@@ -464,6 +464,9 @@ where it can.
   a possibility: if your command names a file while another session's command writes the
   same file without naming it, the change is taken for yours. A command left running in the
   background (a server, a watcher) is a known writer only of files its command names.
+- **A commit ends the record of its lines, also when it is undone.** After `git reset --soft`, or when `git rm --cached` is committed and the file
+  stays in the folder, those lines are uncommitted again and nobody's. If a shell command of another session was running all that time and changed
+  the same file, `commit` takes them as that session's, and `preview` says so too.
 - **A file that exists only in the index has no turn.** If a session writes a file through the shell, stages it
   and then removes or restores the working copy, nothing on disk shows the change any more. Another session's
   plain `git commit` can take the staged copy along, as in 0.1.2.

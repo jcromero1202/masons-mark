@@ -138,6 +138,19 @@ def test_a_hook_with_a_condition_may_not_run(s):
         assert D.agents(s.repo)["Claude Code"] == state, more
 
 
+def test_a_condition_on_one_side_only(s):
+    """Found in review: with everything else in order, a conditional hook for Bash at the start alone was called fine."""
+    plain, some = {"type": "command", "command": HOOK}, {"type": "command", "command": HOOK, "if": "Bash(git *)"}
+    whole = [{"matcher": "Edit|Write", "hooks": [plain]}]
+    for start, end, state in (([], [], "ok"), ([some], [], "unverified"), ([], [some], "unverified"), ([some, plain], [plain], "ok"),
+                              ([{**some, "command": "./my-guard"}], [], "ok")):
+        hooks = {"PreToolUse": whole + [{"matcher": "Bash", "hooks": start}], "PostToolUse": whole + [{"matcher": "Bash", "hooks": end}]}
+        s.write(".claude/settings.json", json.dumps({"hooks": hooks}))
+        assert D.agents(s.repo)["Claude Code"] == state, (start, end)
+    s.write(".claude/settings.json", json.dumps({"hooks": {"PreToolUse": [{"hooks": [some]}]}}))
+    assert D.agents(s.repo)["Claude Code"] == "unverified"
+
+
 def test_codex_has_tools_of_its_own(s):
     """Found in review: a hook for every tool at the start and the shipped one at the end, a fault for want of a tool that Codex does not have."""
     hooks = json.loads(CODEX)["hooks"]

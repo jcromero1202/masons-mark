@@ -93,7 +93,7 @@ def _words(command: str) -> list[str] | None:
 def _calls(hook: dict) -> bool | None:
     """True: its command is `masons-mark hook`, in a form that we know, and nothing else. False: that, with a program that is not there.
     None: anything else. It may call Mason's Mark, print its name, or have nothing to do with it."""
-    words = _words(hook["command"]) if set(hook) <= PLAIN and hook.get("type") == "command" and isinstance(hook.get("command"), str) else None
+    words = _words(hook["command"]) if hook.get("type") == "command" and isinstance(hook.get("command"), str) else None
     if not words or words.pop() != "hook":
         return None
     name = os.path.basename(words[0]) if words else ""
@@ -110,13 +110,14 @@ def _calls(hook: dict) -> bool | None:
 def agents(repo: Path) -> dict[str, str]:
     """agent -> "ok", "ends_only", "starts_only", "partial" (an edit tool is left out), "broken" (the program it names is not there), "off" (all
     hooks are switched off), "unreadable" (a settings file that is no valid JSON: an agent may then run no hook at all), "unverified" (one half
-    may be reported by a script of your own) or "not_seen" (not used here, or told only through such a script)."""
+    may be reported by a script of your own, or the hook has a condition) or "not_seen" (not used here, or told only through such a script)."""
     return {agent: _reports(paths, EDITS[agent], ALSO[agent]) for agent, paths in _settings(repo).items()}
 
 
 def _reports(paths: tuple[Path, ...], edits: set[str], also: set[str]) -> str:
     sure: dict[str, set[str]] = {event: set() for event in EVENTS}
     maybe: dict[str, set[str]] = {event: set() for event in EVENTS}
+    sometimes: set[str] = set()       # tools with a hook of ours that has a condition
     tools, broken, off = {*edits, *also}, False, False
     try:
         for path in paths:
@@ -132,6 +133,9 @@ def _reports(paths: tuple[Path, ...], edits: set[str], also: set[str]) -> str:
                         if event not in EVENTS:
                             continue
                         calls = _calls(hook)
+                        if calls is not None and not set(hook) <= PLAIN:
+                            sometimes |= {tool for tool in tools if _covers(group.get("matcher"), tool) is not False}
+                            calls = None
                         for tool in tools:
                             covers = _covers(group.get("matcher"), tool)
                             if covers and calls:
@@ -145,12 +149,12 @@ def _reports(paths: tuple[Path, ...], edits: set[str], also: set[str]) -> str:
     if broken or off and starts | ends:
         return "broken" if broken else "off"
     if not starts | ends:
-        return "not_seen"
+        return "unverified" if sometimes else "not_seen"
     for state, lost, may in (("ends_only", ends - starts, maybe["PreToolUse"]), ("starts_only", starts - ends, maybe["PostToolUse"]),
                              ("partial", edits - starts - ends, maybe["PreToolUse"] | maybe["PostToolUse"])):
         if lost:
             return state if lost - may else "unverified"
-    return "ok"
+    return "unverified" if sometimes - (starts & ends) else "ok"
 
 
 def unstarted(repo: Path) -> list[str]:

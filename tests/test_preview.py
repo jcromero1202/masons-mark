@@ -263,6 +263,37 @@ def test_the_mode_of_a_file_is_a_change_too(make):
     same_as_commit(s, a)
 
 
+def test_a_staged_mode_is_nobodys_whatever_the_content_is(make):
+    """Found in review: a new file, and one without lines, took the way around the mode."""
+    s = make()
+    s.write("new.sh", "")
+    s.git("add", "new.sh")
+    s.write("data.bin", "a\0b")
+    s.git("add", "data.bin")
+    s.git("commit", "-qm", "Data")
+    s.edit(A, "new.sh", "", "echo by Anna\n")
+    s.edit(A, "data.bin", "a\0b", "a\0c")
+    s.write("later.sh", "")
+    s.edit(A, "later.sh", "", "echo by Anna\n")
+    assert all("mode" not in e for f in look(s)["files"] for e in f["edits"])
+    for name in ("later.sh", "new.sh", "data.bin"):
+        s.git("add", "--chmod=+x", name)
+        a = look(s, leave_out=[n for n in ("later.sh", "new.sh", "data.bin") if n != name])
+        edits = [f for f in a["files"] if f["path"] == name][0]["edits"]
+        assert edits[0]["mode"] == "100755" and edits[0]["author"]["kind"] == "unknown" and a["verdict"] == "uncertain", (name, a)
+        assert len(edits) == 2 and "mode" not in edits[1], (name, edits)
+
+
+def test_a_new_program_from_the_shell(make):
+    """The counterpart: the shell call that made the file answers for its mode too. And a changed mode alone is one edit, not two."""
+    s = make()
+    s.shell(A, "printf 'echo hi\\n' > run.sh; chmod +x run.sh; chmod +x notes.txt")
+    a = look(s)
+    assert a["verdict"] == "recorded", a
+    assert {f["path"]: [e.get("mode") for e in f["edits"]] for f in a["files"]} == {"run.sh": ["100755", None], "notes.txt": ["100755"]}
+    same_as_commit(s, a)
+
+
 def test_a_lost_start_is_not_the_shells_either(make):
     """The line may be somebody else's. That the file is as this session's shell command left it does not settle it."""
     s = make()
@@ -621,6 +652,15 @@ def test_a_large_staged_file_counts(make, monkeypatch):
     assert "too large" in preview.answer(s.repo, A, [])["why"]
     monkeypatch.setattr(preview, "MAX_BYTES", rest + 5000)
     assert preview.answer(s.repo, A, [])["state"] == "ready"
+    s.git("commit", "-qm", "Large")       # the same content again, under other names: each is read
+    for name in ("one.txt", "two.txt"):
+        s.git("update-index", "--add", "--cacheinfo", f"100644,{s.git('rev-parse', 'HEAD:large.txt').strip()},{name}")
+    s.git("rm", "-q", "--cached", "large.txt")
+    size = rest + 3 * 5000
+    monkeypatch.setattr(preview, "MAX_BYTES", size - 1)
+    assert "too large" in preview.answer(s.repo, A, [])["why"]
+    monkeypatch.setattr(preview, "MAX_BYTES", size)
+    assert "too large" not in preview.answer(s.repo, A, [])["why"]
 
 
 def test_a_linked_worktree(make, tmp_path):
