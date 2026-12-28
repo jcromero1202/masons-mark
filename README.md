@@ -371,17 +371,19 @@ masons-mark preview --json                # for an editor or a script
 
 It shows each uncommitted change, who wrote it as far as that was reported, and whether `commit` would take it if you named all your files; when
 the commit would be refused, why. It commits nothing and leaves the records, the index and your files as they are. Outside an agent,
-name the session with `--session <id>` (`masons-mark status` lists them); `--leave-out <path>` looks at the commit without that file. Exit codes: `0` it would go through, `3` nothing to
-commit, `5` it would be refused, `4` no answer, for instance during a merge or with more than 300 changed files.
+name the session with `--session <id>` (`masons-mark status` lists them; the short form that it shows is enough); `--leave-out <path>` looks at the commit without that file. Exit codes: `0` it would go through, `3` nothing to
+commit, `5` it would be refused, `4` no answer, for instance during a merge, or with more than 300 changed files or 200 MiB of them.
 
-In the JSON, `verdict` is `recorded` only when every change in the commit has a reported author and the hooks could be checked; otherwise it is `uncertain`, and `doubts` says why.
-It is about who wrote the lines, not about whether they work: that is what `check` is for.
+In the JSON, `verdict` is `recorded` only when every change in the commit was reported as this session's own, the git hooks are in place and no agent's settings are seen to
+report half of its edits; otherwise it is `uncertain`, and `doubts` says why. An agent without a Mason's Mark hook that it can see is no doubt, since it may not be in use here: `agents` names it.
+It is about who wrote the lines, not about whether they work: that is what `check` is for. Two things it leaves out: other commit hooks of the repository, which
+can still refuse or change the real commit, and filters such as Git LFS, which git runs as usual when it reads your files. With git older than 2.31, a hook for `post-index-change` runs too.
 
 ### Is it set up right?
 
 `masons-mark doctor` looks whether the git hooks are there and can run, whether the settings of Claude Code and Codex report the start and the end
-of edits, and whether a file holds lines of an edit whose start was lost. It exits `1` when it finds a problem. What it cannot see, such as a hook script of
-your own that calls Mason's Mark, it calls "not known", never fine. It reads the settings files; it does not run the hooks, and an agent may ignore a settings file for a reason of its own.
+of edits, for each tool that edits files, and whether a file holds lines of an edit whose start was lost. It exits `1` when it finds a problem. It knows the command as
+`masons-mark install` prints it, and a few plain ways to start it. Anything else, such as a hook script of your own that calls Mason's Mark, it calls "not known", never fine. It reads the settings files; it does not run the hooks, and an agent may ignore a settings file for a reason of its own.
 
 ### Who else is here
 

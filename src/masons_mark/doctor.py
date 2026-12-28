@@ -21,6 +21,9 @@ OK, FAULT, UNKNOWN = "ok", "fault", "unknown"
 MAX_SETTINGS = 4 * 1024 * 1024
 #: What each report is for: without the first an edit cannot be told from what was there already.
 EVENTS = {"PreToolUse": "the start of an edit", "PostToolUse": "the end of an edit"}
+#: The tools that edit files, by agent. ALSO: may be left out, but not in one of the two events alone.
+EDITS = {"Claude Code": {"Edit", "Write"}, "Codex": {"apply_patch"}}
+ALSO = {"MultiEdit", "Bash"}
 
 
 def _shim_runs(text: str) -> bool:
@@ -47,7 +50,8 @@ def git_hooks(repo: Path) -> dict[str, str]:
         elif not os.access(target, os.X_OK):
             out[name] = "broken"
         elif state == "ours":
-            out[name] = "ok" if _shim_runs(target.read_text(errors="replace")) else "broken"
+            text = target.read_text(errors="replace")
+            out[name] = "ok" if f"{I.MARKER} ({name})" in text and _shim_runs(text) else "broken"
         else:
             out[name] = "unverified"
     return out
@@ -59,40 +63,83 @@ def _settings(repo: Path) -> dict[str, tuple[Path, ...]]:
             "Codex": (repo / ".codex/hooks.json", home / ".codex/hooks.json")}
 
 
-def _edits(agent: str, matcher: object) -> bool:
-    """Does this matcher cover the agent's edit tool?"""
-    tool = "Edit" if agent == "Claude Code" else "apply_patch"
+def _covers(matcher: object, tool: str) -> bool | None:
+    """Does a hook with this matcher run for the tool? None: that depends on how the agent reads it."""
     if matcher in (None, "", "*"):
         return True
-    with contextlib.suppress(re.error, TypeError):
-        return re.fullmatch(matcher, tool) is not None
-    return False
+    if not isinstance(matcher, str):
+        return False
+    if re.fullmatch(r"[\w|]+", matcher):
+        return tool in matcher.split("|")
+    with contextlib.suppress(re.error):
+        return True if re.fullmatch(matcher, tool) else None if re.search(matcher, tool) else False
+    return None
+
+
+def _calls(command: object) -> bool | None:
+    """True: this command is `masons-mark hook`, in a form that we know, and nothing else. False: that, with a program that is not there.
+    None: anything else. It may call Mason's Mark, print its name, or have nothing to do with it."""
+    try:
+        words = shlex.split(str(command))
+    except ValueError:
+        return None
+    if not words or words.pop() != "hook":
+        return None
+    name = os.path.basename(words[0]) if words else ""
+    python = name.startswith("python") and (words[1:] == ["-m", "masons_mark"] or words[1:3] == ["-I", "-c"] and len(words) == 4 and re.fullmatch(
+        r"import sys; sys\.path\.insert\(0, '[^']*'\); from masons_mark\.cli import main; sys\.exit\(main\(\)\)", words[3]))
+    if not (python or words[-1:] == ["masons-mark"] and words[:-1] in (["uvx"], ["uv", "run"], ["pipx", "run"]) or len(words) == 1 and name == "masons-mark"):
+        return None
+    program = os.path.expanduser(words[0])
+    if "/" in program and not os.path.isabs(program):       # where that leads depends on the folder or on a variable of the agent
+        return None
+    return "/" not in program or os.access(program, os.X_OK)
 
 
 def agents(repo: Path) -> dict[str, str]:
-    """agent -> "ok", "ends_only", "starts_only", "unreadable" (a settings file that is no valid JSON: an agent may then run
-    no hook at all) or "not_seen" (not used here, or told through a script of your own)."""
-    out = {}
-    for agent, paths in _settings(repo).items():
-        seen, unreadable = set(), False
+    """agent -> "ok", "ends_only", "starts_only", "partial" (an edit tool is left out), "broken" (the program it names is not there), "off" (all
+    hooks are switched off), "unreadable" (a settings file that is no valid JSON: an agent may then run no hook at all), "unverified" (one half
+    may be reported by a script of your own) or "not_seen" (not used here, or told only through such a script)."""
+    return {agent: _reports(paths, EDITS[agent]) for agent, paths in _settings(repo).items()}
+
+
+def _reports(paths: tuple[Path, ...], edits: set[str]) -> str:
+    sure: dict[str, set[str]] = {event: set() for event in EVENTS}
+    maybe: dict[str, set[str]] = {event: set() for event in EVENTS}
+    tools, broken, off = {*edits, *ALSO}, False, False
+    try:
         for path in paths:
-            try:
-                if not path.is_file():
-                    continue
-                if path.stat().st_size > MAX_SETTINGS:
-                    raise ValueError("too large")
-                events = json.loads(path.read_text(encoding="utf-8")).get("hooks", {})
-                for event, groups in events.items():
-                    for group in groups:
-                        if _edits(agent, group.get("matcher")) and any(
-                                re.search(r"masons[-_]mark\S*\s+hook\b", str(h.get("command", ""))) for h in group.get("hooks", ())):
-                            seen.add(event)
-            except (OSError, ValueError, AttributeError, TypeError):
-                unreadable = True
-        told = set(EVENTS) & seen
-        out[agent] = "unreadable" if unreadable else "ok" if len(told) == 2 else "not_seen" if not told else (
-            "ends_only" if "PostToolUse" in told else "starts_only")
-    return out
+            if not path.is_file():
+                continue
+            if path.stat().st_size > MAX_SETTINGS:
+                return "unreadable"
+            settings = json.loads(path.read_text(encoding="utf-8"))
+            off = off or settings.get("disableAllHooks") is True
+            for event, groups in settings.get("hooks", {}).items():
+                for group in groups:
+                    for hook in group.get("hooks", ()):
+                        if event not in EVENTS:
+                            continue
+                        calls = _calls(hook.get("command", ""))
+                        for tool in tools:
+                            covers = _covers(group.get("matcher"), tool)
+                            if covers and calls:
+                                sure[event].add(tool)
+                            elif covers is not False and calls is not False:
+                                maybe[event].add(tool)
+                            broken = broken or covers is not False and calls is False
+    except (OSError, ValueError, AttributeError, TypeError):
+        return "unreadable"
+    starts, ends = sure["PreToolUse"], sure["PostToolUse"]
+    if broken or off and starts | ends:
+        return "broken" if broken else "off"
+    if not starts | ends:
+        return "not_seen"
+    for state, lost, may in (("ends_only", ends - starts, maybe["PreToolUse"]), ("starts_only", starts - ends, maybe["PostToolUse"]),
+                             ("partial", edits - starts - ends, maybe["PreToolUse"] | maybe["PostToolUse"])):
+        if lost:
+            return state if lost - may else "unverified"
+    return "ok"
 
 
 def unstarted(repo: Path) -> list[str]:
@@ -116,7 +163,7 @@ def look(repo: Path) -> dict:
         add(f"git hook {name}", {"ok": OK, "unverified": UNKNOWN}.get(state, FAULT), {
             "ok": "in place",
             "missing": "missing. Run `masons-mark install`",
-            "broken": "there, but it cannot run or does not find masons-mark, so it does nothing. Run `masons-mark install`",
+            "broken": "there, but it cannot run, does not find masons-mark, or is the one for another hook, so it does nothing. Run `masons-mark install`",
             "unverified": "a hook of your own, or changed since the install. Whether it calls masons-mark is not known; "
                           "`masons-mark install` prints the lines it needs"}[state])
     found = agents(repo)
@@ -124,12 +171,16 @@ def look(repo: Path) -> dict:
         if state == "not_seen" and any(s != "not_seen" for s in found.values()):
             add(agent, UNKNOWN, "no masons-mark hook in its settings. That is right if you do not use it here")
             continue
-        add(agent, {"ok": OK, "not_seen": UNKNOWN}.get(state, FAULT), {
+        add(agent, {"ok": OK, "not_seen": UNKNOWN, "unverified": UNKNOWN}.get(state, FAULT), {
             "ok": "its settings report the start and the end of edits",
             "ends_only": "its settings report only the end of edits, so lines of somebody else can be taken for its own. Add the PreToolUse hook; "
                          "`masons-mark install` prints the settings",
             "starts_only": "its settings report only the start of edits, so its lines have no author. Add the PostToolUse hook; "
                            "`masons-mark install` prints the settings",
+            "partial": "its settings leave out a tool that edits files, so lines of those edits have no author. `masons-mark install` prints the settings",
+            "broken": "its settings name a masons-mark that is not there. `masons-mark install` prints the settings",
+            "off": "its settings switch all hooks off (`disableAllHooks`)",
+            "unverified": "for some tools its settings report only the start or the end of a call, unless a hook of your own reports the other. Not known",
             "unreadable": "a settings file cannot be read as JSON. An agent may skip such a file, with every hook in it",
             "not_seen": "no masons-mark hook in its settings. Not known if you do not use it here, or call masons-mark from a script of your own"}[state])
     for rel in unstarted(repo)[:10]:

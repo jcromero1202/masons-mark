@@ -19,6 +19,8 @@ decide it are unchanged. Install the new version; nothing else has to be done.
 ### Changed
 
 - `masons-mark check` names the tree it tested when the command fails too, as it did when it passed.
+- While `masons-mark check` works out what a commit would contain, git runs no hook of the repository. One for `post-index-change` also ran for its
+  temporary index, in your shared folder.
 
 ## [0.5.1] - 2026-12-28
 

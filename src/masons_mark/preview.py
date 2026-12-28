@@ -8,7 +8,9 @@ Its answer says who wrote the lines, as far as the agents reported it. It says n
 
 from __future__ import annotations
 
+import bisect
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -16,7 +18,8 @@ import os
 import shutil
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from . import __version__
@@ -28,11 +31,12 @@ from . import turns as T
 
 SCHEMA = 1                       # of the JSON answer: a field may be added, never change its meaning
 MAX_FILES = 300                  # changed files; more than this is answered with "not_checked"
-MAX_BYTES = 200 * 1024 * 1024    # of changed files, to read twice
+MAX_BYTES = 200 * 1024 * 1024    # of changed files, as they are and as they were, to read twice
 MAX_TEXT = 512 * 1024            # per file, for a side-by-side view
 MAX_LINES, MAX_WIDTH = 40, 240   # per edit, for a report
 TRIES = 4
 LOCK_SECS = "5"
+IN_DOUBT = "?!"                  # the owner of a line of this session's own edit whose start was not reported. Never in a record
 # What would make this another commit than the plain one that is being previewed.
 STEERS = ("MASONS_MARK_OFF", "MASONS_MARK_ADOPT", "MASONS_MARK_CLAIM", "MASONS_MARK_CLAIM_JSON", "MASONS_MARK_SESSION",
           "MASONS_MARK_TURNS", "MASONS_MARK_EXPECT_HEAD", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "GIT_DIR", "GIT_WORK_TREE",
@@ -75,14 +79,17 @@ def _folder(repo: Path) -> tuple[str, str, str, list[str]]:
     dirty = sorted(L.dirty_paths(repo, cap=None)[0])
     if len(dirty) > MAX_FILES:
         raise NoAnswer(f"{len(dirty)} files have changes; the preview reads at most {MAX_FILES}")
-    seen, left = {}, MAX_BYTES
+    head, seen, left = L.head_sha(repo), {}, MAX_BYTES
+    if head and dirty:       # a deleted file is read too
+        listed = L._ok(L._git(repo, "ls-tree", "-r", "-l", "-z", head, "--", *dirty), "ls-tree").stdout
+        left -= sum(int(size) for entry in L._nul(listed) if (size := entry.split("\t", 1)[0].split()[-1]).isdecimal())
     for rel in dirty:
         seen[rel], size = _content(repo / rel)
         left -= size
         if left < 0:
             raise NoAnswer("the changed files are too large for a preview")
     index = L._ok(L._git(repo, "ls-files", "-s", "-z", env=L.shared_index_env(repo)), "ls-files").stdout
-    return L.head_sha(repo), _sha(index), _sha(seen), dirty
+    return head, _sha(index), _sha(seen), dirty
 
 
 # ── who wrote what ───────────────────────────────────────────────────────────
@@ -91,7 +98,7 @@ def _folder(repo: Path) -> tuple[str, str, str, list[str]]:
 def _owner(repo: Path, me: str, owner: str) -> dict:
     if owner == me:
         return {"kind": "this", "sessions": [me]}
-    if L._is_session(owner):
+    if owner != IN_DOUBT and L._is_session(owner):
         return {"kind": "other" if L.is_live(repo, owner) else "quiet", "sessions": [owner]}
     if owner.startswith(L.CONTESTED):
         return {"kind": "contested", "sessions": sorted(L._participants(owner))}
@@ -99,27 +106,29 @@ def _owner(repo: Path, me: str, owner: str) -> dict:
 
 
 def _as_seen_by(me: str, record: dict) -> dict[str, list[str]]:
-    """The recorded owners, with "unknown" for lines of this session's own edits whose start was not reported."""
+    """Line key -> its different owners, with IN_DOUBT for lines of this session's own edits whose start was not reported."""
     lines = {key: list(owners) for key, owners in (record.get("lines") or {}).items()}
     doubts = L._doubts(record, lines)
     for key, owners in lines.items():
         for i in L._doubtful(key, owners, doubts, me):
-            owners[i] = L.UNKNOWN
-    return lines
+            owners[i] = IN_DOUBT
+    return {key: sorted(set(owners)) for key, owners in lines.items()}
 
 
-def _author(repo: Path, me: str, keys: list[str], lines: dict, turn: dict) -> dict:
-    """The author of one edit, as far as the records say. Never more certain than they are."""
+def _author(who: Callable[[str], dict], me: str, keys: list[str], lines: dict, turn: dict) -> dict:
+    """The author of one edit, as far as the records say. Never more certain than they are.
+
+    `who` tells what an owner is to this session. `turn` is about the file as it is now, so it is empty for anything that is not in there."""
     found: list[dict] = []
     shell = sorted(turn.get("shell") or ()) if not turn.get("doubt") else []
-    for key in keys:
-        owners = sorted(set(lines.get(key) or [L.UNKNOWN]))
+    for key in dict.fromkeys(keys):
+        owners = lines.get(key) or [L.UNKNOWN]
         if len(owners) > 1:         # the same text in several places, by several writers: which is which is not recorded
-            names = sorted({s for o in owners for s in _owner(repo, me, o)["sessions"]})
+            names = sorted({s for o in owners for s in who(o)["sessions"]})
             entry = {"kind": "unclear", "sessions": names}
         else:
-            entry = _owner(repo, me, owners[0])
-        if entry["kind"] == "unknown" and len(shell) == 1:   # one shell writer, and the file is as that left it
+            entry = who(owners[0])
+        if entry["kind"] == "unknown" and owners != [IN_DOUBT] and len(shell) == 1:   # one shell writer, and the file is as that left it
             entry = {"kind": "shell_this" if shell == [me] else "shell_other", "sessions": shell}
         if entry not in found:
             found.append(entry)
@@ -143,26 +152,27 @@ def _short(texts: list[str]) -> list[str]:
     return shown + ([f"… {len(texts) - MAX_LINES} more lines"] if len(texts) > MAX_LINES else [])
 
 
-def _overlap(a: L.Hunk, b: L.Hunk) -> bool:
-    return a.old_start <= b.old_start + max(b.old_len, 1) - 1 and b.old_start <= a.old_start + max(a.old_len, 1) - 1
+def _end(hunk: L.Hunk) -> int:
+    return hunk.old_start + max(hunk.old_len, 1) - 1
 
 
-def _edits(repo: Path, me: str, lines: dict, turn: dict, going: list[L.Hunk], here: list[L.Hunk]) -> list[dict]:
+def _edits(who: Callable[[str], dict], me: str, lines: dict, turn: dict, going: list[L.Hunk], here: list[L.Hunk]) -> list[dict]:
     """Every edit of a file: first those in the proposed commit, exactly as it has them, then what stays behind."""
-    rest, out = list(here), []
+    rest, starts, out = {}, [hunk.old_start for hunk in going], []
+    for hunk in here:
+        rest.setdefault(_shape(hunk), deque()).append(hunk)
 
-    def entry(hunk: L.Hunk, place: str, line: int) -> dict:
+    def entry(hunk: L.Hunk, place: str, line: int, turn: dict) -> dict:
         return {"place": place, "line": line, "lines": len(hunk.plus) if line else 0, "old_line": hunk.old_start,
-                "removed": _short(hunk.minus), "added": _short(hunk.plus), "minus": len(hunk.minus), "plus": len(hunk.plus), "author": _author(repo, me, _keys(hunk), lines, turn)}
+                "removed": _short(hunk.minus), "added": _short(hunk.plus), "minus": len(hunk.minus), "plus": len(hunk.plus), "author": _author(who, me, _keys(hunk), lines, turn)}
 
     for hunk in going:
-        match = next((h for h in rest if _shape(h) == _shape(hunk)), None)
-        if match:
-            rest.remove(match)
-        # Without a match it is not in the folder in this form: staged earlier, or a part of a larger edit.
-        out.append(entry(hunk, "in", match.new_start if match else 0))
-    for hunk in rest:
-        out.append(entry(hunk, "part" if any(_overlap(hunk, g) for g in going) else "out", hunk.new_start))
+        same = rest.get(_shape(hunk))
+        # Without one it is not in the folder in this form: staged earlier, or a part of a larger edit. So nothing is known from the shell.
+        out.append(entry(hunk, "in", same.popleft().new_start, turn) if same else entry(hunk, "in", 0, {}))
+    for hunk in (h for hunks in rest.values() for h in hunks):
+        before = bisect.bisect_right(starts, _end(hunk)) - 1       # the last one that begins before the end of this one
+        out.append(entry(hunk, "part" if before >= 0 and _end(going[before]) >= hunk.old_start else "out", hunk.new_start, turn))
     return sorted(out, key=lambda e: (e["old_line"], e["place"] != "in"))
 
 
@@ -173,8 +183,10 @@ def _text(repo: Path, rev: str, rel: str) -> str | None:
         return ""
     if entry[0] in ("120000", "160000"):
         return None
+    if int(L._git(repo, "cat-file", "-s", entry[1], check=True).stdout) > MAX_TEXT:
+        return None
     data = L._git(repo, "cat-file", "blob", entry[1], binary=True, check=True).stdout
-    if len(data) > MAX_TEXT or b"\0" in data:
+    if b"\0" in data:
         return None
     try:
         return data.decode("utf-8")
@@ -214,7 +226,7 @@ def _reasons(repo: Path, rel: str, v: L.Verdict, turn: dict, opened: set[str], m
 
 
 @contextlib.contextmanager
-def _own_index(repo: Path, folder: str):
+def _own_index(repo: Path, folder: str) -> Iterator[None]:
     """Let every git call read a copy of the index: `git diff` writes in the one it reads, to refresh it, whatever it is told."""
     real, copy = L._shared_index_path, os.path.join(folder, "shared-index")
     with contextlib.suppress(FileNotFoundError):        # there is none before the first `git add`
@@ -225,6 +237,16 @@ def _own_index(repo: Path, folder: str):
             yield
     finally:
         L._shared_index_path = real
+
+
+def _full(session: str, known: set[str]) -> str:
+    """The session with this name, or with the short form of it that `masons-mark status` prints."""
+    longer = [sid for sid in known if len(session) >= 8 and sid.startswith(session)]
+    if session in known or not longer:
+        return session
+    if len(longer) > 1:
+        raise NoAnswer(f"several sessions have a name that begins with {session}: " + ", ".join(sorted(longer)))
+    return longer[0]
 
 
 def _sessions(repo: Path, state: dict, dirty: list[str]) -> list[dict]:
@@ -244,6 +266,8 @@ def _sessions(repo: Path, state: dict, dirty: list[str]) -> list[dict]:
 
 def _look(repo: Path, me: str, leave_out: set[str], dirty: list[str], folder: str) -> dict:
     """One look at a copy of the records. The caller holds the commit lock."""
+    known = {*L._live_sessions(repo), *L.open_files(repo, dirty)}
+    me = _full(me, known)
     new = set(L._nul(L._ok(L._git(repo, "ls-files", "-z", "--others", "--exclude-standard", env=L.shared_index_env(repo)), "ls-files").stdout))
     plain = {rel for rel in dirty if rel in new and not L.has_state(repo, rel)}      # new, and no edit of it was reported: nothing to look up
     verdicts = {rel: L.evaluate(repo, rel, me) for rel in dirty if rel not in plain}     # first: it retires what is recorded and no longer there
@@ -253,30 +277,38 @@ def _look(repo: Path, me: str, leave_out: set[str], dirty: list[str], folder: st
             T._scan(repo, turns, T.Processes())
     state = T._load(T._state_path(repo))
     sessions = _sessions(repo, state, dirty)
-    answer: dict = {"sessions": sessions, "files": [], "reasons": [], "engine_text": "", "tree": "", "state": "choose", "why": "", "paths": []}
+    answer: dict = {"session": me, "sessions": sessions, "files": [], "reasons": [], "engine_text": "", "tree": "", "state": "choose", "why": "", "paths": []}
     if not me:
         return answer
     mine = next((s for s in sessions if s["id"] == me), None)
+    if mine is None and me not in known:
+        return {**answer, "why": f"nothing was ever reported here of a session {me}. `masons-mark status` lists those that are known"}
     if mine is None:
         return {**answer, "state": "nothing", "why": "nothing is recorded for this session here"}
-    named = answer["paths"] = [f for f in mine["files"] if f not in leave_out]
+    named, said, skipped = [f for f in mine["files"] if f not in leave_out], io.StringIO(), []
+    with contextlib.redirect_stderr(said):
+        kept = answer["paths"] = C._keep_paths(repo, named)
     opened = T._open(state, T.Processes()) if T.active(repo) else set()
-    head, tree, files, said = L.head_sha(repo), "", [], io.StringIO()
-    if not named:
+    head, tree, files, index = L.head_sha(repo), "", [], os.path.join(folder, "index")
+    if named and not kept:
+        answer.update(state="nothing", why="git ignores every file of this session here")
+    elif not named:
         answer.update(state="nothing", why="every file of this session is left out" if mine["files"] else "this session has no uncommitted lines here")
     else:
         try:
             with contextlib.redirect_stderr(said):
-                head, tree, files = K._tree(repo, K.Options(paths=named), named, me, os.path.join(folder, "index"))
+                head, tree, files = K._tree(repo, K.Options(paths=kept), kept, me, index, skipped)
             answer["state"] = "ready"
         except K.Refused:
             answer["state"] = "refused"
-            answer["reasons"] = [r for rel in named for r in _reasons(repo, rel, verdicts.get(rel) or L.evaluate(repo, rel, me), state["turns"].get(rel, {}), opened, me)]
+            answer["reasons"] = [r for rel in kept for r in _reasons(repo, rel, verdicts.get(rel) or L.evaluate(repo, rel, me), state["turns"].get(rel, {}), opened, me)]
         except K.NotChecked as exc:
             nothing = "nothing to commit" in str(exc)
             answer.update(state="nothing" if nothing else "not_checked", why=str(exc))
     answer.update(engine_text=said.getvalue().strip().replace("masons-mark check: ", "masons-mark: "), tree=tree)
-    base = head or L.EMPTY_TREE
+    if skipped:       # a commit goes on without this check, with a warning. An answer about who wrote it cannot
+        return {**answer, "state": "not_checked", "why": skipped[0], "tree": ""}
+    base, who = head or L.EMPTY_TREE, functools.cache(lambda owner: _owner(repo, me, owner))
     for rel in sorted({*dirty, *files}, key=lambda r: (r not in files, r not in mine["files"], r)):
         record, turn = records.get(rel, {}), state["turns"].get(rel, {})
         lines = _as_seen_by(me, record)
@@ -284,11 +316,13 @@ def _look(repo: Path, me: str, leave_out: set[str], dirty: list[str], folder: st
         going, solid = [], False
         if rel in files:
             going, solid = L._parse_hunks(L._ok(L._git(repo, "diff", *L.DIFF_FLAGS, base, tree, "--", rel), "diff").stdout)
-        edits = _edits(repo, me, lines, turn, going, here)
+        edits = _edits(who, me, lines, turn, going, here)
         whole = rel in files and (solid or not going)      # no lines to show: binary, a link, or only its mode changed
         if whole or not edits:
+            if rel in files and L._git(repo, "diff", "--quiet", "--no-ext-diff", "--", rel, env={**os.environ, "GIT_INDEX_FILE": index}).returncode != 0:
+                turn = {}       # the commit takes another version than the one in the folder
             edits = [{"place": "in" if rel in files else "out", "line": 0, "lines": 0, "old_line": 0, "removed": [], "added": [], "minus": 0, "plus": 0,
-                      "author": _author(repo, me, [k for k in lines if k.startswith("~")] or [""], lines, turn)}]
+                      "author": _author(who, me, [k for k in lines if k.startswith("~")] or [""], lines, turn)}]
         answer["files"].append({
             "path": rel, "in_commit": rel in files, "of_session": rel in mine["files"], "left_out": rel in leave_out, "no_lines": whole or binary,
             "reported": any(o != L.UNKNOWN for owners in lines.values() for o in owners) or bool(turn.get("shell")),
@@ -324,11 +358,9 @@ def preview(request: dict) -> dict:
     if me and not L.valid_session(me):
         raise NoAnswer("this is not a valid session name")
     leave_out = {str(p) for p in request.get("leave_out") or ()}
-    if busy := L.operation_in_progress(repo):
-        raise NoAnswer(f"{busy} is in progress")
-    common = {"repo": str(repo), "session": me, "hooks": D.git_hooks(repo), "agents": D.agents(repo)}
+    common = {"repo": str(repo), "hooks": D.git_hooks(repo), "agents": D.agents(repo)}
     if not L.state_root(repo).is_dir():
-        return {**common, "state": "no_records", "verdict": "no_records", "why": "no agent has reported an edit in this repository"}
+        return {**common, "session": me, "state": "no_records", "verdict": "no_records", "why": "no agent has reported an edit in this repository"}
     objects = L._git(repo, "rev-parse", "--git-path", "objects").stdout.strip("\n")
     objects = objects if os.path.isabs(objects) else os.path.join(repo, objects)
     if "\n" in objects:
@@ -338,8 +370,10 @@ def preview(request: dict) -> dict:
     if lock is None:
         raise NoAnswer("a commit is being made right now")
     try:
+        if busy := L.operation_in_progress(repo):       # looked at here: it may begin while we wait for the lock
+            raise NoAnswer(f"{busy} is in progress")
         for _ in range(TRIES):
-            with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-preview.") as folder:
+            with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-preview.") as folder, K._no_hooks(folder):
                 os.mkdir(os.path.join(folder, "objects"))
                 with _own_index(repo, folder):
                     before = _folder(repo)
@@ -347,16 +381,18 @@ def preview(request: dict) -> dict:
                 with (K._variable("MASONS_MARK_STATE_DIR", folder), K._variable("GIT_OBJECT_DIRECTORY", os.path.join(folder, "objects")), _own_index(repo, folder),
                       K._variable("GIT_ALTERNATE_OBJECT_DIRECTORIES", quoted)):
                     answer = _look(repo, me, leave_out, before[3], folder)
+                    live = K._live(repo)
                 records = (T._state_path(repo), *(L._record_path(repo, rel) for rel in before[3]))
                 with _own_index(repo, folder):
                     after = _folder(repo)
-                if after == before and all(K._sign(p) == seen.get(p) for p in records):
+                if after == before and live == K._live(repo) and all(K._sign(p) == seen.get(p) for p in records):
                     break
         else:
             raise NoAnswer("files kept changing during the look")
     finally:
         lock.close()
     answer.update(common)
+    me = answer["session"]
     _judge(answer, me)
     head, index, files, _ = before
     what = [[f["path"], f["in_commit"], [[e["place"], e["old_line"], e["author"]] for e in f["edits"]]] for f in answer["files"]]
@@ -390,7 +426,7 @@ def answer(repo: Path, session: str, leave_out: list[str]) -> dict:
 WHO = {"this": "this session", "shell_this": "this session, through the shell", "other": "session {}", "quiet": "session {}, quiet for hours",
        "shell_other": "session {}, through the shell", "contested": "not certain: edits of {} at the same moment", "unknown": "nobody reported it",
        "unclear": "not certain: the same text is there more than once", "mixed": "more than one writer"}
-DOUBT = {"half_reported": "the ends of its shell commands were not reported", "session_quiet": "it has been quiet for hours"}
+DOUBT = {"half_reported": "the start of a shell command of this session was not reported", "session_quiet": "it has been quiet for hours"}
 
 
 def _who(author: dict) -> str:
@@ -422,6 +458,6 @@ def report(a: dict) -> str:
     why = f" ({a['why']})" if a["why"] else ""
     out.append("masons-mark preview: " + {
         "ready": "this commit would go through; nothing was committed.", "refused": "this commit would be refused.",
-        "choose": "no session was named, so there is no commit to preview. Use --session.", "nothing": f"nothing to commit{why}.",
+        "choose": f"{a['why'] or 'no session was named, so there is no commit to preview. Use --session'}.", "nothing": f"nothing to commit{why}.",
         "no_records": f"no records{why}."}.get(a["state"], f"no answer{why}."))
     return "\n".join(out)

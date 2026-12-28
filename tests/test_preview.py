@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import time
 
@@ -202,6 +203,49 @@ def test_after_a_shell_command_an_unreported_change_is_not_ours(make):
     same_as_commit(s, a)
 
 
+# ── what is staged is not what is in the folder ─────────────────────────────
+
+
+STAGED = {"a line": ("notes.txt", lambda s: s.by_hand("notes.txt", "three", "three, by nobody known")),
+          "a mode": ("notes.txt", lambda s: (s.repo / "notes.txt").chmod(0o755)),
+          "a binary": ("blob.bin", lambda s: (s.repo / "blob.bin").write_bytes(b"\0by nobody known"))}
+
+
+@pytest.mark.parametrize("what", STAGED)
+def test_a_staged_change_that_left_the_folder_is_not_the_shells(make, what):
+    """Found in review: the commit takes what was staged, and the last shell writer of the file got the credit for it."""
+    s = make()
+    (s.repo / "blob.bin").write_bytes(b"\0")
+    s.git("add", "-A")
+    s.git("commit", "-qm", "A binary")
+    s.shell(A, "true")
+    rel, change = STAGED[what]
+    before, mode = (s.repo / rel).read_bytes(), (s.repo / rel).stat().st_mode
+    change(s)
+    s.git("add", rel)
+    (s.repo / rel).write_bytes(before)
+    (s.repo / rel).chmod(mode)
+    s.shell(A, "printf 'by Anna' >> " + rel)
+    a = look(s)
+    taken = [e["author"]["kind"] for f in a["files"] for e in f["edits"] if e["place"] == "in"]
+    assert taken and not {"this", "shell_this"} & set(taken) and a["verdict"] != "recorded", a
+    same_as_commit(s, a)
+
+
+def test_a_lost_start_is_not_the_shells_either(make):
+    """The line may be somebody else's. That the file is as this session's shell command left it does not settle it."""
+    s = make()
+    s.shell(A, "true")
+    s.by_hand("notes.txt", "three", "three, by nobody known")
+    s.calls += 1
+    s._tell("PostToolUse", A, "Edit", {"file_path": str(s.repo / "notes.txt")})
+    s.shell(A, "printf 'one, by Anna\\ntwo\\nthree, by nobody known\\n' > notes.txt")
+    a = look(s)
+    lost = [e["author"]["kind"] for f in a["files"] for e in f["edits"] if "three, by nobody known" in e["added"]]
+    assert lost == ["unknown"] and a["verdict"] == "uncertain", a
+    same_as_commit(s, a)
+
+
 # ── what nobody reported ─────────────────────────────────────────────────────
 
 
@@ -370,6 +414,29 @@ def test_a_deleted_file(make):
     same_as_commit(s, a)
 
 
+def ignored(s: Story, *more: str) -> None:
+    """Anna deletes a file that git ignores from then on; the deletion is staged. A commit skips it."""
+    s.calls += 1
+    given = {"file_path": str(s.repo / "notes.txt")}
+    s._tell("PreToolUse", A, "Edit", given)
+    (s.repo / "notes.txt").unlink()
+    s._tell("PostToolUse", A, "Edit", given)
+    s.write(".git/info/exclude", "/notes.txt\n")
+    s.git("add", "-u", "--", "notes.txt")
+
+
+def test_a_path_that_a_commit_skips(make):
+    """Found in review: "ready", where the commit said that there is nothing to commit."""
+    s = make(ignored)
+    a = look(s)
+    assert a["verdict"] == "nothing" and "ignores" in a["why"] and "notes.txt" in a["engine_text"]
+    s.edit(A, "greet.py", "hello", "hallo")
+    a = look(s)
+    assert a["verdict"] == "recorded" and a["paths"] == ["greet.py"] and "notes.txt" in a["engine_text"]
+    s.run([*MM, "commit", "-m", "x", "--", "greet.py", "notes.txt"], session=A)
+    assert s.git("rev-parse", "HEAD^{tree}").strip() == a["tree"]
+
+
 # ── no answer is better than a wrong one ─────────────────────────────────────
 
 
@@ -384,7 +451,9 @@ def test_steering_variables_are_ignored(make):
 def test_bad_questions(make, tmp_path):
     s = make(S.one_author)
     assert ask(s, "")["verdict"] == "choose"
-    assert ask(s, "nobody-here")["verdict"] == "nothing"
+    a = ask(s, "nobody-here")
+    assert a["verdict"] == "choose" and "nobody-here" in a["why"]
+    assert "nobody-here" in s.run([*MM, "preview", "--session", "nobody-here"], check=False).stdout
     assert ask(s, "../../etc")["verdict"] == "not_checked"
 
 
@@ -392,6 +461,117 @@ def test_during_a_merge(make):
     s = make(S.one_author)
     (s.repo / ".git/MERGE_HEAD").write_text(s.git("rev-parse", "HEAD"))
     assert ask(s)["verdict"] == "not_checked"
+
+
+def test_a_merge_that_begins_while_it_waits(make, monkeypatch):
+    from masons_mark import preview
+    monkeypatch.delenv("MASONS_MARK_STATE_DIR")
+    s, real = make(S.one_author), preview.C._lock
+
+    def slow(repo):
+        (s.repo / ".git/MERGE_HEAD").write_text(s.git("rev-parse", "HEAD"))
+        return real(repo)
+    monkeypatch.setattr(preview.C, "_lock", slow)
+    a = preview.answer(s.repo, A, [])
+    assert a["state"] == "not_checked" and "merge" in a["why"]
+
+
+def test_a_session_that_wakes_during_the_look(make, monkeypatch):
+    """Found in review: its lines were called those of a quiet session, and free to take."""
+    from masons_mark import preview
+    monkeypatch.delenv("MASONS_MARK_STATE_DIR")
+    s = make(S.adjacent)
+    s.quiet(B)
+    real, looks = preview._look, []
+    assert preview.answer(s.repo, A, [])["state"] == "ready"
+
+    def look_and_wake(*args):
+        found = real(*args)
+        looks.append(found["state"])
+        if len(looks) == 1:
+            mark = next(m for m in (s.repo / ".git/masons-mark/live").iterdir() if m.read_text().strip() == B)
+            os.utime(mark)
+        return found
+    monkeypatch.setattr(preview, "_look", look_and_wake)
+    assert preview.answer(s.repo, A, [])["state"] == "refused" and looks == ["ready", "refused"]
+
+
+def test_when_the_turns_cannot_be_read_there_is_no_answer(make, monkeypatch):
+    """Found in review. A commit goes on without them, with a warning; it still does."""
+    from masons_mark import check, preview
+    monkeypatch.delenv("MASONS_MARK_STATE_DIR")
+    s = make(S.one_author)
+
+    def broken(*_, **__):
+        raise OSError("made up")
+    monkeypatch.setattr(check.T, "commit_check", broken)
+    a = preview.answer(s.repo, A, [])
+    assert a["state"] == a["verdict"] == "not_checked" and not a["tree"] and "made up" in a["engine_text"]
+
+
+@pytest.mark.parametrize("command", ["preview", "check"])
+def test_a_look_runs_no_hook_of_the_repository(make, command):
+    """Found in review: git runs `post-index-change` also for a temporary index, in the shared folder."""
+    s = make(S.one_author)
+    hook = s.repo / ".git/hooks/post-index-change"
+    hook.write_text("#!/bin/sh\necho x >> ran\n")
+    hook.chmod(0o755)
+    s.git("add", "greet.py")
+    assert (s.repo / "ran").exists()        # it does run
+    s.git("reset", "-q")
+    (s.repo / "ran").unlink()
+    more = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.abbrev", "GIT_CONFIG_VALUE_0": "12"}
+    if command == "preview":
+        a = look(s, env=more)
+        assert a["verdict"] == "recorded" and set(a["hooks"].values()) == {"ok"}     # and it still sees which hooks there are
+    else:
+        s.run([*MM, "check", "--run", "test $(git config core.abbrev || echo none) = none", "--", "greet.py"], session=A, more=more)
+    assert not (s.repo / "ran").exists()
+
+
+def test_a_large_edit_in_time(make):
+    """Found in review: the time grew with the square of the number of edits."""
+    from masons_mark import ledger, preview
+    owners = {ledger.line_key(sign, f"{word} {i}"): [A] for i in range(0, 120_000, 2) for sign, word in (("-", "line"), ("+", "new"))}
+    hunks = [ledger.Hunk(i + 1, 1, [f"line {i}"], [f"new {i}"], i + 1, 1) for i in range(0, 120_000, 2)]
+    start = time.monotonic()
+    edits = preview._edits(lambda o: {"kind": "this", "sessions": [o]}, A, owners, {}, hunks[::2], hunks)
+    took = time.monotonic() - start
+    assert len(edits) == len(hunks) and {e["place"] for e in edits} == {"in", "out"} and {e["author"]["kind"] for e in edits} == {"this"}
+    assert took < 8, f"{took:.1f} s for {len(hunks)} edits"
+
+
+def test_many_equal_edits_in_time(make):
+    """The same text in many places: its owners are listed once for each of them."""
+    from masons_mark import ledger, preview
+    count = 40_000
+    hunks = [ledger.Hunk(i, 0, [], ["same"], i + 1, 1) for i in range(0, 2 * count, 2)]
+    start = time.monotonic()
+    lines = preview._as_seen_by(A, {"lines": {ledger.line_key("+", "same"): [A] * count}})
+    edits = preview._edits(lambda o: {"kind": "this", "sessions": [o]}, A, lines, {}, hunks, hunks)
+    took = time.monotonic() - start
+    assert len(edits) == count and {e["author"]["kind"] for e in edits} == {"this"} and took < 5, f"{took:.1f} s"
+
+
+def test_a_file_too_long_to_show_is_not_loaded(make, monkeypatch):
+    from masons_mark import preview
+    s = make(S.one_author)
+    monkeypatch.setattr(preview, "MAX_TEXT", 10)
+    real, asked = preview.L._git, []
+    monkeypatch.setattr(preview.L, "_git", lambda repo, *args, **more: (asked.append(args), real(repo, *args, **more))[1])
+    assert preview._text(s.repo, "HEAD", "greet.py") is None and asked and not any("blob" in args for args in asked)
+
+
+def test_a_large_deleted_file_counts(make, monkeypatch):
+    from masons_mark import preview
+    monkeypatch.delenv("MASONS_MARK_STATE_DIR")
+    s = make(S.one_author)
+    (s.repo / "test_greet.py").unlink()
+    size = len(S.TEST) + len(S.GREET) + (s.repo / "greet.py").stat().st_size
+    monkeypatch.setattr(preview, "MAX_BYTES", size - 1)
+    assert "too large" in preview.answer(s.repo, A, [])["why"]
+    monkeypatch.setattr(preview, "MAX_BYTES", size)
+    assert preview.answer(s.repo, A, [])["state"] == "ready"
 
 
 def test_a_linked_worktree(make, tmp_path):
@@ -450,6 +630,18 @@ def test_a_wrong_command_line_is_no_answer(make, args):
     s = make(S.one_author)
     out = s.run([*MM, "preview", "--json", *args], check=False)
     assert out.returncode == 2 and not out.stdout and out.stderr
+
+
+def test_the_short_name_of_a_session_is_enough(make):
+    """`masons-mark status` shows the first eight characters."""
+    s = make(S.one_author)
+    s.edit("0123abcd-aaaa", "notes.txt", "one", "one, by a session with a long name")
+    a = ask(s, "0123abcd")
+    assert a["verdict"] == "recorded" and a["paths"] == ["notes.txt"] and a["session"] == a["binding"]["session"] == "0123abcd-aaaa"
+    assert ask(s, "0123abc")["verdict"] == "choose"
+    s.edit("0123abcd-bbbb", "new.txt", "", "x\n")
+    a = ask(s, "0123abcd")
+    assert a["verdict"] == "not_checked" and "0123abcd-aaaa" in a["why"] and "0123abcd-bbbb" in a["why"]
 
 
 def test_the_environment_comes_back(make, monkeypatch):

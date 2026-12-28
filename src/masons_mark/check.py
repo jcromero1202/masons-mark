@@ -131,10 +131,10 @@ def parse_args(argv: list[str]) -> Options:
 # ── what the commit would contain ────────────────────────────────────────────
 
 
-def _tree(repo: Path, opts: Options, paths: list[str], me: str, index: str) -> tuple[str, str, list[str]]:
+def _tree(repo: Path, opts: Options, paths: list[str], me: str, index: str, skipped: list[str] | None = None) -> tuple[str, str, list[str]]:
     """(HEAD, tree, files): what `commit._commit_locked` would record now, with its steps in its order.
 
-    The caller holds the commit lock. Raises Refused when a commit would be refused."""
+    The caller holds the commit lock. Raises Refused when a commit would be refused. `skipped` gets what a commit goes on without."""
     env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     genv = {**env, "GIT_INDEX_FILE": index}
     if L._read_inflight(repo) is not None:
@@ -167,6 +167,8 @@ def _tree(repo: Path, opts: Options, paths: list[str], me: str, index: str) -> t
     except Exception as exc:  # noqa: BLE001 - as in a commit: turns only add refusals
         refused = []
         _say(f"turn-taking skipped after internal error {type(exc).__name__}: {exc}")
+        if skipped is not None:
+            skipped.append("whose turn it is could not be read")
     if refused:
         _say(T.explain_commit(refused))
         raise Refused
@@ -189,6 +191,16 @@ def _variable(name: str, value: str) -> Iterator[None]:
         os.environ.pop(name)
         if before is not None:
             os.environ[name] = before
+
+
+@contextlib.contextmanager
+def _no_hooks(folder: str) -> Iterator[None]:
+    """Let git run no hook of this repository: one for `post-index-change` also runs for a temporary index, in the shared folder."""
+    empty, n = os.path.join(folder, "no-hooks"), os.environ.get("GIT_CONFIG_COUNT", "")
+    os.mkdir(empty)
+    n = int(n) if n.isdecimal() else 0
+    with _variable("GIT_CONFIG_COUNT", str(n + 1)), _variable(f"GIT_CONFIG_KEY_{n}", "core.hooksPath"), _variable(f"GIT_CONFIG_VALUE_{n}", empty):
+        yield
 
 
 def _sign(path: Path) -> tuple[int, int, int] | None:
@@ -228,7 +240,7 @@ def _build(repo: Path, opts: Options, paths: list[str], me: str) -> tuple[str, s
         if busy := L.operation_in_progress(repo):
             raise NotChecked(f"{busy} is in progress")
         for _ in range(LOOKS):
-            with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-index.") as folder:
+            with L.held(), tempfile.TemporaryDirectory(prefix="masons-mark-index.") as folder, _no_hooks(folder):
                 seen = _own_records(repo, folder)
                 with _variable("MASONS_MARK_STATE_DIR", folder):
                     head, tree, files = _tree(repo, opts, paths, me, os.path.join(folder, "index"))
