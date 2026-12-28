@@ -158,6 +158,55 @@ def test_the_start_of_another_call_is_not_this_ones(repo):
     assert L.evaluate(repo, "f.txt", A).unstarted == 4
 
 
+def test_nor_when_somebody_looked_in_between(repo):
+    """The look finds the lines while A's failed call still counts as open: they are recorded as "possibly A", and become A's at the end."""
+    edit(repo, B, "line 10", "by B")
+    tell(repo, A, "PreToolUse", "failed")
+    swap(repo, "line 3", "by nobody known")
+    swap(repo, "line 20", "by A")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    assert L._record(repo, "f.txt")["lines"][L.line_key("+", "by A")] == [L._contested(A)]
+    tell(repo, A, "PostToolUse", "c2")
+    assert L.evaluate(repo, "f.txt", A).unstarted == 4
+    assert commit(repo, A).returncode == 5
+
+
+def test_a_look_during_an_ordinary_edit_raises_no_doubt(repo):
+    tell(repo, A, "PreToolUse")
+    swap(repo, "line 20", "by A")
+    L.observe(repo, "f.txt", L.UNKNOWN)
+    tell(repo, A, "PostToolUse")
+    v = L.evaluate(repo, "f.txt", A)
+    assert not v.unstarted and sum(v.allowed.values()) == 2
+
+
+@pytest.mark.parametrize("call", ["\ud800", "\udcff", "\x00", "é", " ", "c" * 100_000])
+def test_any_id_of_a_call_will_do(repo, call):
+    """An error in the hook would leave B's line without an owner, and A's plain commit would take it."""
+    edit(repo, A, "line 10", "by A")
+    edit(repo, B, "line 20", "by B", call=call)
+    assert not L.evaluate(repo, "f.txt", B).unstarted
+    git(repo, "add", "f.txt")
+    assert L.guard_staged(repo, A, {}) == L.EXIT_REFUSED
+
+
+def test_many_doubtful_lines_take_no_longer(repo):
+    (repo / "f.txt").write_text(BASE + "same\n" * 60_000)
+    tell(repo, A, "PostToolUse")
+    start = L.time.monotonic()
+    assert L.evaluate(repo, "f.txt", A).unstarted == 60_000
+    assert L.time.monotonic() - start < 5          # one search per line took 24 s
+
+
+def test_a_claim_leaves_the_doubt_about_a_file_that_is_away(repo):
+    edit(repo, A, "line 20", "by A", start=False)
+    text = (repo / "f.txt").read_text()
+    (repo / "f.txt").unlink()
+    L.claim(repo, "f.txt", B)
+    (repo / "f.txt").write_text(text)
+    assert L.evaluate(repo, "f.txt", A).unstarted == 2
+
+
 @pytest.mark.parametrize("slow", [False, True])
 def test_an_edit_that_an_older_release_saw_start(repo, monkeypatch, slow):
     """The upgrade happens between the two hooks, also when the approval then takes long and somebody looks in between."""

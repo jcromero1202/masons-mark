@@ -698,6 +698,11 @@ def _is_session(owner: str) -> bool:
     return bool(owner) and owner != UNKNOWN and not owner.startswith(CONTESTED)
 
 
+def _call_key(call: str) -> str:
+    """What is kept of a call's id. It comes from the agent, so any string must do: an error here would cost the whole observation."""
+    return hashlib.sha1(call.encode("utf-8", "backslashreplace")).hexdigest() if call else ""
+
+
 def _starts(data: dict) -> list[list[str]]:
     """The reported starts of edits without their end: [session, digest of the call's id or ""], oldest first.
 
@@ -762,14 +767,17 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
         elif others_pending:
             fill = staged_fill = _contested(owner, *others_pending)
         if phase == "post" and session:
-            call = _digest(call) if call else ""
+            call = _call_key(call)
             mine = [s for s in starts if s == [session, call]] or [s for s in starts if s[0] == session and not (s[1] and call)]
-            unstarted = not mine       # `_doubts` keeps this to lines that become the session's own
+            unstarted = not mine       # then every line that becomes the session's own here, below or as new, gets a doubt
             if mine:
                 starts.remove(mine[0])
             pending.pop(session, None)
             if not others_pending:
                 solo = _contested(session)
+                for key, owners in [*lines.items(), *vanished.items()] if unstarted else ():
+                    doubt = doubts.setdefault(session, {})
+                    doubt[key] = doubt.get(key, 0) + owners.count(solo)
                 lines = {k: [session if o == solo else o for o in v] for k, v in lines.items()}
                 vanished = {k: [session if o == solo else o for o in v] for k, v in vanished.items()}
         missing = _kind(repo / rel) == "missing"
@@ -807,7 +815,7 @@ def observe(repo: Path, rel: str, owner: str, *, phase: str = "", session: str =
                     vanished[key] = list(vanished.get(key, [])) + gone
         if phase == "pre" and session:
             pending[session] = now
-            starts.append([session, _digest(call) if call else ""])
+            starts.append([session, _call_key(call)])
         state.data["starts"] = starts[-STARTS_KEPT:]
         state.data["doubts"] = _doubts({"doubts": doubts}, merged, vanished)
         state.data["lines"] = merged
@@ -837,8 +845,9 @@ def claim(repo: Path, rel: str, me: str) -> tuple[int, int]:
                         removed += 1
                     else:
                         added += 1
-        doubts = _doubts(state.data, lines)
-        for key, n in doubts.pop(me, {}).items():      # no more doubt; the owner stays
+        doubts = _doubts(state.data, lines, state.data.get("vanished") or {})
+        for key, n in _doubts(state.data, lines).get(me, {}).items():      # no more doubt; the owner stays
+            doubts[me][key] -= n
             if key.startswith("-"):
                 removed += n
             else:
@@ -941,10 +950,10 @@ def evaluate(repo: Path, rel: str, me: str, *, claims: Iterable[str] = (),
     gone = record.get("vanished") or {}
     doubts = _doubts(record, lines).get(me, {})
     for key, n in doubts.items():   # to the session itself, nobody knows who wrote these
-        owners = list(lines[key])
-        for _ in range(n):
-            owners[owners.index(me)] = UNKNOWN
-        lines[key] = owners
+        mine = [i for i, owner in enumerate(lines[key]) if owner == me][:n]
+        lines[key] = list(lines[key])
+        for i in mine:
+            lines[key][i] = UNKNOWN
     owners_all = {o for owners in lines.values() for o in owners}
     live_foreign = {o for o in owners_all if _is_session(o) and o != me
                     and not _adopted(o, adopt) and is_live(repo, o, now)}
@@ -1971,7 +1980,8 @@ def _warn_shared(repo: Path, rel: str, me: str) -> str | None:
     if not v.shared:
         return None
     claim_first = (f" But first: {v.unstarted} line(s) of yours came with an edit whose start was not reported, so they may be somebody else's. "
-                   f"Compare them with what you changed, then run `{COMMAND} claim {as_arguments([rel])}`.") if v.unstarted else ""
+                   f"Compare them with what you changed, then run `{COMMAND} claim {as_arguments([rel])}`, which takes every "
+                   "line of this file that has no certain author.") if v.unstarted else ""
     stamp = state_dir(repo) / "warned" / _digest(me, str(repo), rel, ",".join(sorted(v.foreign)), *(["claim"] if claim_first else []))
     if stamp.exists():
         return None
